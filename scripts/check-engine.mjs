@@ -184,7 +184,7 @@ async function configureFixture() {
   // This test provider has a single ephemeral loopback address and a synthetic key.
   // Scope private-network admission to that provider in the disposable config.
   writeFileSync(config, JSON.stringify({models:{providers:{fixture:{...provider,request:{allowPrivateNetwork:true}}}},
-    agents:{defaults:{model:{primary:"fixture/reviewer"}}}}));
+    agents:{defaults:{model:{primary:"fixture/reviewer"}}},tools:{allow:["read"],byProvider:{fixture:{allow:["read"]}}}}));
   Object.assign(env, {OPENCLAW_HOME:home, OPENCLAW_STATE_DIR:join(home,"state"), OPENCLAW_CONFIG_PATH:config});
   return ["--openclaw-config",config,"--model","fixture/reviewer"];
 }
@@ -227,6 +227,14 @@ if fixture == "loopback":
     for name in ("run","run_with_heartbeat"):
         owner[name] = trace(owner[name])
 if sys.argv[sys.argv.index("--engine")+1] == "openclaw":
+    original_policy = owner["openclaw_review_overrides"]
+    def policy(agents, tools):
+        sections = json.dumps({"agents":agents,"tools":tools}).encode()
+        result = subprocess.run([binary,"openclaw-policy"],input=sections,capture_output=True)
+        if result.returncode or json.loads(result.stdout) != original_policy(agents,tools):
+            raise SystemExit("native OpenClaw review policy differs from the reference")
+        return json.loads(result.stdout)
+    owner["openclaw_review_overrides"] = policy
     original_completion = owner["openclaw_final_output"]
     def completion(raw, selected, effective_models):
         expected = original_completion(raw, selected, effective_models)
@@ -273,16 +281,15 @@ owner["extract_json"] = decode
 sys.exit(entry())
 `;
 
-async function windowsOpenClawTransport(python, config, prompt) {
+async function windowsOpenClawTransport(config, prompt) {
   // v0.9.1 refuses this engine on Windows before configuration is read. This
   // transport fixture has only synthetic input and an isolated loopback key.
   const pkg = join(dirname(dirname(resolve(values.bin))),"openclaw");
   const manifest = JSON.parse(readFileSync(join(pkg,"package.json")));
   assert.equal(manifest.name,"openclaw");
   assert.equal(manifest.version,"2026.12.15");
-  const policy = execFileSync(python,["-I","-B","-c",
-    'import json,runpy,sys; print(json.dumps(runpy.run_path(sys.argv[1])["openclaw_review_overrides"]({},{})))',helper],
-    {encoding:"utf8",env}).trim();
+  const {agents,tools} = JSON.parse(readFileSync(config));
+  const policy = execFileSync(native,["openclaw-policy"],{input:JSON.stringify({agents,tools}),encoding:"utf8"}).trim();
   const work = join(root,"openclaw-workspace");
   mkdirSync(work);
   // npm's Windows launcher is a batch file. Execute its declared JS entry
@@ -344,7 +351,7 @@ try {
     assert.match(diagnostic,/requires a POSIX host with private directory permissions/);
     assert.ok(!existsSync(statusPath) && !existsSync(reportPath) && requests === 0);
     const diff = git("diff","--no-ext-diff","HEAD^","HEAD","--","discount.js").toString();
-    console.log(JSON.stringify(await windowsOpenClawTransport(python,extra[1],diff)));
+    console.log(JSON.stringify(await windowsOpenClawTransport(extra[1],diff)));
   } else if (code !== 0) {
     // Keep provider output and operator configuration out of qualification logs.
     const stage = diagnostic.match(/fixture-stage=([\w/-]+)/g)?.at(-1);

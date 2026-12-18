@@ -112,6 +112,26 @@ class AmpCompletion(unittest.TestCase):
             self.assertNotEqual(result.returncode,0)
             self.assertFalse(result.stdout)
 tests.addTest(AmpCompletion("test_private_artifact_and_process_outcome"))
+class OpenClawPolicy(unittest.TestCase):
+    def test_overrides_match_the_released_policy(self):
+        grants = {"allow":["read"],"alsoAllow":["write"],"sandbox":{"tools":{"allow":["read"]}},
+                  "byProvider":{"fixture":{"allow":["read"]},"second":{"alsoAllow":["write"]}}}
+        agents = {"defaults":{"model":{"primary":"fixture/main","fallbacks":["other"]},"skills":["ambient"]},
+                  "entries":{"one":{"model":"fixture/main","tools":grants,"nativeRuntimeConsent":["codex"]},
+                             "two":{"model":{"primary":"fixture/main","fallbacks":["other"]}}}}
+        for agent_settings,tools in [({},{}),(agents,grants),({"defaults":{"model":"selected"}},{}),
+                                     ({"defaults":{"model":None},"entries":{}},{"byProvider":{}})]:
+            with self.subTest():
+                raw = json.dumps({"agents":agent_settings,"tools":tools}).encode()
+                result = subprocess.run([binary,"openclaw-policy"],input=raw,capture_output=True,timeout=10)
+                self.assertEqual(result.returncode,0)
+                self.assertEqual(json.loads(result.stdout),amp.AUTOREVIEW.openclaw_review_overrides(agent_settings,tools))
+        for invalid in [{},{"agents":{}},{"agents":[],"tools":{}},{"agents":{"entries":[]},"tools":{}},
+                        {"agents":{"entries":{"one":"invalid"}},"tools":{}},{"agents":{},"tools":{"byProvider":[]}}]:
+            result = subprocess.run([binary,"openclaw-policy"],input=json.dumps(invalid).encode(),capture_output=True,timeout=10)
+            self.assertNotEqual(result.returncode,0)
+            self.assertFalse(result.stdout)
+tests.addTest(OpenClawPolicy("test_overrides_match_the_released_policy"))
 for name in ["test_amp_isolation_probe_rejects_native_windows", "test_amp_stream_attestation_rejects_bad_events", "test_amp_stream_attestation_preserves_unicode_json_strings",
              "test_amp_stream_attestation_keeps_line_framing_and_noise_guards",
              "test_amp_run_keeps_review_prompt_out_of_outer_agent",

@@ -4,6 +4,75 @@ use std::path::Path;
 
 pub const AMP_MAX_CHARS: usize = 2_000_000;
 
+fn agent_restrictions(agent: &Value, defaults: bool) -> io::Result<Value> {
+    if !agent.is_null() && !agent.is_object() {
+        return Err(io::Error::other("invalid OpenClaw agent section"));
+    }
+    let mut policy = json!({"skills":[], "contextInjection":"never"});
+    // A string selects one model. Overriding it with an object would lose
+    // the operator's primary, so clear fallbacks only on an object/default.
+    if agent["model"].is_object() || (defaults && agent["model"].is_null()) {
+        policy["model"] = json!({"fallbacks":[]});
+    }
+    Ok(policy)
+}
+
+fn tool_restrictions(tools: &Value) -> io::Result<Value> {
+    if !tools.is_null() && !tools.is_object() {
+        return Err(io::Error::other("invalid OpenClaw tools section"));
+    }
+    let empty = json!({"allow":[], "alsoAllow":[]});
+    let mut policy = empty.clone();
+    policy["sandbox"] = json!({"tools":empty});
+    if !tools["byProvider"].is_null() {
+        let providers = tools["byProvider"]
+            .as_object()
+            .ok_or_else(|| io::Error::other("invalid OpenClaw provider tool map"))?;
+        if !providers.is_empty() {
+            policy["byProvider"] = Value::Object(
+                providers
+                    .keys()
+                    .map(|name| (name.clone(), empty.clone()))
+                    .collect(),
+            );
+        }
+    }
+    Ok(policy)
+}
+
+pub fn openclaw_policy(sections: Value) -> io::Result<Value> {
+    if !sections["agents"].is_object() || !sections["tools"].is_object() {
+        return Err(io::Error::other(
+            "expected OpenClaw agents and tools sections",
+        ));
+    }
+    let agents = &sections["agents"];
+    let mut result = json!({"defaults":agent_restrictions(&agents["defaults"],true)?});
+    if !agents["entries"].is_null() {
+        let entries = agents["entries"]
+            .as_object()
+            .ok_or_else(|| io::Error::other("invalid OpenClaw agent entries"))?;
+        if !entries.is_empty() {
+            let mut restricted = serde_json::Map::new();
+            for (name, agent) in entries {
+                if !agent.is_object() {
+                    return Err(io::Error::other("invalid OpenClaw agent entry"));
+                }
+                let mut entry = agent_restrictions(agent, false)?;
+                entry["nativeRuntimeConsent"] = json!([]);
+                entry["tools"] = tool_restrictions(&agent["tools"])?;
+                restricted.insert(name.clone(), entry);
+            }
+            result["entries"] = Value::Object(restricted);
+        }
+    }
+    let mut tools = tool_restrictions(&sections["tools"])?;
+    tools["deny"] = json!(["*"]);
+    tools["toolSearch"] = json!(false);
+    tools["codeMode"] = json!({"enabled":false});
+    Ok(json!({"agents":result, "tools":tools}))
+}
+
 pub fn openclaw_completion(bytes: &[u8], selected: Option<&str>) -> io::Result<Value> {
     let invalid = || io::Error::other("invalid OpenClaw terminal completion");
     if bytes.len() > 2_000_000 {

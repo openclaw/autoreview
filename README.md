@@ -37,6 +37,8 @@ On Windows the v0.9.1 parser refuses both OpenClaw routes before launching a chi
 
 On a qualified POSIX Amp runtime, pass the observed child exit code and its isolated directory to `amp-completion --runtime-dir <directory> --exit-code <code>`. Supply the outer stream on stdin after the child exits. The command verifies the adapter invocation, checks for a private generation error, opens the owned result file and returns its bounded UTF-8 text. A nonzero exit, shared file, linked file or mismatched stream produces no report.
 
+`openclaw-policy` reads one JSON object with the operator's validated `agents` and `tools` sections. It produces the sparse `agent exec --config-override` used for review. It clears ambient skills, tool grants, runtime consent on named agents and model fallbacks while retaining the selected primary. The host reads these sections through the configured OpenClaw CLI before starting a review.
+
 ## Test an OpenClaw handoff
 
 The integration writes a response spool beside its private exchange directory, then invokes `autoreview --native-submit <exchange> <response-spool>`. The binary checks the run, pass and prompt digest, commits the complete response and removes the owned spool. On Windows the current protocol reports that POSIX directory custody is required.
