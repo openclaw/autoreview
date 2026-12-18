@@ -26,6 +26,8 @@ const version = info.version;
 assert.match(version, /^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$/);
 const sha = (path) => createHash("sha256").update(readFileSync(path)).digest("hex");
 assert.equal(sha(native), info.executable_sha256);
+const commit = exec("git", ["rev-parse", "HEAD"], root).trim();
+if (process.env.GITHUB_ACTIONS === "true") assert.equal(info.source_revision, commit);
 const work = mkdtempSync(join(tmpdir(), "autoreview-pack-"));
 mkdirSync(destination, { recursive: true });
 
@@ -87,15 +89,33 @@ try {
   // The launcher must preserve the native CLI's unsuccessful exit for unsupported invocations.
   assert.throws(() => execFileSync(process.execPath, [join(consumer, "node_modules/@openclaw/autoreview/autoreview.cjs"), "--unsupported"],
     { cwd: consumer, stdio: "ignore" }), error => error.status === 1);
-  const crateName = `openclaw-autoreview-${version}.crate`;
-  copyFileSync(join(root, "target", "package", crateName), join(destination, crateName));
+  const crate = `openclaw-autoreview-${version}`;
+  const crateName = crate + ".crate";
+  const cratePath = join(destination, crateName);
+  copyFileSync(join(root, "target", "package", crateName), cratePath);
+  exec(tar, ["-xzf", cratePath, "-C", work], work);
+  const vcs = JSON.parse(readFileSync(join(work, crate, ".cargo_vcs_info.json")));
+  assert.equal(vcs.git.sha1, commit, "crate and checkout have different source revisions");
+  assert.notEqual(vcs.git.dirty, true, "rebuild the qualification crate from committed sources");
+  const installed = join(work, "cargo-install");
+  // Exercise the packaged source outside Git, with its published lockfile and
+  // no registry access. Each target has already populated its Cargo cache.
+  exec("cargo", ["install", "--offline", "--locked", "--path", join(work, crate), "--root", installed], work);
+  const installedExe = join(installed, "bin", exe);
+  const installedInfo = JSON.parse(exec(installedExe, ["--build-info"], installed));
+  assert.equal(installedInfo.version, version);
+  assert.equal(installedInfo.source_revision, commit);
+  assert.equal(installedInfo.target, info.target);
+  assert.equal(installedInfo.executable_sha256, sha(installedExe));
+  const captureArgs = ["capture", "--commit", commit, "--path", "LICENSE"];
+  assert.deepEqual(JSON.parse(exec(installedExe, captureArgs, root)), JSON.parse(exec(native, captureArgs, root)));
   // A separate package on each runner can carry toolchain-specific Cargo metadata.
   // Only the designated release builder may promote a crate or the common npm wrapper.
   const artifacts = [archive, platformTar, wrapperTar, join(destination, crateName)];
   copyFileSync(native, join(destination, exe));
   artifacts.push(join(destination, exe));
   writeFileSync(join(destination, "SHA256SUMS"), artifacts.map((file)=>sha(file)+"  "+basename(file)).join("\n")+"\n");
-  console.log(`qualified ${platform}: native archive, offline npm exec, and staged Cargo package ${version}`);
+  console.log(`qualified ${platform}: native archive, offline npm exec, and installed Cargo package ${version} from ${commit}`);
 } finally {
   rmSync(work, { recursive: true, force: true });
 }

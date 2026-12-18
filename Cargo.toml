@@ -6,7 +6,7 @@ rust-version = "1.85"
 license = "MIT"
 description = "Capture and verify inputs for independent code review"
 repository = "https://github.com/openclaw/autoreview"
-include = ["/Cargo.toml", "/Cargo.lock", "/src/**", "/tests/**", "/README.md", "/SPEC.md", "/CHANGELOG.md", "/LICENSE"]
+include = ["/Cargo.toml", "/Cargo.lock", "/build.rs", "/src/**", "/tests/**", "/README.md", "/SPEC.md", "/CHANGELOG.md", "/LICENSE"]
 
 [[bin]]
 name = "autoreview"
@@ -16,6 +16,9 @@ path = "src/main.rs"
 sha1 = "0.10"
 sha2 = "0.10"
 tempfile = "3"
+serde_json = "1"
+
+[build-dependencies]
 serde_json = "1"
 
 [target.'cfg(unix)'.dependencies]

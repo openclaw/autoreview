@@ -28,7 +28,14 @@ fn run(args: &[String]) -> io::Result<()> {
             } else {
                 println!(
                     "{}",
-                    serde_json::json!({"name":"autoreview","version":env!("CARGO_PKG_VERSION"),"executable_sha256":digest,"os":env::consts::OS,"arch":env::consts::ARCH})
+                    serde_json::json!({
+                        "name": "autoreview", "version": env!("CARGO_PKG_VERSION"),
+                        "source_revision": match env!("AUTOREVIEW_SOURCE_REVISION") {
+                            "" => None, revision => Some(revision),
+                        },
+                        "target": env!("AUTOREVIEW_TARGET"), "executable_sha256": digest,
+                        "os": env::consts::OS, "arch": env::consts::ARCH
+                    })
                 );
             }
         }

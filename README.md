@@ -29,6 +29,8 @@ node scripts/check-handoff.mjs /path/to/v0.9.1/skills/autoreview/scripts/autorev
 
 The test uses a synthetic Git repository and deterministic host responses. It compares prompt hashes, complete report contents, status files and exit codes with the all-Python reference, including failure on the last pass. Production submission calls only the native executable.
 
+To measure submitter RSS and elapsed time on Linux or macOS, run `node scripts/measure-handoff.mjs target/release/autoreview`. Pass two binaries to compare them on alternating runs. The benchmark submits a 3.9 MB request's 1.97 MB response and verifies every published byte.
+
 ## Qualify distribution packages
 
 On a development machine with Rust, Git, Node, npm and tar:
@@ -39,6 +41,8 @@ cargo package --locked
 node scripts/qualify-packages.mjs target/release/autoreview target/distribution
 ```
 
-On Windows, use `target/release/autoreview.exe`. Choose a new output directory on each run. The rehearsal packs and extracts the native archive, installs the platform-specific npm package and wrapper offline, verifies the installed executable's digest, and stages the Cargo crate. CI also exercises a temporary Homebrew formula on macOS. Successful main-branch qualification signs the development artifacts with GitHub build-provenance attestations and verifies each executable against its source commit.
+On Windows, use `target/release/autoreview.exe`. Choose a new output directory on each run. The rehearsal packs and extracts the native archive, installs the platform-specific npm package and wrapper offline, then installs the extracted Cargo crate with its lockfile and captures a committed file with that executable. CI also exercises a temporary Homebrew formula on macOS. Successful main-branch qualification signs the development artifacts with GitHub build-provenance attestations and verifies each executable against its source commit.
+
+`--build-info` reports the Rust target triple, executable digest and source revision. Cargo registry builds read the revision from the crate's VCS metadata. CI sets `AUTOREVIEW_BUILD_REVISION` when building a checkout. A locally built dirty crate or a checkout build without that input reports a null revision.
 
 Use the current Python release for production reviews until the parity gates in the specification pass. Development packages are available as artifacts of qualified CI runs.

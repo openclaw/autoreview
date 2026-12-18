@@ -30,6 +30,8 @@ jobs:
       - run: cargo +stable clippy --locked --all-targets -- -D warnings
       - run: cargo +stable test --locked --all-targets
       - name: Build optimized executable
+        env:
+          AUTOREVIEW_BUILD_REVISION: ${{ github.sha }}
         run: cargo +stable build --locked --release
       - name: Verify bounded committed blob capture
         if: matrix.os == 'ubuntu-24.04'
@@ -51,6 +53,9 @@ jobs:
       - name: Compare full review outcomes with native POSIX response submission
         if: runner.os != 'Windows'
         run: node scripts/check-handoff.mjs target/qualification-reference/skills/autoreview/scripts/autoreview target/release/autoreview
+      - name: Measure near-limit handoff RSS and elapsed time
+        if: matrix.os == 'ubuntu-24.04'
+        run: node scripts/measure-handoff.mjs target/release/autoreview
       - name: Validate the release crate
         run: cargo +stable package --locked
       - name: Qualify native archive and offline npm installation
