@@ -91,6 +91,10 @@ jobs:
           if [[ "$RUNNER_OS" == Linux ]]; then
             # Codex re-executes from its minimal filesystem sandbox. Install
             # the complete vendor tree in an admitted system location on the CI VM.
+            if ! command -v bwrap >/dev/null; then
+              sudo apt-get update -qq
+              sudo apt-get install -y --no-install-recommends bubblewrap
+            fi
             system_install=$(sudo mktemp -d /usr/local/lib/autoreview-codex-XXXXXXXX)
             sudo cp -R "$(dirname "$(dirname "$codex_bin")")/." "$system_install/"
             sudo chmod 755 "$system_install"

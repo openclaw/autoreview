@@ -194,11 +194,36 @@ async function configureFixture() {
 // validate the native object against the actual pass and publish the verdict.
 const bridge = `
 import json, pathlib, runpy, subprocess, sys
-helper, binary, marker = sys.argv[1:4]
-sys.argv = [helper, *sys.argv[4:]]
+helper, binary, marker, fixture = sys.argv[1:5]
+sys.argv = [helper, *sys.argv[5:]]
 entry = runpy.run_path(helper)["sanitized_main"]
 owner = entry.__globals__
 legacy = owner["extract_json"]
+if fixture == "loopback":
+    def trace(fn):
+        def checked(argv, *args, **kwargs):
+            stage = next((key for key in ("sandbox", "exec", "config", "--version", "--help") if key in argv), "process")
+            try:
+                result = fn(argv, *args, **kwargs)
+            except OSError as error:
+                print(f"fixture-stage={stage}/os/{error.errno}", file=sys.stderr, flush=True)
+                raise
+            if result.returncode:
+                # Record only recognized stages and fixed error classes. No
+                # vendor output, command arguments or paths enter CI logs.
+                output = (result.stderr or "").lower()
+                reason = next((name for pattern, name in [
+                    ("namespace", "namespace"), ("permission denied", "permission"),
+                    ("operation not permitted", "permission"), ("no such file", "missing-file"),
+                    ("bubblewrap", "bubblewrap"), ("bwrap", "bubblewrap"),
+                    ("invalid json", "invalid-json"), ("invalid config", "invalid-config"),
+                    ("certificate", "tls"), ("not logged in", "authentication"),
+                ] if pattern in output), "exit")
+                print(f"fixture-stage={stage}/{reason}/{result.returncode}", file=sys.stderr, flush=True)
+            return result
+        return checked
+    for name in ("run","run_with_heartbeat"):
+        owner[name] = trace(owner[name])
 if sys.argv[sys.argv.index("--engine")+1] == "openclaw":
     original_completion = owner["openclaw_final_output"]
     def completion(raw, selected, effective_models):
@@ -246,7 +271,7 @@ try {
   const extra = fixture ? await configureFixture() : values.model ? ["--model",values.model] : [];
   const statusPath = join(root,"status.json"), reportPath = join(root,"report.json"), marker = join(root,"native-decoded");
   const python = process.env.PYTHON || (process.platform === "win32" ? "python" : "python3");
-  const args = ["-I","-B","-c",bridge,helper,native,marker,"--mode","commit","--engine",engine,
+  const args = ["-I","-B","-c",bridge,helper,native,marker,fixture?"loopback":"configured","--mode","commit","--engine",engine,
     "--max-priority","P3","--expect-findings","--engine-timeout-seconds",String(timeout),
     "--json-output",reportPath,"--status-output",statusPath,...extra];
   if (values.bin) args.push("--" + engine + "-bin",resolve(values.bin));
@@ -261,11 +286,14 @@ try {
   if (fixtureError) throw fixtureError;
   if (code !== 0) {
     // Keep provider output and operator configuration out of qualification logs.
-    const kind = /authenticat|log[ -]?in|API_KEY/i.test(diagnostic) ? "authentication" :
+    const stage = diagnostic.match(/fixture-stage=([\w/-]+)/g)?.at(-1);
+    const kind = /tool sandbox preflight failed/i.test(diagnostic) ? "tool sandbox" :
+      /Codex inference configuration refused/i.test(diagnostic) ? "named provider configuration" :
       /configuration could not be read/i.test(diagnostic) ? "configuration read" :
+      /not logged in|invalid api key|requires AMP_API_KEY|authentication (?:failed|required)/i.test(diagnostic) ? "authentication" :
       /unsupported|requires |missing from --help|not found/i.test(diagnostic) ? "CLI capability" :
       status.reason || "review";
-    throw Error(`${engine}: ${kind} failed, exit ${code}, status ${status.status ?? "unpublished"}, provider requests ${requests}`);
+    throw Error(`${engine}: ${kind} failed, exit ${code}, status ${status.status ?? "unpublished"}, provider requests ${requests}${stage ? ", " + stage : ""}`);
   }
   assert.equal(status.status,"findings");
   assert.equal(status.report_produced,true);
