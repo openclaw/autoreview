@@ -53,10 +53,13 @@ try {
   for (const name of ["LICENSE", "README.md", "SPEC.md"]) copyFileSync(join(root, name), join(dist, name));
   copyFileSync(native, join(dist, exe));
   chmodSync(join(dist, exe), 0o755);
-  exec("tar", ["-czf", archive, "-C", dist, exe, "LICENSE", "README.md", "SPEC.md"], work);
+  // Git Bash can put GNU tar first on Windows; its remote-archive syntax
+  // treats drive letters as hosts. Select the Windows archive utility there.
+  const tar = process.platform === "win32" ? join(process.env.SystemRoot, "System32", "tar.exe") : "tar";
+  exec(tar, ["-czf", archive, "-C", dist, exe, "LICENSE", "README.md", "SPEC.md"], work);
   const unpack = join(work, "unpack");
   mkdirSync(unpack);
-  exec("tar", ["-xzf", archive, "-C", unpack], work);
+  exec(tar, ["-xzf", archive, "-C", unpack], work);
   assert.equal(sha(join(unpack, exe)), info.executable_sha256);
   const expected = "autoreview source-sha256:" + info.executable_sha256;
   assert.equal(exec(join(unpack, exe), ["--version"], unpack).trim(), expected);
