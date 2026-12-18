@@ -1,28 +1,31 @@
 use sha2::{Digest, Sha256};
-use std::fs::File;
-use std::io::{self, Read, Seek, Write};
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-/// The file handle owns an anonymous spool. Dropping it releases the captured
-/// bytes on success, a read error, or early return by the caller.
-pub struct FrozenBlob {
+pub struct BlobIdentity {
     pub commit: String,
     pub oid: String,
     pub mode: String,
     pub length: u64,
     pub sha256: String,
-    pub file: File,
 }
 
-fn blob_oid<D: Digest + Write>(file: &mut File, length: u64) -> io::Result<String>
+fn verify_blob<D: Digest + Write>(reader: impl Read, size: u64, oid: &str) -> io::Result<String>
 where
     sha2::digest::Output<D>: std::fmt::LowerHex,
 {
     let mut digest = D::new();
-    digest.update(format!("blob {length}\0").as_bytes());
-    io::copy(file, &mut digest)?;
-    Ok(format!("{:x}", digest.finalize()))
+    digest.update(format!("blob {size}\0").as_bytes());
+    // The manifest consumes only identity. Hash the same bytes for both
+    // identities while Git delivers them, without materializing a second copy.
+    let (length, sha256) = copy_and_hash(reader, &mut digest)?;
+    if length != size || format!("{:x}", digest.finalize()) != oid {
+        return Err(io::Error::other(
+            "captured bytes do not match the committed blob",
+        ));
+    }
+    Ok(sha256)
 }
 
 pub fn copy_and_hash(
@@ -74,7 +77,11 @@ fn valid_oid(oid: &str) -> bool {
     matches!(oid.len(), 40 | 64) && oid.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-pub fn freeze_committed_blob(repo: &Path, revision: &str, path: &str) -> io::Result<FrozenBlob> {
+pub fn committed_blob_identity(
+    repo: &Path,
+    revision: &str,
+    path: &str,
+) -> io::Result<BlobIdentity> {
     if path
         .split('/')
         .any(|component| matches!(component, "" | "." | ".."))
@@ -99,7 +106,18 @@ pub fn freeze_committed_blob(repo: &Path, revision: &str, path: &str) -> io::Res
 
     // Query the pinned commit by literal path. Looking up the object through the
     // index or working tree would let an unrelated edit change the selected bytes.
-    let entry = metadata(repo, &["ls-tree", "-z", "--full-tree", &commit, "--", path])?;
+    let entry = metadata(
+        repo,
+        &[
+            "ls-tree",
+            "--long",
+            "-z",
+            "--full-tree",
+            &commit,
+            "--",
+            path,
+        ],
+    )?;
     let entry = entry
         .strip_suffix(&[0])
         .ok_or_else(|| io::Error::other("path absent from commit"))?;
@@ -113,10 +131,14 @@ pub fn freeze_committed_blob(repo: &Path, revision: &str, path: &str) -> io::Res
         ));
     }
     let header = std::str::from_utf8(&entry[..tab]).map_err(io::Error::other)?;
-    let mut fields = header.split(' ');
-    let (Some(mode @ ("100644" | "100755")), Some("blob"), Some(oid), None) =
-        (fields.next(), fields.next(), fields.next(), fields.next())
-    else {
+    let mut fields = header.split_ascii_whitespace();
+    let (Some(mode @ ("100644" | "100755")), Some("blob"), Some(oid), Some(size), None) = (
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+    ) else {
         return Err(io::Error::other(
             "path must select a regular committed file",
         ));
@@ -125,42 +147,46 @@ pub fn freeze_committed_blob(repo: &Path, revision: &str, path: &str) -> io::Res
         return Err(io::Error::other("invalid blob ID"));
     }
 
-    let mut file = tempfile::tempfile()?;
+    let length: u64 = size
+        .parse()
+        .map_err(|_| io::Error::other("invalid Git blob size"))?;
     let mut child = git(repo)
         .args(["cat-file", "blob", oid])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .spawn()?;
     let stdout = child.stdout.take().expect("piped git stdout");
-    let captured = copy_and_hash(stdout, &mut file);
+    let captured = match oid.len() {
+        40 => verify_blob::<sha1::Sha1>(stdout, length, oid),
+        64 => verify_blob::<Sha256>(stdout, length, oid),
+        _ => unreachable!("validated tree object ID length"),
+    };
     if captured.is_err() {
         let _ = child.kill();
     }
     let status = child.wait()?;
-    let (length, sha256) = captured?;
+    let sha256 = captured?;
     if !status.success() {
         return Err(io::Error::other(format!("git cat-file failed ({status})")));
     }
-    file.rewind()?;
-    // Git's hash-object reads an entire regular stdin file into memory. Verify
-    // the canonical header and spool with streaming I/O in either object format.
-    let actual_oid = match oid.len() {
-        40 => blob_oid::<sha1::Sha1>(&mut file, length)?,
-        64 => blob_oid::<Sha256>(&mut file, length)?,
-        _ => unreachable!("validated tree object ID length"),
-    };
-    if actual_oid != oid {
-        return Err(io::Error::other(
-            "captured bytes do not match the committed blob ID",
-        ));
-    }
-    file.rewind()?;
-    Ok(FrozenBlob {
+    Ok(BlobIdentity {
         commit,
         oid: oid.to_owned(),
         mode: mode.to_owned(),
         length,
         sha256,
-        file,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_pass_verification_rejects_changed_bytes_or_size() {
+        let oid = format!("{:x}", sha1::Sha1::digest(b"blob 3\0abc"));
+        assert!(verify_blob::<sha1::Sha1>(&b"abc"[..], 3, &oid).is_ok());
+        assert!(verify_blob::<sha1::Sha1>(&b"abd"[..], 3, &oid).is_err());
+        assert!(verify_blob::<sha1::Sha1>(&b"abc"[..], 4, &oid).is_err());
+    }
 }

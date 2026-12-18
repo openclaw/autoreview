@@ -46,11 +46,7 @@ fn run(args: &[String]) -> io::Result<()> {
                 ("--path", "--commit") => (b, a),
                 _ => return Err(io::Error::other(HELP)),
             };
-            let blob = capture::freeze_committed_blob(&env::current_dir()?, revision, path)?;
-            // Verify the replayable spool length before reporting completed capture.
-            if blob.file.metadata()?.len() != blob.length {
-                return Err(io::Error::other("captured file length mismatch"));
-            }
+            let blob = capture::committed_blob_identity(&env::current_dir()?, revision, path)?;
             println!(
                 "{}",
                 serde_json::json!({"commit":blob.commit,"blob":blob.oid,"path":path,"mode":blob.mode,"bytes":blob.length,"sha256":blob.sha256})

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Committed-file identity capture verifies Git and content hashes in one streamed read and uses no temporary file.
+
 * Build info identifies the Rust target and source revision for CI and packaged Cargo builds. Qualification installs the extracted crate offline and exercises its installed binary.
 
 * Linux and macOS integrations can submit a complete response to a live v0.9.1 OpenClaw exchange with `autoreview --native-submit`. Run, pass and prompt identity are verified before publication.
