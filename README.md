@@ -1,6 +1,6 @@
 # Auto Review
 
-This repository is building the native successor to the [Auto Review agent skill](https://github.com/openclaw/agent-skills/tree/main/skills/autoreview). For a review today, use the released agent skill. The development binary currently freezes a single regular file from a Git commit and prints its commit ID, blob ID, file mode, byte count and SHA-256. It reads the Git object even when the working copy has changed. The capture command produces no review verdict.
+This repository is building the native successor to the [Auto Review agent skill](https://github.com/openclaw/agent-skills/tree/main/skills/autoreview). For a review today, use the released agent skill. The development binary can freeze a regular file from a Git commit and submit a complete reviewer response to a waiting OpenClaw guest exchange on Linux or macOS. The released helper still owns review preparation and verdict publication.
 
 ## Try the native capture
 
@@ -15,6 +15,19 @@ cargo run --locked -- --build-info
 Capture paths are UTF-8, literal, repository-root-relative Git paths. Symlinks, directories, missing paths and invalid revisions produce a nonzero exit. This low-level diagnostic accepts file bytes; review admission and reviewer delivery are separate milestones. The legacy `--version` probe hashes the executing binary and needs neither Git nor a configured reviewer.
 
 See [the redesign specification](SPEC.md) for compatibility, cross-platform tests, release signing, package distribution and the separate follow-up backlog for other skills.
+
+## Test an OpenClaw handoff
+
+The integration writes a response spool beside its private exchange directory, then invokes `autoreview --native-submit <exchange> <response-spool>`. The binary checks the run, pass and prompt digest, commits the complete response and removes the owned spool. On Windows the current protocol reports that POSIX directory custody is required.
+
+To exercise a complete review with the shipped v0.9.1 helper preparing the requests and Rust submitting the responses, build the native executable and run:
+
+```sh
+cargo build --locked --release
+node scripts/check-handoff.mjs /path/to/v0.9.1/skills/autoreview/scripts/autoreview target/release/autoreview
+```
+
+The test uses a synthetic Git repository and deterministic host responses. It compares prompt hashes, complete report contents, status files and exit codes with the all-Python reference, including failure on the last pass. Production submission calls only the native executable.
 
 ## Qualify distribution packages
 

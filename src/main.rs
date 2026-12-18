@@ -1,14 +1,25 @@
 mod capture;
+#[cfg(unix)]
+mod handoff;
 
 use std::env;
 use std::fs::File;
 use std::io;
 use std::process::ExitCode;
 
-const HELP: &str = "autoreview --version\nautoreview --build-info\nautoreview capture --commit <revision> --path <repository-relative path>\n\nCapture prints the identity of one committed Git blob. Review engines are in development.";
+const HELP: &str = "autoreview --version\nautoreview --build-info\nautoreview capture --commit <revision> --path <repository-relative path>\nautoreview --native-submit <handoff> <response>\n\nCapture prints the identity of one committed Git blob. Native submission delivers a response to a live OpenClaw exchange.";
 
 fn run(args: &[String]) -> io::Result<()> {
     match args {
+        [flag, _root, _spool] if flag == "--native-submit" => {
+            #[cfg(unix)]
+            handoff::submit(_root.as_ref(), _spool.as_ref())
+                .map_err(|err| io::Error::other(format!("native response not submitted: {err}")))?;
+            #[cfg(not(unix))]
+            return Err(io::Error::other(
+                "native submission requires POSIX directory custody",
+            ));
+        }
         [flag] if flag == "--version" || flag == "--build-info" => {
             let (_, digest) = capture::copy_and_hash(File::open(env::current_exe()?)?, io::sink())?;
             if flag == "--version" {

@@ -48,6 +48,9 @@ jobs:
           native=target/release/autoreview
           if [[ "$RUNNER_OS" == Windows ]]; then native+=.exe; fi
           node scripts/check-reference.mjs target/qualification-reference/skills/autoreview/scripts/autoreview "$native"
+      - name: Compare full review outcomes with native POSIX response submission
+        if: runner.os != 'Windows'
+        run: node scripts/check-handoff.mjs target/qualification-reference/skills/autoreview/scripts/autoreview target/release/autoreview
       - name: Validate the release crate
         run: cargo +stable package --locked
       - name: Qualify native archive and offline npm installation
