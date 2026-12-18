@@ -1,0 +1,49 @@
+name: Native qualification
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    name: Native tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install stable Rust
+        run: rustup update stable --no-self-update
+      - name: Install format and lint components
+        run: rustup component add --toolchain stable rustfmt clippy
+      - run: cargo +stable fmt --all -- --check
+      - run: cargo +stable clippy --locked --all-targets -- -D warnings
+      - run: cargo +stable test --locked --all-targets
+      - name: Build optimized executable
+        run: cargo +stable build --locked --release
+      - name: Fetch pinned reference
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: openclaw/agent-skills
+          ref: 8e13776f366576e12da16c01002017dcb139d3fe
+          path: .reference
+          sparse-checkout: skills/autoreview/scripts
+          persist-credentials: false
+      - name: Compare observed behavior to v0.9.1
+        shell: bash
+        run: |
+          native=target/release/autoreview
+          if [[ "$RUNNER_OS" == Windows ]]; then native+=.exe; fi
+          node scripts/check-reference.mjs .reference/skills/autoreview/scripts/autoreview "$native"
+      - name: Validate the release crate
+        run: cargo +stable package --locked
