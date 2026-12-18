@@ -21,7 +21,7 @@ fn run(args: &[String]) -> io::Result<()> {
             ));
         }
         [flag] if flag == "--version" || flag == "--build-info" => {
-            let (_, digest) = capture::copy_and_hash(File::open(env::current_exe()?)?, io::sink())?;
+            let (_, digest) = capture::hash_stream(File::open(env::current_exe()?)?, |_| {})?;
             if flag == "--version" {
                 // The original Homebrew test and automation fingerprint the executing helper.
                 println!("autoreview source-sha256:{digest}");

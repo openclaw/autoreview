@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-* Committed-file identity capture verifies Git and content hashes in one streamed read and uses no temporary file.
+* Committed-file identity capture verifies Git and content hashes in one streamed read and uses no temporary file. The hash implementation uses ARM SHA instructions when available.
 
 * Build info identifies the Rust target and source revision for CI and packaged Cargo builds. Qualification installs the extracted crate offline and exercises its installed binary.
 

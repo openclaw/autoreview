@@ -1,5 +1,5 @@
 use sha2::{Digest, Sha256};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -11,16 +11,13 @@ pub struct BlobIdentity {
     pub sha256: String,
 }
 
-fn verify_blob<D: Digest + Write>(reader: impl Read, size: u64, oid: &str) -> io::Result<String>
-where
-    sha2::digest::Output<D>: std::fmt::LowerHex,
-{
+fn verify_blob<D: Digest>(reader: impl Read, size: u64, oid: &str) -> io::Result<String> {
     let mut digest = D::new();
     digest.update(format!("blob {size}\0").as_bytes());
     // The manifest consumes only identity. Hash the same bytes for both
     // identities while Git delivers them, without materializing a second copy.
-    let (length, sha256) = copy_and_hash(reader, &mut digest)?;
-    if length != size || format!("{:x}", digest.finalize()) != oid {
+    let (length, sha256) = hash_stream(reader, |bytes| digest.update(bytes))?;
+    if length != size || hex::encode(digest.finalize()) != oid {
         return Err(io::Error::other(
             "captured bytes do not match the committed blob",
         ));
@@ -28,9 +25,9 @@ where
     Ok(sha256)
 }
 
-pub fn copy_and_hash(
+pub fn hash_stream(
     mut reader: impl Read,
-    mut destination: impl Write,
+    mut observe: impl FnMut(&[u8]),
 ) -> io::Result<(u64, String)> {
     let mut hash = Sha256::new();
     let mut length = 0_u64;
@@ -43,12 +40,11 @@ pub fn copy_and_hash(
         if n == 0 {
             break;
         }
-        destination.write_all(&buffer[..n])?;
+        observe(&buffer[..n]);
         hash.update(&buffer[..n]);
         length += n as u64;
     }
-    destination.flush()?;
-    Ok((length, format!("{:x}", hash.finalize())))
+    Ok((length, hex::encode(hash.finalize())))
 }
 
 fn git(repo: &Path) -> Command {
@@ -184,7 +180,7 @@ mod tests {
 
     #[test]
     fn one_pass_verification_rejects_changed_bytes_or_size() {
-        let oid = format!("{:x}", sha1::Sha1::digest(b"blob 3\0abc"));
+        let oid = hex::encode(sha1::Sha1::digest(b"blob 3\0abc"));
         assert!(verify_blob::<sha1::Sha1>(&b"abc"[..], 3, &oid).is_ok());
         assert!(verify_blob::<sha1::Sha1>(&b"abd"[..], 3, &oid).is_err());
         assert!(verify_blob::<sha1::Sha1>(&b"abc"[..], 4, &oid).is_err());

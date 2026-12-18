@@ -68,7 +68,7 @@ fn version_hashes_the_executing_file_outside_a_repository() {
     let directory = tempdir().unwrap();
     let output = autoreview(directory.path(), &["--version"]);
     let bytes = fs::read(env!("CARGO_BIN_EXE_autoreview")).unwrap();
-    let digest = format!("{:x}", Sha256::digest(bytes));
+    let digest = hex::encode(Sha256::digest(bytes));
     assert!(output.status.success());
     assert_eq!(
         String::from_utf8(output.stdout).unwrap(),
@@ -97,7 +97,7 @@ fn captures_pinned_bytes_in_both_git_object_formats() {
             actual,
             serde_json::json!({
                 "commit":commit, "blob":blob, "path":name, "mode":"100644",
-                "bytes":original.len(), "sha256":format!("{:x}",Sha256::digest(&original))
+                "bytes":original.len(), "sha256":hex::encode(Sha256::digest(&original))
             })
         );
     }
@@ -110,7 +110,7 @@ fn empty_committed_file_and_failure_paths_are_distinct() {
     let file = "nested/report [draft].txt";
     let actual = manifest(repo, "HEAD", file);
     assert_eq!(actual["bytes"], 0);
-    assert_eq!(actual["sha256"], format!("{:x}", Sha256::digest([])));
+    assert_eq!(actual["sha256"], hex::encode(Sha256::digest([])));
     for (revision, path) in [
         ("HEAD", "nested"),
         ("HEAD", "absent"),
