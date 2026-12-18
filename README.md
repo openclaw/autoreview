@@ -1,6 +1,6 @@
 # Auto Review
 
-This repository is building the native successor to the [Auto Review agent skill](https://github.com/openclaw/agent-skills/tree/main/skills/autoreview). For a review today, use the released agent skill. The development binary can freeze a regular file from a Git commit and submit a complete reviewer response to a waiting OpenClaw guest exchange on Linux or macOS. The released helper still owns review preparation and verdict publication.
+This repository is building the native successor to the [Auto Review agent skill](https://github.com/openclaw/agent-skills/tree/main/skills/autoreview). For a review today, use the released agent skill. The development binary verifies committed file identities, decodes terminal reviewer responses, checks Amp execution streams and OpenClaw model identity, and submits responses to live POSIX guest exchanges. The released helper still owns review preparation, reviewer launch and verdict publication.
 
 ## Try the native capture
 
@@ -15,6 +15,23 @@ cargo run --locked -- --build-info
 Capture paths are UTF-8, literal, repository-root-relative Git paths. Symlinks, directories, missing paths and invalid revisions produce a nonzero exit. This low-level diagnostic accepts file bytes; review admission and reviewer delivery are separate milestones. The legacy `--version` probe hashes the executing binary and needs neither Git nor a configured reviewer.
 
 See [the redesign specification](SPEC.md) for compatibility, cross-platform tests, release signing, package distribution and the separate follow-up backlog for other skills.
+
+The capture diagnostic computes content SHA-256 and verifies the Git blob ID during one read from Git. To compare release executables on the same 128 MiB fixture, run `node scripts/measure-capture.mjs <first-binary> <second-binary>`. Each measurement checks the complete manifest.
+
+## Qualify a reviewer
+
+Build with `cargo build --locked --release`. Pass the shipped v0.9.1 helper and the Rust executable to the qualification driver. For example:
+
+```sh
+node scripts/check-engine.mjs /path/to/v0.9.1/skills/autoreview/scripts/autoreview target/release/autoreview codex
+node scripts/check-engine.mjs /path/to/v0.9.1/skills/autoreview/scripts/autoreview target/release/autoreview pi --fixture-provider
+```
+
+The driver commits an inclusive discount threshold, introduces an off-by-one regression and requires a finding at the changed line. It invokes the selected installed CLI through the reference's isolation policy, passes its terminal response to Rust and compares the result before the reference publishes a verdict. Use `--bin <absolute-path>` to select a particular CLI. A configured run uses the operator's existing provider route. Amp requires a qualified POSIX install and an enrolled API key.
+
+Claude, Pi and direct OpenClaw can use `--fixture-provider` to send synthetic evidence to a temporary loopback endpoint with isolated test configuration. The endpoint checks that it received the changed bytes and that the reviewer has the expected tool inventory. Claude also supports `--stream` to exercise JSONL. These runs qualify real CLI transport with deterministic responses. Hosted model qualification uses the configured route separately. In CI, the Pi and Claude package tests verify pinned archive digests before executing the vendor binaries.
+
+`decode-result` reads the terminal payload selected by the adapter. Codex selects its final-message file, Pi supplies printed output, and Claude can supply JSON, a JSON array or JSONL. A malformed final result supersedes earlier messages. Amp's private result file is eligible only after independent stream, process and file checks. `check-amp-stream` verifies the single adapter invocation and returns its success boolean. `openclaw-completion` checks the bounded terminal envelope and optional selected model and returns its final text and effective model. None of these diagnostic commands publishes a review verdict.
 
 ## Test an OpenClaw handoff
 

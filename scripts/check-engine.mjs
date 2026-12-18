@@ -1,0 +1,238 @@
+// End-to-end migration fixture. The tagged helper still owns admission,
+// process isolation and verdict publication. Rust selects the terminal object.
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { parseArgs } from "node:util";
+
+const {positionals, values} = parseArgs({allowPositionals: true, options: {
+  "fixture-provider": {type: "boolean"}, bin: {type: "string"}, model: {type: "string"},
+  stream: {type: "boolean"}, timeout: {type: "string", default: "120"},
+}});
+assert.equal(positionals.length, 3, "usage: node scripts/check-engine.mjs <v0.9.1-helper> <native-binary> <engine> [--bin PATH] [--fixture-provider]");
+const [helper, native] = positionals.slice(0, 2).map(p => resolve(p));
+const engine = positionals[2];
+assert.ok(["codex","claude","pi","openclaw","amp"].includes(engine));
+const fixture = values["fixture-provider"] === true;
+assert.ok(!fixture || ["claude","pi","openclaw"].includes(engine));
+const timeout = Number(values.timeout);
+assert.ok(Number.isSafeInteger(timeout) && timeout > 0);
+assert.equal(createHash("sha256").update(readFileSync(helper)).digest("hex"),
+  "ec12a9767b33f5f1cf9172879626d1399c4b0e41ea6177a15c60980ac385ba47");
+
+const report = {findings: [{title: "Include the discount threshold", body: "An order of exactly 100 must qualify.",
+  priority: "P2", confidence: 1, category: "regression", code_location: {file_path: "discount.js", line: 3},
+  source_attribution: null}], overall_correctness: "patch is incorrect", overall_confidence: 1,
+  overall_explanation: "The inclusive threshold became exclusive.", review_completion: "complete"};
+const reportText = JSON.stringify(report);
+const changedLine = "return total > 100;";
+const root = mkdtempSync(join(tmpdir(), "autoreview-engine-"));
+const repo = join(root, "repo");
+const env = fixture ? Object.fromEntries(Object.entries(process.env).filter(([k]) =>
+  ["PATH","Path","SystemRoot","SYSTEMROOT","WINDIR","ComSpec","COMSPEC","PATHEXT","TMPDIR","TEMP","TMP","LANG"].includes(k))) : {...process.env};
+
+function sendSSE(res, event, data) {
+  res.write((event ? "event: " + event + "\n" : "") + "data: " + JSON.stringify(data) + "\n\n");
+}
+
+function openaiResponse(res, body) {
+  const message = {role: "assistant", content: reportText};
+  const base = {id: "chatcmpl-fixture", created: 1, model: body.model};
+  if (!body.stream) {
+    res.writeHead(200, {"Content-Type": "application/json"});
+    res.end(JSON.stringify({...base, object: "chat.completion", choices: [{index: 0, message, finish_reason: "stop"}]}));
+    return;
+  }
+  res.writeHead(200, {"Content-Type":"text/event-stream"});
+  for (const [delta, finish_reason] of [[message, null], [{}, "stop"]]) {
+    sendSSE(res, "", {...base, object: "chat.completion.chunk", choices: [{index: 0, delta, finish_reason}]});
+  }
+  res.end("data: [DONE]\n\n");
+}
+
+function anthropicResponse(res, body) {
+  const schemaTool = body.tools?.find(tool => tool.name === "StructuredOutput");
+  const seenResult = body.messages.some(msg => Array.isArray(msg.content) &&
+    msg.content.some(block => block.type === "tool_result"));
+  const tool = schemaTool && !seenResult;
+  const block = tool ? {type:"tool_use", id:"toolu_fixture", name:schemaTool.name, input:report} :
+    {type:"text", text:reportText};
+  const stop = tool ? "tool_use" : "end_turn";
+  const message = {id:"msg_fixture", type:"message", role:"assistant", model:body.model,
+    content:[block], stop_reason:stop, stop_sequence:null, usage:{input_tokens:10, output_tokens:20}};
+  if (!body.stream) {
+    res.writeHead(200, {"Content-Type":"application/json"});
+    res.end(JSON.stringify(message));
+    return;
+  }
+  res.writeHead(200, {"Content-Type":"text/event-stream"});
+  const event = (type, extra) => sendSSE(res, type, {type, ...extra});
+  event("message_start", {message:{...message, content:[], stop_reason:null}});
+  event("content_block_start", {index:0, content_block:tool ? {...block, input:{}} : {...block, text:""}});
+  event("content_block_delta", {index:0, delta:tool ? {type:"input_json_delta", partial_json:reportText} :
+    {type:"text_delta", text:reportText}});
+  event("content_block_stop", {index:0});
+  event("message_delta", {delta:{stop_reason:stop, stop_sequence:null}, usage:{output_tokens:20}});
+  event("message_stop", {});
+  res.end();
+}
+
+let server;
+let requests = 0;
+let delivered = false;
+let fixtureError;
+async function configureFixture() {
+  server = createServer(async (req, res) => {
+    try {
+      const pathname = new URL(req.url, "http://localhost").pathname;
+      if (req.method !== "POST" || !["/v1/chat/completions","/v1/messages","/v1/messages/count_tokens"].includes(pathname)) {
+        res.writeHead(404).end();
+        return;
+      }
+      assert.ok(req.headers["x-api-key"] === "fixture" || req.headers.authorization === "Bearer fixture",
+        "provider did not receive the synthetic credential");
+      const chunks = [];
+      let bytes = 0;
+      for await (const chunk of req) {
+        bytes += chunk.length;
+        assert.ok(bytes <= 4_000_000,"synthetic request exceeds fixture budget");
+        chunks.push(chunk);
+      }
+      const body = JSON.parse(Buffer.concat(chunks));
+      if (pathname.endsWith("/count_tokens")) {
+        res.writeHead(200, {"Content-Type":"application/json"}).end('{"input_tokens":100}');
+        return;
+      }
+      requests++;
+      delivered ||= JSON.stringify(body.messages).includes(changedLine);
+      assert.ok((body.tools || []).every(t => pathname === "/v1/messages" && t.name === "StructuredOutput"),
+        "unexpected reviewer tool inventory");
+      if (pathname === "/v1/messages") anthropicResponse(res, body);
+      else openaiResponse(res, body);
+    } catch (error) {
+      fixtureError = error;
+      res.writeHead(400).end();
+    }
+  });
+  await new Promise((yes,no) => { server.once("error",no); server.listen(0,"127.0.0.1",yes); });
+  const url = "http://127.0.0.1:" + server.address().port;
+  const home = join(root, "home");
+  mkdirSync(home, {mode:0o700});
+  Object.assign(env, {HOME:home, USERPROFILE:home, NO_PROXY:"127.0.0.1", no_proxy:"127.0.0.1"});
+  const model = {id:"reviewer", name:"Fixture reviewer", contextWindow:64000, maxTokens:4096, input:["text"], reasoning:false};
+  const provider = {baseUrl:url + "/v1", api:"openai-completions", apiKey:"fixture", models:[model]};
+  if (engine === "pi") {
+    const dir = join(home, "pi");
+    mkdirSync(dir, {mode:0o700});
+    Object.assign(env, {PI_CODING_AGENT_DIR:dir, PI_OFFLINE:"1", PI_SKIP_VERSION_CHECK:"1"});
+    writeFileSync(join(dir,"models.json"), JSON.stringify({providers:{fixture:provider}}));
+    return ["--model","fixture/reviewer"];
+  }
+  if (engine === "claude") {
+    Object.assign(env, {ANTHROPIC_BASE_URL:url, ANTHROPIC_API_KEY:"fixture",
+      CLAUDE_CONFIG_DIR:home, CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:"1"});
+    return ["--model","claude-sonnet-4-6"];
+  }
+  const config = join(home, "openclaw.json");
+  // This test provider has a single ephemeral loopback address and a synthetic key.
+  // Scope private-network admission to that provider in the disposable config.
+  writeFileSync(config, JSON.stringify({models:{providers:{fixture:{...provider,request:{allowPrivateNetwork:true}}}},
+    agents:{defaults:{model:{primary:"fixture/reviewer"}}}}));
+  Object.assign(env, {OPENCLAW_HOME:home, OPENCLAW_STATE_DIR:join(home,"state"), OPENCLAW_CONFIG_PATH:config});
+  return ["--openclaw-config",config,"--model","fixture/reviewer"];
+}
+
+// The runtime adapter selects the authoritative payload before this hook.
+// Compare each real response to the tagged parser, then let the reference
+// validate the native object against the actual pass and publish the verdict.
+const bridge = `
+import json, pathlib, runpy, subprocess, sys
+helper, binary, marker = sys.argv[1:4]
+sys.argv = [helper, *sys.argv[4:]]
+entry = runpy.run_path(helper)["sanitized_main"]
+owner = entry.__globals__
+legacy = owner["extract_json"]
+if sys.argv[sys.argv.index("--engine")+1] == "openclaw":
+    original_completion = owner["openclaw_final_output"]
+    def completion(raw, selected, effective_models):
+        expected = original_completion(raw, selected, effective_models)
+        flags = ["--model",selected] if selected else []
+        result = subprocess.run([binary,"openclaw-completion",*flags],input=raw.encode(),capture_output=True)
+        if result.returncode:
+            raise SystemExit("native completion refused an admitted OpenClaw response")
+        actual = json.loads(result.stdout)
+        if actual["final"] != expected or (actual["effective_model"] and actual["effective_model"] not in effective_models):
+            raise SystemExit("native OpenClaw model or final payload mismatch")
+        return actual["final"]
+    owner["openclaw_final_output"] = completion
+if sys.argv[sys.argv.index("--engine")+1] == "amp":
+    original_attestation = owner["attest_amp_stream"]
+    def attest(raw, workspace):
+        expected = original_attestation(raw, workspace)
+        result = subprocess.run([binary,"check-amp-stream","--workspace",str(workspace)],input=raw.encode(),capture_output=True)
+        if result.returncode or json.loads(result.stdout) is not expected:
+            raise SystemExit("native Amp attestation disagreed with v0.9.1")
+        return expected
+    owner["attest_amp_stream"] = attest
+def decode(raw):
+    result = subprocess.run([binary, "decode-result"], input=raw.encode("utf-8"), capture_output=True)
+    expected = legacy(raw)
+    if result.returncode or json.loads(result.stdout) != expected:
+        raise SystemExit("native terminal decoder disagreed with v0.9.1")
+    pathlib.Path(marker).touch()
+    return json.loads(result.stdout)
+owner["extract_json"] = decode
+sys.exit(entry())
+`;
+
+try {
+  mkdirSync(repo);
+  const git = (...args) => execFileSync("git", ["-c","user.name=Fixture","-c","user.email=fixture@example.invalid",
+    "-c","commit.gpgSign=false","-c","core.autocrlf=false", ...args], {cwd:repo, stdio:"pipe"});
+  git("init","-q","--template=");
+  const filename = join(repo,"discount.js");
+  const source = "export function discounted(total) {\n  // Orders of exactly 100 qualify too.\n  return total >= 100;\n}\n";
+  writeFileSync(filename,source);
+  git("add","--","discount.js"); git("commit","-qm","inclusive discount threshold");
+  writeFileSync(filename,source.replace("return total >= 100;",changedLine));
+  git("commit","-qam","change discount calculation");
+  const extra = fixture ? await configureFixture() : values.model ? ["--model",values.model] : [];
+  const statusPath = join(root,"status.json"), reportPath = join(root,"report.json"), marker = join(root,"native-decoded");
+  const python = process.env.PYTHON || (process.platform === "win32" ? "python" : "python3");
+  const args = ["-I","-B","-c",bridge,helper,native,marker,"--mode","commit","--engine",engine,
+    "--max-priority","P3","--expect-findings","--engine-timeout-seconds",String(timeout),
+    "--json-output",reportPath,"--status-output",statusPath,...extra];
+  if (values.bin) args.push("--" + engine + "-bin",resolve(values.bin));
+  if (values.stream) args.push("--stream-engine-output");
+  if (engine === "claude") args.push("--no-tools","--no-web-search");
+  if (engine === "codex") args.push("--codex-no-fallback","--no-web-search");
+  const child = spawn(python,args,{cwd:repo,env,stdio:["ignore","pipe","pipe"],timeout:(timeout*4+60)*1000});
+  let diagnostic = "";
+  for (const stream of [child.stdout,child.stderr]) stream.on("data",buf => {diagnostic=(diagnostic+buf).slice(-16000);});
+  const code = await new Promise((yes,no) => {child.once("error",no);child.once("close",yes);});
+  const status = existsSync(statusPath) ? JSON.parse(readFileSync(statusPath)) : {};
+  if (fixtureError) throw fixtureError;
+  if (code !== 0) {
+    // Keep provider output and operator configuration out of qualification logs.
+    const kind = /authenticat|log[ -]?in|API_KEY/i.test(diagnostic) ? "authentication" :
+      /configuration could not be read/i.test(diagnostic) ? "configuration read" :
+      /unsupported|requires |missing from --help|not found/i.test(diagnostic) ? "CLI capability" :
+      status.reason || "review";
+    throw Error(`${engine}: ${kind} failed, exit ${code}, status ${status.status ?? "unpublished"}, provider requests ${requests}`);
+  }
+  assert.equal(status.status,"findings");
+  assert.equal(status.report_produced,true);
+  assert.ok(existsSync(marker),"native decoder did not run");
+  const actual = JSON.parse(readFileSync(reportPath));
+  assert.ok(actual.findings.some(f => f.code_location.file_path === "discount.js" && f.code_location.line === 3));
+  if (fixture) assert.ok(delivered && requests > 0, "provider never received the committed change");
+  console.log(JSON.stringify({engine,provider:fixture?"loopback":"configured",status:status.status,exit:code,
+    native_decoded:true,fixture_requests:requests,location:"discount.js:3"}));
+} finally {
+  if (server) {server.closeAllConnections(); await new Promise(yes => server.close(yes));}
+  rmSync(root,{recursive:true,force:true});
+}

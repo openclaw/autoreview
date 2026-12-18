@@ -1,0 +1,59 @@
+import assert from "node:assert/strict";
+import {execFileSync} from "node:child_process";
+import {createHash} from "node:crypto";
+import {createWriteStream, mkdtempSync, rmSync, statSync} from "node:fs";
+import {tmpdir} from "node:os";
+import {join, resolve} from "node:path";
+import {Readable, Transform} from "node:stream";
+import {pipeline} from "node:stream/promises";
+
+// Pinned release artifacts from the first CLI line with --no-approve.
+const piDigests = {
+  "darwin-arm64":"7d8ea65dbbf4e1ef0f309fb17e21780c6d61e20334c66135e5513ceac230584a",
+  "darwin-x64":"89d6225488c855bfeacd8f2fe8645b10defd91aeabf7f04273ee950668e8e2ef",
+  "linux-arm64":"92a9fab642847f7d22bb5014b5f40a7165d7acd6e1e504e47ca14242bc4885b8",
+  "linux-x64":"0c92e73a0cd8c0d4060e29dbe677071917461703edd2c0e81ea80c14c32a0daa",
+  "windows-arm64":"c5374880cf32e0dc863249a1bfaefb427e3f44574cb8b1b834a4b27078bb658d",
+  "windows-x64":"84d46dd580671560a11236ef659c21bd18a3f94b881731396702ca28339c27d4",
+};
+const claudeDigests = {
+  "darwin-arm64":"vqtx3kS3r1hNLMk+N8JMG5J4kcLHIbI3t/NSIdcFQZrRVCFA6NtcxJyn/B+Sf3GxJaFJOCEfoBQXsFo10+Oj9A==",
+  "darwin-x64":"yCJe1vp7juHg3xVyk0Ts8b+mcEylCo6aINg7yC7r1eI8BKfm1DT15htxl1riz3y+B1FV25emIK90d7rH+zFjLA==",
+  "linux-arm64":"Q6Qh6qFmwuBG9rQFiDR6bY3XkFnwTN9AAPrnnDgBvr9sbg1Ql5wrf0lfoCDiV369EUHOzxI4i5OdHW9Vf2/oeA==",
+  "linux-x64":"+m01urgelnI+VJxPaKPEK0wixgq42uZ8PeCaUk5tX/8YoDBvSmC/REVQG2jQfJAr8dxunpjJ600FvLrcj1WWTw==",
+  "win32-arm64":"m/PZ8nO0Fi6FB7DpTFeHVln1useFjEEDXF1wVylxl34+Kf78s2KJVCNKozF/b/MO6jjVkewFQl+1hW5xZkaV7A==",
+  "win32-x64":"g2aYBzYM5YTDio0ulAoGIGgtGRMa08WAecer4wuOUrKPwVPRfyRdmoZI01BNS8jF9yupDmQycBMuBcVui/VGNw==",
+};
+const [engine, helper, native] = process.argv.slice(2);
+assert.ok(["claude","pi"].includes(engine) && helper && native);
+const windows = process.platform === "win32";
+const pi = engine === "pi";
+const platform = (pi && windows ? "windows" : process.platform) + "-" + process.arch;
+const expected = (pi ? piDigests : claudeDigests)[platform];
+assert.ok(expected, "unsupported CLI package target");
+const name = pi ? "pi-" + platform + (windows ? ".zip" : ".tar.gz") : "claude-code-" + platform + "-2.1.296.tgz";
+const url = pi ? "https://github.com/earendil-works/pi/releases/download/v0.79.0/" + name :
+  "https://registry.npmjs.org/@anthropic-ai/claude-code-" + platform + "/-/" + name;
+const dir = mkdtempSync(join(tmpdir(),"autoreview-engine-package-"));
+try {
+  const archive = join(dir,name);
+  const response = await fetch(url,
+    {signal:AbortSignal.timeout(120000)});
+  assert.ok(response.ok && response.body, "failed to fetch pinned CLI archive: " + response.status);
+  const digest = createHash(pi ? "sha256" : "sha512");
+  await pipeline(Readable.fromWeb(response.body),new Transform({transform(data, _, callback) {
+    digest.update(data); callback(null,data);
+  }}),createWriteStream(archive,{flags:"wx",mode:0o600}));
+  assert.equal(digest.digest(pi ? "hex" : "base64"),expected);
+  const tar = windows ? join(process.env.SystemRoot,"System32","tar.exe") : "tar";
+  const entries = execFileSync(tar,["-tf",archive],{encoding:"utf8"}).split(/\r?\n/);
+  execFileSync(tar,["-xf",archive,"-C",dir]);
+  const names = entries.filter(path => path && [engine,engine+".exe"].includes(path.split("/").pop()) &&
+    statSync(join(dir,path)).isFile());
+  assert.equal(names.length,1,"archive must contain one engine executable");
+  const binary = join(dir,names[0]);
+  assert.match(execFileSync(binary,["--version"],{encoding:"utf8"}),pi ? /\b0\.79\.0\b/ : /\b2\.1\.296\b/);
+  const args = [resolve("scripts/check-engine.mjs"),helper,native,engine,"--bin",binary,"--fixture-provider"];
+  execFileSync(process.execPath,args,{stdio:"inherit"});
+  if (!pi) execFileSync(process.execPath,[...args,"--stream"],{stdio:"inherit"});
+} finally {rmSync(dir,{recursive:true,force:true});}

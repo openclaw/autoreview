@@ -35,14 +35,18 @@ jobs:
         run: cargo +stable build --locked --release
       - name: Verify bounded committed blob capture
         if: matrix.os == 'ubuntu-24.04'
-        run: bash scripts/check-capture-memory.sh target/release/autoreview
+        run: |
+          bash scripts/check-capture-memory.sh target/release/autoreview
+          node scripts/measure-capture.mjs target/release/autoreview
       - name: Fetch pinned reference
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: openclaw/agent-skills
           ref: 8e13776f366576e12da16c01002017dcb139d3fe
           path: target/qualification-reference
-          sparse-checkout: skills/autoreview/scripts
+          sparse-checkout: |
+            skills/autoreview/scripts
+            skills/autoreview/tests
           persist-credentials: false
       - name: Compare observed behavior to v0.9.1
         shell: bash
@@ -50,6 +54,15 @@ jobs:
           native=target/release/autoreview
           if [[ "$RUNNER_OS" == Windows ]]; then native+=.exe; fi
           node scripts/check-reference.mjs target/qualification-reference/skills/autoreview/scripts/autoreview "$native"
+          node scripts/check-terminal-parity.mjs target/qualification-reference "$native"
+      - name: Exercise installed Pi and Claude Code with loopback providers
+        shell: bash
+        run: |
+          native=target/release/autoreview
+          if [[ "$RUNNER_OS" == Windows ]]; then native+=.exe; fi
+          helper=target/qualification-reference/skills/autoreview/scripts/autoreview
+          node scripts/check-engine-package.mjs pi "$helper" "$native"
+          node scripts/check-engine-package.mjs claude "$helper" "$native"
       - name: Compare full review outcomes with native POSIX response submission
         if: runner.os != 'Windows'
         run: node scripts/check-handoff.mjs target/qualification-reference/skills/autoreview/scripts/autoreview target/release/autoreview

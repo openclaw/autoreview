@@ -1,16 +1,48 @@
 mod capture;
+mod engine;
 #[cfg(unix)]
 mod handoff;
+mod result;
 
 use std::env;
 use std::fs::File;
 use std::io;
+use std::io::Read;
 use std::process::ExitCode;
 
-const HELP: &str = "autoreview --version\nautoreview --build-info\nautoreview capture --commit <revision> --path <repository-relative path>\nautoreview --native-submit <handoff> <response>\n\nCapture prints the identity of one committed Git blob. Native submission delivers a response to a live OpenClaw exchange.";
+const HELP: &str = "autoreview --version\nautoreview --build-info\nautoreview capture --commit <revision> --path <repository-relative path>\nautoreview --native-submit <handoff> <response>\nautoreview decode-result\nautoreview openclaw-completion [--model provider/model]\nautoreview check-amp-stream --workspace <private-review-directory>\n\nThe result commands read reviewer output from stdin. The review owner verifies execution success and finding scope.";
 
 fn run(args: &[String]) -> io::Result<()> {
     match args {
+        [cmd, tail @ ..] if cmd == "openclaw-completion" => {
+            let selected = match tail {
+                [] => None,
+                [flag, value] if flag == "--model" => Some(value.as_str()),
+                _ => {
+                    return Err(io::Error::other(
+                        "expected openclaw-completion [--model selected]",
+                    ));
+                }
+            };
+            let mut bytes = Vec::new();
+            io::stdin().lock().take(2_000_001).read_to_end(&mut bytes)?;
+            println!("{}", engine::openclaw_completion(&bytes, selected)?);
+        }
+        [cmd, flag, workspace] if cmd == "check-amp-stream" && flag == "--workspace" => {
+            let mut input = String::new();
+            io::stdin()
+                .lock()
+                .take(8_000_001)
+                .read_to_string(&mut input)?;
+            println!("{}", engine::amp_attestation(&input, workspace.as_ref())?);
+        }
+        [cmd] if cmd == "decode-result" => {
+            let mut payload = String::new();
+            io::stdin().lock().read_to_string(&mut payload)?;
+            let report = result::decode(&payload)?;
+            serde_json::to_writer(io::stdout().lock(), &report)?;
+            println!();
+        }
         [flag, _root, _spool] if flag == "--native-submit" => {
             #[cfg(unix)]
             handoff::submit(_root.as_ref(), _spool.as_ref())
