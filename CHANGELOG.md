@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* The development executable can perform a single-pass Codex review of a root or single-parent text commit with an explicit API identity. Capture, process supervision, scope validation and report/status publication run in Rust. The production skill continues to select the released helper.
+
 * Committed-file identity capture verifies Git and content hashes in one streamed read and uses no temporary file. The hash implementation uses ARM SHA instructions when available.
 * Native terminal decoding covers direct, wrapped, fenced and event-stream responses. Amp stream validation binds the reported tool call to its result. OpenClaw completion validation checks terminal success and model selection.
 * Terminal decoding reads the final JSONL record first and skips interim report extraction when a JSON array contains a terminal result.

@@ -1,10 +1,15 @@
 mod capture;
+mod codex;
+mod commit;
+mod destination;
 mod engine;
 #[cfg(unix)]
 mod handoff;
 #[cfg(unix)]
 mod private;
 mod result;
+mod review;
+mod verdict;
 
 use std::env;
 use std::fs::File;
@@ -12,7 +17,7 @@ use std::io;
 use std::io::Read;
 use std::process::ExitCode;
 
-const HELP: &str = "autoreview --version\nautoreview --build-info\nautoreview capture --commit <revision> --path <repository-relative path>\nautoreview --native-submit <handoff> <response>\nautoreview decode-result\nautoreview openclaw-completion [--model provider/model]\nautoreview openclaw-policy\nautoreview check-amp-stream --workspace <private-review-directory>\nautoreview amp-completion --runtime-dir <private-runtime> --exit-code <observed-exit>\n\nThe result commands read reviewer output from stdin. The review owner verifies execution success and finding scope.";
+const HELP: &str = "autoreview --mode commit [--commit REV] [--engine codex] [--dry-run] [--json-output PATH] [--status-output PATH]\nautoreview --version\nautoreview --build-info\nautoreview capture --commit <revision> --path <repository-relative path>\nautoreview --native-submit <handoff> <response>\nautoreview decode-result\nautoreview openclaw-completion [--model provider/model]\nautoreview openclaw-policy\nautoreview check-amp-stream --workspace <private-review-directory>\nautoreview amp-completion --runtime-dir <private-runtime> --exit-code <observed-exit>\n\nThe result commands read reviewer output from stdin. The review owner verifies execution success and finding scope.";
 
 fn read_amp_stream() -> io::Result<String> {
     let mut input = String::new();
@@ -120,8 +125,15 @@ fn run(args: &[String]) -> io::Result<()> {
 }
 
 fn main() -> ExitCode {
-    match run(&env::args().skip(1).collect::<Vec<_>>()) {
-        Ok(()) => ExitCode::SUCCESS,
+    let args = env::args().skip(1).collect::<Vec<_>>();
+    let review =
+        args.first().is_some_and(|s| s.starts_with("--")) && args.iter().any(|s| s == "--mode");
+    match if review {
+        review::run(&args)
+    } else {
+        run(&args).map(|_| 0)
+    } {
+        Ok(code) => ExitCode::from(code),
         Err(error) => {
             eprintln!("autoreview: {error}");
             ExitCode::FAILURE

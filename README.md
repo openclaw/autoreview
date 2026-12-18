@@ -2,6 +2,19 @@
 
 This repository is building the native successor to the [Auto Review agent skill](https://github.com/openclaw/agent-skills/tree/main/skills/autoreview). For a review today, use the released agent skill. The development binary verifies committed file identities, decodes terminal reviewer responses, checks Amp execution streams and OpenClaw model identity, and submits responses to live POSIX guest exchanges. The released helper still owns review preparation, reviewer launch and verdict publication.
 
+## Run a native commit review
+
+From a working tree, run the development binary with an installed Codex CLI and an explicitly configured `CODEX_API_KEY`. To review the current commit and get machine-readable output, choose report paths outside the checkout.
+
+```sh
+autoreview --mode commit --commit HEAD --engine codex --max-priority P2 \
+  --json-output ../review.json --status-output ../review-status.json
+```
+
+This development route reviews a single commit (including a root) in one pass. The reviewer receives the entire parent and commit versions of admitted regular UTF-8 source and text files. It refuses merges, missing history, protected or unsupported paths, binary content, and candidates that exceed the prompt budget. `--dry-run` checks capture and Codex startup. Add `--codex-bin` to select an installed executable.
+
+The native runner uses a private temporary workspace, the public Codex API route, and the model selected by `--model` or `AUTOREVIEW_CODEX_MODEL`. File login, keyring and configured-provider routing remain migration work. It checks the commit, index and working tree before dispatch and again before publication. Read the status for each invocation. A failure can leave a previous JSON report on disk. Concurrent writers to either destination are refused. Each output has a zero-byte sibling lock file that can be reused after an interruption. Exit 0 indicates a clean or qualifying result, exit 1 indicates findings, an incorrect verdict or failure, and exit 2 indicates an incomplete review. `--expect-findings` makes an accepted finding the success condition.
+
 ## Try the native capture
 
 Install Rust and Git, then run from this checkout:

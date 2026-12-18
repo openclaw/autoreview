@@ -147,3 +147,105 @@ fn symlink_tree_entry_is_rejected_even_when_checkout_materializes_it_as_text() {
     assert!(!result.status.success());
     assert!(result.stdout.is_empty());
 }
+
+#[test]
+fn native_commit_refuses_unsupported_input_before_launch() {
+    let directory = tempdir().unwrap();
+    let repo = directory.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "--template="]);
+    let status = directory.path().join("status.json");
+    for (name, body) in [
+        ("settings.secret.txt", "SECRET_FIXTURE"),
+        ("binary.js", "\0\u{0001}"),
+    ] {
+        fs::write(repo.join(name), body).unwrap();
+        git(&repo, &["add", "--", name]);
+        git(&repo, &["commit", "-qm", "unsupported input"]);
+        fs::write(&status, "old clean status").unwrap();
+        let out = autoreview(
+            &repo,
+            &[
+                "--mode",
+                "commit",
+                "--codex-bin",
+                "missing-reviewer",
+                "--status-output",
+                status.to_str().unwrap(),
+            ],
+        );
+        assert!(!out.status.success());
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(err.contains("admission"), "{err}");
+        assert!(!err.contains("SECRET_FIXTURE"));
+        assert!(!status.exists());
+    }
+}
+
+#[test]
+fn native_commit_refuses_output_aliases_before_clearing_status() {
+    let directory = tempdir().unwrap();
+    let repo = directory.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "--template="]);
+    let json = directory.path().join("report.json");
+    let status = directory.path().join("status.json");
+    fs::write(&json, "prior report").unwrap();
+    fs::hard_link(&json, &status).unwrap();
+    let out = autoreview(
+        &repo,
+        &[
+            "--mode",
+            "commit",
+            "--json-output",
+            json.to_str().unwrap(),
+            "--status-output",
+            status.to_str().unwrap(),
+        ],
+    );
+    assert!(!out.status.success());
+    assert!(String::from_utf8(out.stderr).unwrap().contains("distinct"));
+    assert_eq!(fs::read(&status).unwrap(), b"prior report");
+}
+
+#[test]
+fn native_commit_serializes_writers_and_rejects_filesystem_aliases() {
+    let base = tempdir().unwrap();
+    let repo = base.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "--template="]);
+    let status = base.path().join("status.json");
+    fs::write(&status, b"prior").unwrap();
+    let lock = fs::File::create(base.path().join(".status.json.autoreview.lock")).unwrap();
+    fs2::FileExt::try_lock_exclusive(&lock).unwrap();
+    let out = autoreview(
+        &repo,
+        &[
+            "--mode",
+            "commit",
+            "--status-output",
+            status.to_str().unwrap(),
+        ],
+    );
+    assert!(String::from_utf8(out.stderr).unwrap().contains("in use"));
+    assert_eq!(fs::read(&status).unwrap(), b"prior");
+    let a = base.path().join("é.json");
+    let b = base.path().join("e\u{301}.json");
+    fs::write(&a, "probe").unwrap();
+    let aliases = b.exists();
+    fs::remove_file(&a).unwrap();
+    if aliases {
+        let out = autoreview(
+            &repo,
+            &[
+                "--mode",
+                "commit",
+                "--json-output",
+                a.to_str().unwrap(),
+                "--status-output",
+                b.to_str().unwrap(),
+            ],
+        );
+        assert!(String::from_utf8(out.stderr).unwrap().contains("distinct"));
+    }
+}

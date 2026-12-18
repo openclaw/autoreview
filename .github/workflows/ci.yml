@@ -69,6 +69,14 @@ jobs:
           node-version: 26.12.1
           cache: npm
           cache-dependency-path: scripts/qualification-packages/package-lock.json
+      - name: Validate the release crate
+        run: cargo +stable package --locked
+      - name: Qualify native archive and offline npm installation
+        shell: bash
+        run: |
+          native=target/release/autoreview
+          if [[ "$RUNNER_OS" == Windows ]]; then native+=.exe; fi
+          node scripts/qualify-packages.mjs "$native" target/distribution
       - name: Exercise published OpenClaw and Codex CLIs with loopback providers
         shell: bash
         run: |
@@ -108,20 +116,17 @@ jobs:
             codex_bin="$system_install/bin/codex"
           fi
           node scripts/check-engine.mjs "$helper" "$native" codex --bin "$codex_bin" --fixture-provider
+          archives=(target/distribution/autoreview-*.tar.gz)
+          [[ ${#archives[@]} == 1 && -f "${archives[0]}" ]]
+          mkdir "$install_root/autoreview"
+          tar -xzf "${archives[0]}" -C "$install_root/autoreview"
+          node scripts/check-native-review.mjs "$install_root/autoreview/${native##*/}" "$codex_bin" "$(command -v git)"
       - name: Compare full review outcomes with native POSIX response submission
         if: runner.os != 'Windows'
         run: node scripts/check-handoff.mjs target/qualification-reference/skills/autoreview/scripts/autoreview target/release/autoreview
       - name: Measure near-limit handoff RSS and elapsed time
         if: matrix.os == 'ubuntu-24.04'
         run: node scripts/measure-handoff.mjs target/release/autoreview
-      - name: Validate the release crate
-        run: cargo +stable package --locked
-      - name: Qualify native archive and offline npm installation
-        shell: bash
-        run: |
-          native=target/release/autoreview
-          if [[ "$RUNNER_OS" == Windows ]]; then native+=.exe; fi
-          node scripts/qualify-packages.mjs "$native" target/distribution
       - name: Exercise the Homebrew installation contract
         if: runner.os == 'macOS'
         run: bash scripts/check-brew.sh target/distribution

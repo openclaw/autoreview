@@ -1,0 +1,459 @@
+use std::collections::BTreeSet;
+use std::env;
+use std::ffi::OsString;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use sha1::{Digest, Sha1};
+use sha2::Sha256;
+
+pub struct Repository {
+    pub root: PathBuf,
+    git: PathBuf,
+    pub path: OsString,
+}
+
+pub struct Candidate {
+    pub commit: String,
+    pub parent: Option<String>,
+    pub paths: BTreeSet<String>,
+    pub evidence: String,
+}
+
+pub fn executable(name: &Path, path: &std::ffi::OsStr, repo: &Path) -> io::Result<PathBuf> {
+    let candidates = if name.is_absolute() {
+        vec![name.to_owned()]
+    } else if name.components().count() == 1 {
+        env::split_paths(path).map(|dir| dir.join(name)).collect()
+    } else {
+        return Err(io::Error::other(
+            "expected an executable name or absolute path",
+        ));
+    };
+    for mut file in candidates {
+        if cfg!(windows) && file.extension().is_none() {
+            file.set_extension("exe");
+        }
+        if file.is_absolute() && !file.starts_with(repo) {
+            if let Ok(real) = file.canonicalize() {
+                if real.is_file() && !real.starts_with(repo) {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        if real.metadata()?.permissions().mode() & 0o111 == 0 {
+                            continue;
+                        }
+                    }
+                    return Ok(real);
+                }
+            }
+        }
+    }
+    Err(io::Error::other(
+        "could not resolve an executable outside the reviewed repository",
+    ))
+}
+
+impl Repository {
+    pub fn open(cwd: &Path) -> io::Result<Self> {
+        let cwd = cwd.canonicalize()?;
+        let root = cwd
+            .ancestors()
+            .find(|p| p.join(".git").exists())
+            .ok_or_else(|| io::Error::other("run in a Git working tree"))?
+            .to_owned();
+        let dirs: Vec<_> = env::split_paths(&env::var_os("PATH").unwrap_or_default())
+            .filter(|p| p.is_absolute() && !p.starts_with(&root))
+            .filter_map(|p| p.canonicalize().ok())
+            .filter(|p| !p.starts_with(&root))
+            .collect();
+        let path = env::join_paths(dirs).map_err(io::Error::other)?;
+        let git = executable(Path::new("git"), &path, &root)?;
+        Ok(Self { root, git, path })
+    }
+
+    fn read(&self, args: &[&str], limit: usize) -> io::Result<Vec<u8>> {
+        let mut cmd = Command::new(&self.git);
+        cmd.env_clear().env("PATH", &self.path);
+        for key in ["SystemRoot", "WINDIR", "TEMP", "TMP", "TMPDIR"] {
+            if let Some(v) = env::var_os(key) {
+                cmd.env(key, v);
+            }
+        }
+        let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", null)
+            .env("GIT_GRAFT_FILE", null)
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_ALLOW_PROTOCOL", "")
+            .env("LC_ALL", "C");
+        let mut child = cmd
+            .current_dir(&self.root)
+            .args([
+                "--no-pager",
+                "--no-replace-objects",
+                "--literal-pathspecs",
+                "-c",
+                "core.fsmonitor=false",
+            ])
+            .args(args)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let mut bytes = Vec::new();
+        let result = child
+            .stdout
+            .take()
+            .unwrap()
+            .take(limit as u64 + 1)
+            .read_to_end(&mut bytes);
+        if result.is_err() || bytes.len() > limit {
+            let _ = child.kill();
+        }
+        let status = child.wait()?;
+        result?;
+        if bytes.len() > limit {
+            return Err(io::Error::other(
+                "candidate exceeds the native single-pass budget",
+            ));
+        }
+        if !status.success() {
+            return Err(io::Error::other(format!(
+                "git {} failed ({status})",
+                args[0]
+            )));
+        }
+        Ok(bytes)
+    }
+
+    pub fn snapshot(&self, signal: &std::sync::atomic::AtomicUsize) -> io::Result<Vec<u8>> {
+        let cancelled = || {
+            if signal.load(std::sync::atomic::Ordering::Acquire) != 0 {
+                Err(io::Error::other("interrupted"))
+            } else {
+                Ok(())
+            }
+        };
+        cancelled()?;
+        let mut state = Sha256::new();
+        state.update(self.pin("HEAD")?);
+        let index = self.read(&["ls-files", "--stage", "-z"], 16_000_000)?;
+        state.update((index.len() as u64).to_le_bytes());
+        state.update(&index);
+        let files = self.read(
+            &[
+                "ls-files",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+                "-z",
+            ],
+            16_000_000,
+        )?;
+        for raw in files.split(|b| *b == 0).filter(|v| !v.is_empty()) {
+            cancelled()?;
+            let rel = std::str::from_utf8(raw).map_err(io::Error::other)?;
+            if Path::new(rel)
+                .components()
+                .any(|p| !matches!(p, std::path::Component::Normal(_)))
+            {
+                return Err(io::Error::other("invalid working-tree snapshot path"));
+            }
+            state.update((raw.len() as u64).to_le_bytes());
+            state.update(raw);
+            let file = self.root.join(rel);
+            match file.symlink_metadata() {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    state.update(b"absent");
+                    continue;
+                }
+                Err(e) => return Err(e),
+                Ok(meta) if !meta.file_type().is_file() => {
+                    return Err(io::Error::other(
+                        "source snapshot requires regular working-tree files",
+                    ));
+                }
+                Ok(_) => (),
+            }
+            if file.canonicalize()? != file {
+                return Err(io::Error::other(
+                    "source snapshot requires an unlinked path",
+                ));
+            }
+            let mut open = std::fs::OpenOptions::new();
+            open.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                open.custom_flags(
+                    (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
+                );
+            }
+            let handle = open.open(file)?;
+            let meta = handle.metadata()?;
+            if !meta.is_file() {
+                return Err(io::Error::other("source changed during capture"));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                state.update(meta.permissions().mode().to_le_bytes());
+            }
+            state.update(b"file");
+            let checked = CancelReader {
+                inner: handle,
+                check: &cancelled,
+            };
+            let (len, digest) = crate::capture::hash_stream(checked, |_| {})?;
+            state.update(len.to_le_bytes());
+            state.update(digest);
+        }
+        Ok(state.finalize().to_vec())
+    }
+
+    pub fn pin(&self, revision: &str) -> io::Result<String> {
+        if revision.is_empty()
+            || revision.starts_with('-')
+            || revision.contains(':')
+            || revision.chars().any(char::is_whitespace)
+        {
+            return Err(io::Error::other("invalid commit revision"));
+        }
+        let bytes = self.read(
+            &[
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                &format!("{revision}^{{commit}}"),
+            ],
+            66,
+        )?;
+        let oid = std::str::from_utf8(&bytes)
+            .map_err(io::Error::other)?
+            .trim_end();
+        if !oid_ok(oid) {
+            return Err(io::Error::other("invalid Git commit identity"));
+        }
+        Ok(oid.to_owned())
+    }
+
+    pub fn capture(&self, revision: &str, limit: usize) -> io::Result<Candidate> {
+        let commit = self.pin(revision)?;
+        let bytes = self.read(&["cat-file", "commit", &commit], 4_000_000)?;
+        verify_object("commit", &bytes, &commit)?;
+        let mut headers = bytes.split(|&b| b == b'\n');
+        let tree = headers
+            .next()
+            .and_then(|s| s.strip_prefix(b"tree "))
+            .and_then(|s| std::str::from_utf8(s).ok());
+        if !tree.is_some_and(|t| t.len() == commit.len() && oid_ok(t)) {
+            return Err(io::Error::other("invalid raw commit tree"));
+        }
+        let mut parent = None;
+        for line in headers.take_while(|s| s.starts_with(b"parent ")) {
+            let p = std::str::from_utf8(&line[7..]).map_err(io::Error::other)?;
+            if p.len() != commit.len() || !oid_ok(p) || parent.is_some() {
+                return Err(io::Error::other(
+                    "commit review requires a root or single-parent commit",
+                ));
+            }
+            parent = Some(p.to_owned());
+        }
+        let mut args = vec![
+            "diff-tree",
+            "--root",
+            "--no-commit-id",
+            "-r",
+            "--raw",
+            "-z",
+            "--no-abbrev",
+            "--no-renames",
+            "--ignore-submodules=none",
+        ];
+        if let Some(p) = &parent {
+            if self.read(&["cat-file", "-t", p], 32).ok().as_deref() != Some(b"commit\n") {
+                return Err(io::Error::other(
+                    "missing or invalid parent commit; deepen the history and retry",
+                ));
+            }
+            args.push(p);
+        }
+        args.push(&commit);
+        let raw = self.read(&args, limit)?;
+        let records = if raw.is_empty() {
+            &[][..]
+        } else {
+            raw.strip_suffix(&[0])
+                .ok_or_else(|| io::Error::other("incomplete raw changes"))?
+        };
+        let mut entries = records.split(|b| *b == 0).filter(|_| !records.is_empty());
+        let mut paths = BTreeSet::new();
+        let mut evidence = String::new();
+        while let Some(header) = entries.next() {
+            let fields: Vec<_> = std::str::from_utf8(header)
+                .map_err(io::Error::other)?
+                .strip_prefix(':')
+                .unwrap_or("")
+                .split_ascii_whitespace()
+                .collect();
+            let path = std::str::from_utf8(
+                entries
+                    .next()
+                    .ok_or_else(|| io::Error::other("missing change path"))?,
+            )
+            .map_err(io::Error::other)?;
+            let [old, new, before, after, kind] = fields.as_slice() else {
+                return Err(io::Error::other("invalid raw change"));
+            };
+            if ![old, new]
+                .into_iter()
+                .all(|m| matches!(*m, "000000" | "100644" | "100755"))
+                || !matches!(*kind, "A" | "D" | "M")
+                || !oid_ok(before)
+                || !oid_ok(after)
+            {
+                return Err(io::Error::other(
+                    "native commit review supports regular text files only",
+                ));
+            }
+            if !admitted_path(path) {
+                return Err(io::Error::other(
+                    "candidate includes a path outside native text admission",
+                ));
+            }
+            if !paths.insert(path.to_owned()) {
+                return Err(io::Error::other("duplicate change path"));
+            }
+            evidence.push_str(&format!(
+                "\nfile {} mode {old} -> {new}\n",
+                serde_json::to_string(path)?
+            ));
+            for (side, oid, mode) in [("parent", *before, *old), ("commit", *after, *new)] {
+                if mode == "000000" {
+                    evidence.push_str(&format!("{side}: absent\n"));
+                    continue;
+                }
+                let bytes = self.read(
+                    &["cat-file", "blob", oid],
+                    limit.saturating_sub(evidence.len()),
+                )?;
+                verify_object("blob", &bytes, oid)?;
+                let body = std::str::from_utf8(&bytes).map_err(|_| {
+                    io::Error::other("non-UTF-8 blob outside native text admission")
+                })?;
+                if body
+                    .chars()
+                    .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+                {
+                    return Err(io::Error::other(
+                        "binary blob outside native text admission",
+                    ));
+                }
+                evidence.push_str(&format!(
+                    "{side} ({oid}, {} UTF-8 bytes):\n{body}\n",
+                    bytes.len()
+                ));
+            }
+            if evidence.len() > limit {
+                return Err(io::Error::other(
+                    "candidate exceeds the native single-pass budget",
+                ));
+            }
+        }
+        Ok(Candidate {
+            commit,
+            parent,
+            paths,
+            evidence,
+        })
+    }
+}
+
+struct CancelReader<'a, R> {
+    inner: R,
+    check: &'a dyn Fn() -> io::Result<()>,
+}
+impl<R: Read> Read for CancelReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        (self.check)()?;
+        self.inner.read(buf)
+    }
+}
+fn oid_ok(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn verify_object(kind: &str, bytes: &[u8], oid: &str) -> io::Result<()> {
+    let header = format!("{kind} {}\0", bytes.len());
+    let hash = if oid.len() == 40 {
+        hex::encode(
+            Sha1::new()
+                .chain_update(header)
+                .chain_update(bytes)
+                .finalize(),
+        )
+    } else {
+        hex::encode(
+            Sha256::new()
+                .chain_update(header)
+                .chain_update(bytes)
+                .finalize(),
+        )
+    };
+    if hash == oid {
+        Ok(())
+    } else {
+        Err(io::Error::other("Git object identity mismatch"))
+    }
+}
+
+fn admitted_path(path: &str) -> bool {
+    // This initial lane only sends ordinary source/document paths. Refuse the
+    // whole candidate before inference when broader tracked-path policy is needed.
+    let name = path.to_ascii_lowercase();
+    let flat = name.replace(['-', '_'], "");
+    let suffix = name.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("");
+    matches!(
+        suffix,
+        "js" | "mjs"
+            | "cjs"
+            | "jsx"
+            | "ts"
+            | "tsx"
+            | "rs"
+            | "go"
+            | "py"
+            | "rb"
+            | "java"
+            | "c"
+            | "h"
+            | "cpp"
+            | "hpp"
+            | "css"
+            | "html"
+            | "md"
+            | "txt"
+    ) && path.split('/').all(|p| {
+        !p.is_empty()
+            && !p.starts_with('.')
+            && p.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b" _-.".contains(&b))
+    }) && ![
+        "secret",
+        "credential",
+        "token",
+        "serviceaccount",
+        "privatekey",
+        "apikey",
+        "id_rsa",
+        "id_dsa",
+        "id_ecdsa",
+        "id_ed25519",
+    ]
+    .iter()
+    .any(|word| flat.contains(word) || name.contains(word))
+}

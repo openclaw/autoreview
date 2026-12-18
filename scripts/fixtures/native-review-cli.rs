@@ -1,0 +1,108 @@
+// Qualification-only launcher. The runtime receives an installed Codex binary
+// with a loopback URL and a synthetic credential. No operator config is used.
+use std::io::{Read, Write};
+use std::{env, fs, io, process::Command, thread, time::Duration};
+
+fn run(command: &mut Command) -> ! {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        panic!("unable to exec test program: {}", command.exec());
+    }
+    #[cfg(windows)]
+    std::process::exit(command.status().unwrap().code().unwrap_or(1));
+}
+#[cfg(windows)]
+fn interrupt_in_private_console(args: &[std::ffi::OsString]) -> ! {
+    use std::os::windows::process::CommandExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GenerateConsoleCtrlEvent(event: u32, group: u32) -> i32;
+    }
+    if args[0] == "interrupt-console" {
+        run(Command::new(env::current_exe().unwrap())
+            .creation_flags(0x10) // CREATE_NEW_CONSOLE
+            .arg("send-interrupt")
+            .args(&args[1..]));
+    }
+    let mut child = Command::new(&args[1])
+        .args(&args[2..])
+        .creation_flags(0x200) // CREATE_NEW_PROCESS_GROUP
+        .spawn()
+        .unwrap();
+    for _ in 0..1200 {
+        if std::path::Path::new(env!("TEST_READY")).exists() {
+            // CTRL_BREAK_EVENT addresses only the native process group just created.
+            assert_ne!(unsafe { GenerateConsoleCtrlEvent(1, child.id()) }, 0);
+            break;
+        }
+        if let Some(status) = child.try_wait().unwrap() {
+            std::process::exit(status.code().unwrap_or(1));
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    std::process::exit(child.wait().unwrap().code().unwrap_or(1));
+}
+fn main() {
+    let mut args: Vec<_> = env::args_os().skip(1).collect();
+    let exe = env::current_exe().unwrap();
+    #[cfg(windows)]
+    if args
+        .first()
+        .is_some_and(|a| a == "interrupt-console" || a == "send-interrupt")
+    {
+        interrupt_in_private_console(&args);
+    }
+    if exe.file_stem().unwrap() == "git" {
+        run(Command::new(env!("TEST_GIT")).args(args));
+    }
+    if args.first().is_some_and(|a| a == "descendant") {
+        thread::sleep(Duration::from_secs(4));
+        fs::write(env!("TEST_ORPHAN"), "escaped").unwrap();
+        return;
+    }
+    // On Linux the production preflight runs the selected installation in the
+    // minimal sandbox. Qualify the real installed executable at its own path.
+    if args.first().is_some_and(|a| a == "sandbox") {
+        let i = args.iter().position(|s| s == "--").unwrap();
+        args[i + 1] = env!("TEST_CODEX").into();
+        run(Command::new(env!("TEST_CODEX")).args(args));
+    }
+    if !args.iter().any(|a| a == "exec") {
+        fs::write(env!("TEST_DIAG"), "preflight").unwrap();
+        let status = Command::new(env!("TEST_CODEX"))
+            .args(args)
+            .status()
+            .unwrap();
+        fs::write(env!("TEST_DIAG"), format!("preflight {status}")).unwrap();
+        std::process::exit(status.code().unwrap_or(1));
+    }
+    fs::write(env!("TEST_DIAG"), "exec").unwrap();
+    assert_eq!(env::var("CODEX_API_KEY").unwrap(), "fixture");
+    assert!(env::var_os("AUTOREVIEW_UNRELATED_SECRET").is_none());
+    assert!(env::split_paths(&env::var_os("PATH").unwrap()).all(|d| [
+        "python",
+        "python3",
+        "python.exe",
+        "python3.exe"
+    ]
+    .iter()
+    .all(|p| !d.join(p).exists())));
+    let behavior = fs::read_to_string(env!("TEST_BEHAVIOR")).unwrap();
+    if behavior == "timeout" || behavior == "interrupt" {
+        io::stdin().read_to_end(&mut Vec::new()).unwrap();
+        Command::new(&exe).arg("descendant").spawn().unwrap();
+        fs::write(env!("TEST_READY"), "started").unwrap();
+        thread::sleep(Duration::from_secs(30));
+        return;
+    }
+    let mut cmd = Command::new(env!("TEST_CODEX"));
+    cmd.args(["-c", &format!("openai_base_url=\"{}\"", env!("TEST_URL"))]);
+    cmd.args(args);
+    let observed = cmd.stdin(std::process::Stdio::inherit()).output().unwrap();
+    std::io::stdout().write_all(&observed.stdout).unwrap();
+    let mut diagnostics = fs::File::create(env!("TEST_DIAG")).unwrap();
+    diagnostics.write_all(&observed.stdout).unwrap();
+    diagnostics.write_all(&observed.stderr).unwrap();
+    std::process::exit(observed.status.code().unwrap_or(1));
+}
