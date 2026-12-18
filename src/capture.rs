@@ -15,6 +15,16 @@ pub struct FrozenBlob {
     pub file: File,
 }
 
+fn blob_oid<D: Digest + Write>(file: &mut File, length: u64) -> io::Result<String>
+where
+    sha2::digest::Output<D>: std::fmt::LowerHex,
+{
+    let mut digest = D::new();
+    digest.update(format!("blob {length}\0").as_bytes());
+    io::copy(file, &mut digest)?;
+    Ok(format!("{:x}", digest.finalize()))
+}
+
 pub fn copy_and_hash(
     mut reader: impl Read,
     mut destination: impl Write,
@@ -132,13 +142,14 @@ pub fn freeze_committed_blob(repo: &Path, revision: &str, path: &str) -> io::Res
         return Err(io::Error::other(format!("git cat-file failed ({status})")));
     }
     file.rewind()?;
-    // Git blob identity includes the type and length prefix. Ask Git to use
-    // the repository's own hash format and rehash the exact frozen bytes.
-    let rehashed = git(repo)
-        .args(["hash-object", "--no-filters", "--stdin"])
-        .stdin(file.try_clone()?)
-        .output()?;
-    if !rehashed.status.success() || rehashed.stdout.strip_suffix(b"\n") != Some(oid.as_bytes()) {
+    // Git's hash-object reads an entire regular stdin file into memory. Verify
+    // the canonical header and spool with streaming I/O in either object format.
+    let actual_oid = match oid.len() {
+        40 => blob_oid::<sha1::Sha1>(&mut file, length)?,
+        64 => blob_oid::<Sha256>(&mut file, length)?,
+        _ => unreachable!("validated tree object ID length"),
+    };
+    if actual_oid != oid {
         return Err(io::Error::other(
             "captured bytes do not match the committed blob ID",
         ));
