@@ -1,0 +1,8 @@
+{
+  "name": "autoreview-qualification-harnesses",
+  "private": true,
+  "dependencies": {
+    "@openai/codex": "0.179.0",
+    "openclaw": "2026.12.15"
+  }
+}
