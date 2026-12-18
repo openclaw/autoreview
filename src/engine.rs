@@ -2,6 +2,8 @@ use serde_json::{Value, json};
 use std::io;
 use std::path::Path;
 
+pub const AMP_MAX_CHARS: usize = 2_000_000;
+
 pub fn openclaw_completion(bytes: &[u8], selected: Option<&str>) -> io::Result<Value> {
     let invalid = || io::Error::other("invalid OpenClaw terminal completion");
     if bytes.len() > 2_000_000 {
@@ -39,7 +41,7 @@ pub fn openclaw_completion(bytes: &[u8], selected: Option<&str>) -> io::Result<V
 
 pub fn amp_attestation(input: &str, workspace: &Path) -> io::Result<bool> {
     let invalid = || io::Error::other("invalid Amp adapter stream");
-    if input.chars().count() > 2_000_000 {
+    if input.chars().count() > AMP_MAX_CHARS {
         return Err(invalid());
     }
     let mut lines = input.split('\n').map(str::trim).filter(|s| !s.is_empty());
@@ -141,4 +143,47 @@ pub fn amp_attestation(input: &str, workspace: &Path) -> io::Result<bool> {
         return Err(invalid());
     }
     Ok(succeeded)
+}
+
+#[cfg(unix)]
+pub fn amp_completion(input: &str, runtime: &Path, exit_code: i32) -> io::Result<String> {
+    use crate::private::{READ, bounded, owned_file, private_directory};
+    use rustix::fs::{AtFlags, Mode, OFlags, open, openat, statat};
+    use std::os::unix::fs::PermissionsExt;
+
+    if exit_code == 124 {
+        return Err(io::Error::other("Amp execution timed out"));
+    }
+    let dir = open(runtime, READ | OFlags::DIRECTORY, Mode::empty())?;
+    private_directory(&dir)?;
+    let workspace = openat(&dir, "empty", READ | OFlags::DIRECTORY, Mode::empty())?;
+    private_directory(&workspace)?;
+    let succeeded = amp_attestation(input, &runtime.join("empty"))?;
+    // The process has exited. Its private error takes precedence over any
+    // report left in the runtime, even if the outer turn acknowledged success.
+    match statat(&dir, "review-error.txt", AtFlags::SYMLINK_NOFOLLOW) {
+        Err(rustix::io::Errno::NOENT) => {}
+        Err(err) => return Err(err.into()),
+        Ok(_) => return Err(io::Error::other("Amp direct generation failed")),
+    }
+    if !succeeded || exit_code != 0 {
+        return Err(io::Error::other(
+            "Amp adapter did not complete successfully",
+        ));
+    }
+    let file = owned_file(&dir, "review-result.json")?;
+    if file.metadata()?.permissions().mode() & 0o077 != 0 {
+        return Err(io::Error::other("Amp result file must be private"));
+    }
+    let bytes = bounded(&file, AMP_MAX_CHARS as u64 * 4)?;
+    let mut text =
+        String::from_utf8(bytes).map_err(|_| io::Error::other("invalid UTF-8 in Amp result"))?;
+    // The released adapter reads a text file with universal newlines.
+    if text.contains('\r') {
+        text = text.replace("\r\n", "\n").replace('\r', "\n");
+    }
+    if text.chars().count() > AMP_MAX_CHARS {
+        return Err(io::Error::other("Amp result exceeds the character limit"));
+    }
+    Ok(text)
 }

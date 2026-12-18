@@ -5,8 +5,8 @@ import {resolve} from "node:path";
 
 const [checkout, binary] = process.argv.slice(2).map(p => resolve(p));
 const python = process.env.PYTHON || (process.platform === "win32" ? "python" : "python3");
-const script = `
-import hashlib, importlib.util, json, pathlib, subprocess, sys, unittest
+const script = String.raw`
+import hashlib, importlib.util, json, os, pathlib, subprocess, sys, tempfile, unittest
 root, binary = sys.argv[1:]
 sys.path.insert(0, root)
 from skills.autoreview.tests import test_terminal_report_authority as suite
@@ -50,6 +50,68 @@ def attest(raw, workspace):
     assert result.returncode == 0 and json.loads(result.stdout) is expected
     return expected
 amp.AUTOREVIEW.attest_amp_stream = attest
+class AmpCompletion(unittest.TestCase):
+    def test_private_artifact_and_process_outcome(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            work = root / "empty"
+            work.mkdir(mode=0o700)
+            report = root / "review-result.json"
+            error = root / "review-error.txt"
+            stream = amp.amp_test_stream(work)
+            def collect(raw=stream, code=0):
+                return subprocess.run([binary,"amp-completion","--runtime-dir",str(root),"--exit-code",str(code)],
+                                      input=raw.encode(),capture_output=True,timeout=10)
+            if os.name == "nt":
+                result = collect()
+                self.assertNotEqual(result.returncode,0)
+                self.assertIn(b"POSIX",result.stderr)
+                self.assertFalse(result.stdout)
+                return
+            def compare(raw=stream,code=0):
+                result = collect(raw,code)
+                process = subprocess.CompletedProcess([],code,raw,"")
+                try:
+                    expected = amp.AUTOREVIEW.amp_review_result(process,work,error,report)
+                except amp.AUTOREVIEW.ReviewerUnavailable:
+                    self.assertNotEqual(result.returncode,0)
+                    self.assertFalse(result.stdout)
+                else:
+                    self.assertEqual(result.returncode,0)
+                    self.assertTrue(result.stdout == expected.encode(),"native private report bytes differ")
+            compare()
+            report.write_bytes('{"findings":[],\r\n"note":"📄"}'.encode())
+            report.chmod(0o600)
+            compare()
+            compare(raw=amp.amp_test_stream(work,tool_error=True))
+            compare(raw=amp.amp_test_stream(work,tools=["extra"]))
+            compare(code=7)
+            compare(raw="incomplete",code=124)
+            error.write_text("private error",encoding="utf8")
+            error.chmod(0o600)
+            compare()
+            error.unlink()
+            report.chmod(0o644)
+            compare()
+            report.chmod(0o600)
+            report.write_bytes(b"\xff")
+            compare()
+            report.write_text("x"*2_000_001,encoding="ascii")
+            compare()
+            report.write_text("📄"*2_000_000,encoding="utf8")
+            compare()
+            report.unlink()
+            private = root / "private"
+            private.write_text("unrelated data",encoding="utf8")
+            private.chmod(0o600)
+            report.symlink_to(private)
+            compare()
+            report.unlink()
+            os.link(private,report)
+            result = collect()
+            self.assertNotEqual(result.returncode,0)
+            self.assertFalse(result.stdout)
+tests.addTest(AmpCompletion("test_private_artifact_and_process_outcome"))
 for name in ["test_amp_isolation_probe_rejects_native_windows", "test_amp_stream_attestation_rejects_bad_events", "test_amp_stream_attestation_preserves_unicode_json_strings",
              "test_amp_stream_attestation_keeps_line_framing_and_noise_guards",
              "test_amp_run_keeps_review_prompt_out_of_outer_agent",

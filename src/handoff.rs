@@ -1,59 +1,16 @@
+use crate::private::{READ, bounded, owned_file, private_directory};
 use rustix::fd::OwnedFd;
 use rustix::fs::{
-    AtFlags, FileType, FlockOperation, Mode, OFlags, Stat, flock, fstat, open, openat, statat,
-    unlinkat,
+    AtFlags, FlockOperation, Mode, OFlags, Stat, flock, fstat, open, openat, statat, unlinkat,
 };
-use rustix::process::getuid;
 use serde::Deserialize;
 use serde_json::json;
 use std::fs::{File, canonicalize};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::path::Path;
 
 const REQUEST_LIMIT: u64 = 4_000_000;
 const RESULT_LIMIT: u64 = 2_000_000;
-const READ: OFlags = OFlags::RDONLY
-    .union(OFlags::NOFOLLOW)
-    .union(OFlags::NONBLOCK)
-    .union(OFlags::CLOEXEC);
-
-fn private_directory(fd: &OwnedFd) -> io::Result<()> {
-    let stat = fstat(fd)?;
-    if stat.st_uid != getuid().as_raw() || stat.st_mode & 0o077 != 0 {
-        return Err(io::Error::other(
-            "handoff directory must be private and owned",
-        ));
-    }
-    Ok(())
-}
-
-fn owned_file(dir: &OwnedFd, name: &str) -> io::Result<File> {
-    let fd = openat(dir, name, READ, Mode::empty())?;
-    let stat = fstat(&fd)?;
-    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
-        || stat.st_nlink != 1
-        || stat.st_uid != getuid().as_raw()
-    {
-        return Err(io::Error::other(
-            "expected an owned regular file with one link",
-        ));
-    }
-    Ok(File::from(fd))
-}
-
-fn bounded(file: &File, limit: u64) -> io::Result<Vec<u8>> {
-    let size = file.metadata()?.len();
-    if size > limit {
-        return Err(io::Error::other("handoff file exceeds transport limit"));
-    }
-    let mut bytes = Vec::with_capacity(size as usize + 1);
-    file.take(limit + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > limit {
-        return Err(io::Error::other("handoff file exceeds transport limit"));
-    }
-    Ok(bytes)
-}
-
 fn create(dir: &OwnedFd, name: &str) -> io::Result<File> {
     Ok(File::from(openat(
         dir,

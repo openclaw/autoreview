@@ -2,6 +2,8 @@ mod capture;
 mod engine;
 #[cfg(unix)]
 mod handoff;
+#[cfg(unix)]
+mod private;
 mod result;
 
 use std::env;
@@ -10,7 +12,16 @@ use std::io;
 use std::io::Read;
 use std::process::ExitCode;
 
-const HELP: &str = "autoreview --version\nautoreview --build-info\nautoreview capture --commit <revision> --path <repository-relative path>\nautoreview --native-submit <handoff> <response>\nautoreview decode-result\nautoreview openclaw-completion [--model provider/model]\nautoreview check-amp-stream --workspace <private-review-directory>\n\nThe result commands read reviewer output from stdin. The review owner verifies execution success and finding scope.";
+const HELP: &str = "autoreview --version\nautoreview --build-info\nautoreview capture --commit <revision> --path <repository-relative path>\nautoreview --native-submit <handoff> <response>\nautoreview decode-result\nautoreview openclaw-completion [--model provider/model]\nautoreview check-amp-stream --workspace <private-review-directory>\nautoreview amp-completion --runtime-dir <private-runtime> --exit-code <observed-exit>\n\nThe result commands read reviewer output from stdin. The review owner verifies execution success and finding scope.";
+
+fn read_amp_stream() -> io::Result<String> {
+    let mut input = String::new();
+    io::stdin()
+        .lock()
+        .take(engine::AMP_MAX_CHARS as u64 * 4 + 1)
+        .read_to_string(&mut input)?;
+    Ok(input)
+}
 
 fn run(args: &[String]) -> io::Result<()> {
     match args {
@@ -29,12 +40,27 @@ fn run(args: &[String]) -> io::Result<()> {
             println!("{}", engine::openclaw_completion(&bytes, selected)?);
         }
         [cmd, flag, workspace] if cmd == "check-amp-stream" && flag == "--workspace" => {
-            let mut input = String::new();
-            io::stdin()
-                .lock()
-                .take(8_000_001)
-                .read_to_string(&mut input)?;
-            println!("{}", engine::amp_attestation(&input, workspace.as_ref())?);
+            println!(
+                "{}",
+                engine::amp_attestation(&read_amp_stream()?, workspace.as_ref())?
+            );
+        }
+        [cmd, flag, _root, exit, _code]
+            if cmd == "amp-completion" && flag == "--runtime-dir" && exit == "--exit-code" =>
+        {
+            #[cfg(unix)]
+            {
+                use std::io::Write;
+                let code = _code
+                    .parse()
+                    .map_err(|_| io::Error::other("expected a process exit code"))?;
+                let result = engine::amp_completion(&read_amp_stream()?, _root.as_ref(), code)?;
+                io::stdout().lock().write_all(result.as_bytes())?;
+            }
+            #[cfg(not(unix))]
+            return Err(io::Error::other(
+                "Amp completion requires POSIX directory custody",
+            ));
         }
         [cmd] if cmd == "decode-result" => {
             let mut payload = String::new();

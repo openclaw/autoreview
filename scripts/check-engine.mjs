@@ -248,6 +248,20 @@ if sys.argv[sys.argv.index("--engine")+1] == "amp":
             raise SystemExit("native Amp attestation disagreed with v0.9.1")
         return expected
     owner["attest_amp_stream"] = attest
+    original_result = owner["amp_review_result"]
+    def amp_result(process, workspace, error_path, result_path):
+        result = subprocess.run([binary,"amp-completion","--runtime-dir",str(workspace.parent),
+                                 "--exit-code",str(process.returncode)],input=process.stdout.encode(),capture_output=True)
+        try:
+            expected = original_result(process,workspace,error_path,result_path)
+        except SystemExit:
+            if not result.returncode or result.stdout:
+                raise SystemExit("native Amp completion accepted a refused process")
+            raise
+        if result.returncode or result.stdout.decode("utf-8") != expected:
+            raise SystemExit("native Amp completion disagreed with private report selection")
+        return result.stdout.decode("utf-8")
+    owner["amp_review_result"] = amp_result
 def decode(raw):
     result = subprocess.run([binary, "decode-result"], input=raw.encode("utf-8"), capture_output=True)
     expected = legacy(raw)
