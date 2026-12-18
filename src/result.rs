@@ -6,6 +6,24 @@ fn report(value: Value) -> Option<Value> {
     Some(value)
 }
 
+fn is_terminal(event: &Value) -> bool {
+    event["type"] == "result"
+        || event.get("result").is_some()
+        || event.get("structured_output").is_some()
+}
+
+fn terminal_report(mut event: Value) -> io::Result<Value> {
+    let result = if !event["structured_output"].is_null() {
+        report(event["structured_output"].take())
+    } else {
+        match event["result"].take() {
+            Value::String(text) => candidate(&text),
+            value => report(value),
+        }
+    };
+    result.ok_or_else(|| io::Error::other("invalid final terminal event"))
+}
+
 fn candidate(text: &str) -> Option<Value> {
     // Some CLIs serialize the completion as a JSON string or put it inside a
     // Markdown fence. Unwrap iteratively so nested strings use no call stack.
@@ -39,10 +57,7 @@ struct Events {
 
 impl Events {
     fn observe(&mut self, event: Value) {
-        if event["type"] == "result"
-            || event.get("result").is_some()
-            || event.get("structured_output").is_some()
-        {
+        if is_terminal(&event) {
             // A malformed last terminal still supersedes all earlier messages.
             self.terminal = Some(event);
             self.last_text = None;
@@ -83,16 +98,8 @@ impl Events {
     }
 
     fn finish(self) -> io::Result<Value> {
-        if let Some(mut event) = self.terminal {
-            let result = if !event["structured_output"].is_null() {
-                report(event["structured_output"].take())
-            } else {
-                match event["result"].take() {
-                    Value::String(text) => candidate(&text),
-                    value => report(value),
-                }
-            };
-            return result.ok_or_else(|| io::Error::other("invalid final terminal event"));
+        if let Some(event) = self.terminal {
+            return terminal_report(event);
         }
         candidate(&self.fragments)
             .or(self.last_text)
@@ -106,10 +113,28 @@ impl Events {
 /// owners. A decoded object alone never establishes a completed review.
 pub fn decode(input: &str) -> io::Result<Value> {
     let text = input.trim();
+    // Genuine streamed completions normally end with their authoritative
+    // record. A whole JSON object on the last line cannot be the closing
+    // fragment of a valid multiline JSON document.
+    if let Some((_, tail)) = text.rsplit_once('\n') {
+        let tail = tail.trim();
+        if tail.starts_with('{') && tail.ends_with('}') {
+            if let Ok(event) = serde_json::from_str(tail) {
+                if is_terminal(&event) {
+                    return terminal_report(event);
+                }
+            }
+        }
+    }
     let mut events = Events::default();
     match serde_json::from_str(text) {
         Ok(object @ Value::Object(_)) if object.get("findings").is_some() => return Ok(object),
-        Ok(Value::Array(items)) => items.into_iter().for_each(|item| events.observe(item)),
+        Ok(Value::Array(mut items)) => {
+            if let Some(index) = items.iter().rposition(is_terminal) {
+                return terminal_report(items.swap_remove(index));
+            }
+            items.into_iter().for_each(|item| events.observe(item));
+        }
         Ok(object) => events.observe(object),
         Err(_) => {
             // Split JSONL only on literal LF. Unicode line separators can be
