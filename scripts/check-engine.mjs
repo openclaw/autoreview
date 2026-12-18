@@ -5,6 +5,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
+import { createServer as createTlsServer } from "node:https";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
@@ -18,7 +19,7 @@ const [helper, native] = positionals.slice(0, 2).map(p => resolve(p));
 const engine = positionals[2];
 assert.ok(["codex","claude","pi","openclaw","amp"].includes(engine));
 const fixture = values["fixture-provider"] === true;
-assert.ok(!fixture || ["claude","pi","openclaw"].includes(engine));
+assert.ok(!fixture || ["codex","claude","pi","openclaw"].includes(engine));
 const timeout = Number(values.timeout);
 assert.ok(Number.isSafeInteger(timeout) && timeout > 0);
 assert.equal(createHash("sha256").update(readFileSync(helper)).digest("hex"),
@@ -86,10 +87,10 @@ let requests = 0;
 let delivered = false;
 let fixtureError;
 async function configureFixture() {
-  server = createServer(async (req, res) => {
+  const handle = async (req, res) => {
     try {
       const pathname = new URL(req.url, "http://localhost").pathname;
-      if (req.method !== "POST" || !["/v1/chat/completions","/v1/messages","/v1/messages/count_tokens"].includes(pathname)) {
+      if (req.method !== "POST" || !["/v1/chat/completions","/v1/messages","/v1/messages/count_tokens","/v1/responses"].includes(pathname)) {
         res.writeHead(404).end();
         return;
       }
@@ -108,7 +109,20 @@ async function configureFixture() {
         return;
       }
       requests++;
-      delivered ||= JSON.stringify(body.messages).includes(changedLine);
+      delivered ||= JSON.stringify(body.messages ?? body.input).includes(changedLine);
+      if (pathname === "/v1/responses") {
+        assert.equal(engine,"codex");
+        assert.equal(body.stream,true);
+        res.writeHead(200, {"Content-Type":"text/event-stream"});
+        const response = {id:"resp_fixture"};
+        for (const data of [
+          {type:"response.created",response},
+          {type:"response.output_item.done",item:{type:"message",role:"assistant",id:"msg_fixture",content:[{type:"output_text",text:reportText}]}},
+          {type:"response.completed",response:{...response,usage:{input_tokens:10,output_tokens:20,total_tokens:30}}},
+        ]) sendSSE(res,data.type,data);
+        res.end();
+        return;
+      }
       assert.ok((body.tools || []).every(t => pathname === "/v1/messages" && t.name === "StructuredOutput"),
         "unexpected reviewer tool inventory");
       if (pathname === "/v1/messages") anthropicResponse(res, body);
@@ -117,14 +131,43 @@ async function configureFixture() {
       fixtureError = error;
       res.writeHead(400).end();
     }
-  });
+  };
+  if (engine === "codex") {
+    // The released named-provider route requires TLS and a trusted auth command.
+    // Both the private CA and synthetic credential live only in this fixture.
+    const ca = join(root,"ca.crt"), caKey = join(root,"ca.key");
+    const cert = join(root,"loopback.crt"), key = join(root,"loopback.key"), csr = join(root,"loopback.csr");
+    const config = join(root,"tls.cnf");
+    writeFileSync(config,"[req]\ndistinguished_name=dn\n[dn]\n[ca]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign\n[server]\nsubjectAltName=IP:127.0.0.1\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n");
+    const ssl = (...args) => execFileSync("openssl",args,{stdio:"pipe"});
+    ssl("req","-x509","-newkey","rsa:2048","-nodes","-days","1","-subj","/CN=fixture CA","-config",config,"-extensions","ca","-out",ca,"-keyout",caKey);
+    ssl("req","-new","-newkey","rsa:2048","-nodes","-subj","/CN=loopback","-config",config,"-out",csr,"-keyout",key);
+    ssl("x509","-req","-in",csr,"-CA",ca,"-CAkey",caKey,"-set_serial","1","-days","1","-extfile",config,"-extensions","server","-out",cert);
+    env.CODEX_CA_CERTIFICATE = ca;
+    server = createTlsServer({key:readFileSync(key),cert:readFileSync(cert)},handle);
+  } else server = createServer(handle);
   await new Promise((yes,no) => { server.once("error",no); server.listen(0,"127.0.0.1",yes); });
-  const url = "http://127.0.0.1:" + server.address().port;
+  const url = (engine === "codex" ? "https" : "http") + "://127.0.0.1:" + server.address().port;
   const home = join(root, "home");
   mkdirSync(home, {mode:0o700});
   Object.assign(env, {HOME:home, USERPROFILE:home, NO_PROXY:"127.0.0.1", no_proxy:"127.0.0.1"});
   const model = {id:"reviewer", name:"Fixture reviewer", contextWindow:64000, maxTokens:4096, input:["text"], reasoning:false};
   const provider = {baseUrl:url + "/v1", api:"openai-completions", apiKey:"fixture", models:[model]};
+  if (engine === "codex") {
+    const dir = join(home,"codex");
+    mkdirSync(dir,{mode:0o700});
+    const source = join(root,"fixture-auth.rs");
+    const auth = join(root,process.platform === "win32" ? "fixture-auth.exe" : "fixture-auth");
+    writeFileSync(source,'fn main() { println!("fixture"); }\n');
+    execFileSync("rustc",["--crate-name","fixture_auth",source,"-o",auth],{stdio:"pipe"});
+    env.CODEX_HOME = dir;
+    writeFileSync(join(dir,"config.toml"),[
+      'model_provider = "fixture"', '[model_providers.fixture]', 'name = "Fixture"', 'wire_api = "responses"',
+      'base_url = ' + JSON.stringify(provider.baseUrl), 'supports_websockets = false',
+      '[model_providers.fixture.auth]', 'command = ' + JSON.stringify(auth),
+    ].join("\n") + "\n",{mode:0o600});
+    return ["--codex-config","model_provider=fixture"];
+  }
   if (engine === "pi") {
     const dir = join(home, "pi");
     mkdirSync(dir, {mode:0o700});

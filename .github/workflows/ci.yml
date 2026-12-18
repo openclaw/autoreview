@@ -68,16 +68,35 @@ jobs:
         with:
           node-version: 26.12.1
           package-manager-cache: false
-      - name: Exercise the published OpenClaw CLI with a loopback provider
+      - name: Exercise published OpenClaw and Codex CLIs with loopback providers
         shell: bash
         run: |
           install_root=$(mktemp -d)
-          trap 'rm -r -- "$install_root"' EXIT
-          npm install --no-save --no-audit --no-fund --ignore-scripts --prefix "$install_root" openclaw@2026.12.15
+          system_install=""
+          cleanup() {
+            rm -r -- "$install_root"
+            if [[ -n "$system_install" ]]; then sudo rm -r -- "$system_install"; fi
+          }
+          trap cleanup EXIT
+          npm install --no-save --no-audit --no-fund --ignore-scripts --prefix "$install_root" openclaw@2026.12.15 @openai/codex@0.179.0
           cli="$install_root/node_modules/.bin/openclaw"
           native=target/release/autoreview
-          if [[ "$RUNNER_OS" == Windows ]]; then cli+=.cmd; native+=.exe; fi
-          node scripts/check-engine.mjs target/qualification-reference/skills/autoreview/scripts/autoreview "$native" openclaw --bin "$cli" --fixture-provider
+          codex_name=codex
+          if [[ "$RUNNER_OS" == Windows ]]; then cli+=.cmd; native+=.exe; codex_name+=.exe; fi
+          helper=target/qualification-reference/skills/autoreview/scripts/autoreview
+          node scripts/check-engine.mjs "$helper" "$native" openclaw --bin "$cli" --fixture-provider
+          engine_bins=("$install_root"/node_modules/@openai/codex-*/vendor/*/bin/"$codex_name")
+          [[ ${#engine_bins[@]} == 1 && -x "${engine_bins[0]}" ]]
+          codex_bin=${engine_bins[0]}
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            # Codex re-executes from its minimal filesystem sandbox. Install
+            # the complete vendor tree in an admitted system location on the CI VM.
+            system_install=$(sudo mktemp -d /usr/local/lib/autoreview-codex-XXXXXXXX)
+            sudo cp -R "$(dirname "$(dirname "$codex_bin")")/." "$system_install/"
+            sudo chmod 755 "$system_install"
+            codex_bin="$system_install/bin/codex"
+          fi
+          node scripts/check-engine.mjs "$helper" "$native" codex --bin "$codex_bin" --fixture-provider
       - name: Compare full review outcomes with native POSIX response submission
         if: runner.os != 'Windows'
         run: node scripts/check-handoff.mjs target/qualification-reference/skills/autoreview/scripts/autoreview target/release/autoreview
