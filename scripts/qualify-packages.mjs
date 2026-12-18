@@ -1,0 +1,98 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+// Qualify exactly the host-native bytes already built and tested by CI.
+// Keep platform packages independent of live registries and install scripts.
+const platforms = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "win32-arm64", "win32-x64"];
+const platform = `${process.platform}-${process.arch}`;
+assert(platforms.includes(platform), `unqualified platform: ${platform}`);
+const root = fileURLToPath(new URL("../", import.meta.url));
+const [input, output] = process.argv.slice(2);
+assert(input && output, "expected an executable and a new output directory");
+const native = resolve(input);
+const destination = resolve(output);
+assert(!existsSync(destination), "output directory already exists");
+const exec = (cmd, args, cwd, env = process.env) =>
+  execFileSync(cmd, args, { cwd, env, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] });
+const info = JSON.parse(exec(native, ["--build-info"], root));
+assert.equal(info.os, { linux: "linux", darwin: "macos", win32: "windows" }[process.platform]);
+assert.equal(info.arch, { arm64: "aarch64", x64: "x86_64" }[process.arch]);
+const version = info.version;
+assert.match(version, /^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?$/);
+const sha = (path) => createHash("sha256").update(readFileSync(path)).digest("hex");
+assert.equal(sha(native), info.executable_sha256);
+const work = mkdtempSync(join(tmpdir(), "autoreview-pack-"));
+mkdirSync(destination, { recursive: true });
+
+
+function npm(args, cwd) {
+  const env = { ...process.env, npm_config_cache: join(work, "npm-cache") };
+  if (process.platform === "win32") {
+    const npmCli = join(process.execPath, "..", "node_modules", "npm", "bin", "npm-cli.js");
+    return exec(process.execPath, [npmCli, ...args], cwd, env);
+  }
+  return exec("npm", args, cwd, env);
+}
+const manifest = (dir, data) => writeFileSync(join(dir, "package.json"), JSON.stringify(data, null, 2) + "\n");
+const common = {version, license: "MIT", repository: "https://github.com/openclaw/autoreview.git"};
+const packed = (dir) => {
+  const result = JSON.parse(npm(["pack", "--json", "--ignore-scripts", "--pack-destination", destination], dir));
+  return join(destination, basename(result[0].filename));
+};
+
+try {
+  const exe = process.platform === "win32" ? "autoreview.exe" : "autoreview";
+  const archive = join(destination, `autoreview-${version}-${platform}.tar.gz`);
+  const dist = join(work, "native");
+  mkdirSync(dist);
+  for (const name of ["LICENSE", "README.md", "SPEC.md"]) copyFileSync(join(root, name), join(dist, name));
+  copyFileSync(native, join(dist, exe));
+  chmodSync(join(dist, exe), 0o755);
+  exec("tar", ["-czf", archive, "-C", dist, exe, "LICENSE", "README.md", "SPEC.md"], work);
+  const unpack = join(work, "unpack");
+  mkdirSync(unpack);
+  exec("tar", ["-xzf", archive, "-C", unpack], work);
+  assert.equal(sha(join(unpack, exe)), info.executable_sha256);
+  const expected = "autoreview source-sha256:" + info.executable_sha256;
+  assert.equal(exec(join(unpack, exe), ["--version"], unpack).trim(), expected);
+
+  const wrapper = join(work, "wrapper"), arch = join(work, "arch");
+  mkdirSync(wrapper);
+  mkdirSync(join(arch, "bin"), { recursive: true });
+  copyFileSync(join(root, "packaging/npm/autoreview.cjs"), join(wrapper, "autoreview.cjs"));
+  chmodSync(join(wrapper, "autoreview.cjs"), 0o755);
+  copyFileSync(join(dist, exe), join(arch, "bin", exe));
+  chmodSync(join(arch, "bin", exe), 0o755);
+  for (const dir of [wrapper, arch]) copyFileSync(join(root, "LICENSE"), join(dir, "LICENSE"));
+  const prefix = "@openclaw/autoreview-";
+  manifest(arch, {...common, name: prefix + platform, os:[process.platform], cpu:[process.arch],
+    ...(process.platform === "linux" ? {libc:["glibc"]} : {}), files:["bin","LICENSE"]});
+  manifest(wrapper, {...common, name:"@openclaw/autoreview", bin:{autoreview:"autoreview.cjs"},
+    files:["autoreview.cjs","LICENSE"], optionalDependencies:Object.fromEntries(platforms.map((p)=>[prefix+p,version]))});
+
+  const platformTar = packed(arch), wrapperTar = packed(wrapper);
+  const consumer = join(work, "consumer");
+  mkdirSync(consumer);
+  manifest(consumer, {name:"offline-consumer", version:"0.0.0", private:true});
+  npm(["install", "--offline", "--no-audit", "--no-fund", "--ignore-scripts", platformTar, wrapperTar], consumer);
+  assert.equal(npm(["exec", "--offline", "--", "autoreview", "--version"], consumer).trim(), expected);
+  // The launcher must preserve the native CLI's unsuccessful exit for unsupported invocations.
+  assert.throws(() => execFileSync(process.execPath, [join(consumer, "node_modules/@openclaw/autoreview/autoreview.cjs"), "--unsupported"],
+    { cwd: consumer, stdio: "ignore" }), error => error.status === 1);
+  const crateName = `openclaw-autoreview-${version}.crate`;
+  copyFileSync(join(root, "target", "package", crateName), join(destination, crateName));
+  // A separate package on each runner can carry toolchain-specific Cargo metadata.
+  // Only the designated release builder may promote a crate or the common npm wrapper.
+  const artifacts = [archive, platformTar, wrapperTar, join(destination, crateName)];
+  copyFileSync(native, join(destination, exe));
+  artifacts.push(join(destination, exe));
+  writeFileSync(join(destination, "SHA256SUMS"), artifacts.map((file)=>sha(file)+"  "+basename(file)).join("\n")+"\n");
+  console.log(`qualified ${platform}: native archive, offline npm exec, and staged Cargo package ${version}`);
+} finally {
+  rmSync(work, { recursive: true, force: true });
+}

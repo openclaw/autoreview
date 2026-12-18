@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15, windows-2022]
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-2022, windows-11-arm]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -36,7 +36,7 @@ jobs:
         with:
           repository: openclaw/agent-skills
           ref: 8e13776f366576e12da16c01002017dcb139d3fe
-          path: .reference
+          path: target/qualification-reference
           sparse-checkout: skills/autoreview/scripts
           persist-credentials: false
       - name: Compare observed behavior to v0.9.1
@@ -44,6 +44,67 @@ jobs:
         run: |
           native=target/release/autoreview
           if [[ "$RUNNER_OS" == Windows ]]; then native+=.exe; fi
-          node scripts/check-reference.mjs .reference/skills/autoreview/scripts/autoreview "$native"
+          node scripts/check-reference.mjs target/qualification-reference/skills/autoreview/scripts/autoreview "$native"
       - name: Validate the release crate
         run: cargo +stable package --locked
+      - name: Qualify native archive and offline npm installation
+        shell: bash
+        run: |
+          native=target/release/autoreview
+          if [[ "$RUNNER_OS" == Windows ]]; then native+=.exe; fi
+          node scripts/qualify-packages.mjs "$native" target/distribution
+      - name: Exercise the Homebrew installation contract
+        if: runner.os == 'macOS'
+        run: bash scripts/check-brew.sh target/distribution
+      - name: Retain qualified artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: packages-${{ matrix.os }}
+          path: target/distribution/
+          if-no-files-found: error
+          retention-days: 7
+
+  attest:
+    name: Sign and verify qualification artifacts
+    needs: qualify
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: packages-*
+          path: qualified
+      - name: Verify manifest contents
+        shell: bash
+        run: |
+          for directory in qualified/packages-*; do
+            (cd "$directory" && sha256sum --check --strict SHA256SUMS)
+          done
+      - name: Attest executables, packages and checksum manifests
+        id: provenance
+        uses: actions/attest-build-provenance@43d14bc2b83dec42d39ecae14e916627a18bb661 # v3
+        with:
+          subject-path: 'qualified/packages-*/*'
+      - name: Independently verify each downloaded binary
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          for directory in qualified/packages-*; do
+            file="$directory/autoreview"
+            if [[ -f "$file.exe" ]]; then file="$file.exe"; fi
+            gh attestation verify "$file" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/ci.yml" \
+              --source-digest "$GITHUB_SHA"
+          done
+      - name: Retain verification bundle
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: qualification-provenance
+          path: ${{ steps.provenance.outputs.bundle-path }}
+          if-no-files-found: error
+          retention-days: 7
