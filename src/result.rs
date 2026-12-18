@@ -30,7 +30,20 @@ fn candidate(text: &str) -> Option<Value> {
     let mut current = std::borrow::Cow::Borrowed(text);
     loop {
         let body = current.trim();
+        let normalized;
         let body = if body.starts_with("```") {
+            // The released Markdown fence reader uses Python splitlines().
+            // Apply that contract only to fences. JSONL splits on literal LF.
+            let breaks = [
+                '\r', '\u{b}', '\u{c}', '\u{1c}', '\u{1d}', '\u{1e}', '\u{85}', '\u{2028}',
+                '\u{2029}',
+            ];
+            let body = if body.contains(breaks) {
+                normalized = body.replace("\r\n", "\n").replace(breaks, "\n");
+                normalized.as_str()
+            } else {
+                body
+            };
             let (_, rest) = body.split_once('\n')?;
             let (json, end) = rest.rsplit_once('\n')?;
             if end.trim() != "```" {

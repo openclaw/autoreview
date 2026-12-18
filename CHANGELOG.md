@@ -5,6 +5,7 @@
 * Committed-file identity capture verifies Git and content hashes in one streamed read and uses no temporary file. The hash implementation uses ARM SHA instructions when available.
 * Native terminal decoding covers direct, wrapped, fenced and event-stream responses. Amp stream validation binds the reported tool call to its result. OpenClaw completion validation checks terminal success and model selection.
 * Terminal decoding reads the final JSONL record first and skips interim report extraction when a JSON array contains a terminal result.
+* Markdown-fenced results accept the line boundaries recognized by the released helper, including CR-only output. JSONL continues to use literal LF.
 * POSIX Amp completion reads the private report after verifying the stream and observed exit. Error artifacts take precedence, and linked or shared result files are refused.
 * OpenClaw qualification now generates the restricted review policy in Rust. Tests compare it with v0.9.1 for default, named-agent and per-provider grants.
 * Reviewer qualification compares the native decoder against v0.9.1 through real CLI entry points on a synthetic regression. Codex, Claude, Pi and OpenClaw can run with deterministic loopback providers in the OS matrix.

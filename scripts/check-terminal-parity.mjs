@@ -132,6 +132,24 @@ class OpenClawPolicy(unittest.TestCase):
             self.assertNotEqual(result.returncode,0)
             self.assertFalse(result.stdout)
 tests.addTest(OpenClawPolicy("test_overrides_match_the_released_policy"))
+class FenceFraming(unittest.TestCase):
+    def test_vendor_fences_and_jsonl_use_distinct_line_rules(self):
+        oracle = load()["extract_json"]
+        for boundary in ("\n","\r","\r\n","\v","\f","\x1c","\x1d","\x1e","\x85","\u2028","\u2029"):
+            for ascii_only in (False,True):
+                payload = {"findings":[],"note":"first\u2028second"}
+                fenced = chr(96)*3+"json"+boundary+json.dumps(payload,ensure_ascii=ascii_only)+boundary+chr(96)*3
+                raw = json.dumps({"type":"result","result":fenced},ensure_ascii=False)
+                native = subprocess.run([binary,"decode-result"],input=raw.encode(),capture_output=True,timeout=10)
+                try:
+                    expected = oracle(raw)
+                except SystemExit:
+                    self.assertNotEqual(native.returncode,0)
+                    self.assertFalse(native.stdout)
+                else:
+                    self.assertEqual(native.returncode,0)
+                    self.assertEqual(json.loads(native.stdout),expected)
+tests.addTest(FenceFraming("test_vendor_fences_and_jsonl_use_distinct_line_rules"))
 for name in ["test_amp_isolation_probe_rejects_native_windows", "test_amp_stream_attestation_rejects_bad_events", "test_amp_stream_attestation_preserves_unicode_json_strings",
              "test_amp_stream_attestation_keeps_line_framing_and_noise_guards",
              "test_amp_run_keeps_review_prompt_out_of_outer_agent",
