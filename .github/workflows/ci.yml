@@ -95,6 +95,12 @@ jobs:
               sudo apt-get update -qq
               sudo apt-get install -y --no-install-recommends bubblewrap
             fi
+            # Load Ubuntu's shipped Bubblewrap policy on the disposable runner.
+            # It admits namespace setup and confines the sandboxed child.
+            if [[ -f /etc/apparmor.d/bwrap-userns-restrict ]]; then
+              sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
+            fi
+            bwrap --unshare-user --ro-bind / / -- /usr/bin/true
             system_install=$(sudo mktemp -d /usr/local/lib/autoreview-codex-XXXXXXXX)
             sudo cp -R "$(dirname "$(dirname "$codex_bin")")/." "$system_install/"
             sudo chmod 755 "$system_install"

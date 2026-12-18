@@ -7,7 +7,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { createServer } from "node:http";
 import { createServer as createTlsServer } from "node:https";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 
 const {positionals, values} = parseArgs({allowPositionals: true, options: {
@@ -213,6 +213,8 @@ if fixture == "loopback":
                 # vendor output, command arguments or paths enter CI logs.
                 output = (result.stderr or "").lower()
                 reason = next((name for pattern, name in [
+                    ("uid map", "uid-map"), ("make / slave", "mount-propagation"),
+                    ("mount proc", "proc-mount"), ("execvp", "executable"),
                     ("namespace", "namespace"), ("permission denied", "permission"),
                     ("operation not permitted", "permission"), ("no such file", "missing-file"),
                     ("bubblewrap", "bubblewrap"), ("bwrap", "bubblewrap"),
@@ -257,6 +259,45 @@ owner["extract_json"] = decode
 sys.exit(entry())
 `;
 
+async function windowsOpenClawTransport(python, config, prompt) {
+  // v0.9.1 refuses this engine on Windows before configuration is read. This
+  // transport fixture has only synthetic input and an isolated loopback key.
+  const pkg = join(dirname(dirname(resolve(values.bin))),"openclaw");
+  const manifest = JSON.parse(readFileSync(join(pkg,"package.json")));
+  assert.equal(manifest.name,"openclaw");
+  assert.equal(manifest.version,"2026.12.15");
+  const policy = execFileSync(python,["-I","-B","-c",
+    'import json,runpy,sys; print(json.dumps(runpy.run_path(sys.argv[1])["openclaw_review_overrides"]({},{})))',helper],
+    {encoding:"utf8",env}).trim();
+  const work = join(root,"openclaw-workspace");
+  mkdirSync(work);
+  // npm's Windows launcher is a batch file. Execute its declared JS entry
+  // with an argument vector so JSON policy reaches Node unchanged.
+  const child = spawn(process.execPath,[join(pkg,manifest.bin.openclaw),"agent","exec","--message-file","-",
+    "--config-override",policy,"--cwd",work,"--code-mode","direct","--json",
+    "--config",config,"--model","fixture/reviewer","--timeout",String(timeout)],
+    {cwd:work,env,stdio:["pipe","pipe","ignore"],timeout:(timeout+30)*1000});
+  const chunks = [];
+  let bytes = 0;
+  child.stdout.on("data",chunk => {
+    bytes += chunk.length;
+    if (bytes <= 2_000_000) chunks.push(chunk);
+    else child.kill();
+  });
+  child.stdin.on("error",() => {});
+  child.stdin.end(prompt);
+  const code = await new Promise((yes,no) => {child.once("error",no);child.once("close",yes);});
+  if (fixtureError) throw fixtureError;
+  assert.equal(code,0,"published Windows OpenClaw agent exec failed");
+  assert.ok(delivered && requests > 0 && bytes <= 2_000_000);
+  const envelope = JSON.parse(execFileSync(native,["openclaw-completion","--model","fixture/reviewer"],
+    {input:Buffer.concat(chunks),encoding:"utf8"}));
+  const decoded = JSON.parse(execFileSync(native,["decode-result"],{input:envelope.final,encoding:"utf8"}));
+  assert.deepEqual(decoded,report);
+  return {engine,provider:"loopback",legacy_admission:"posix-only",vendor_transport:"complete",
+    native_decoded:true,fixture_requests:requests,location:"discount.js:3"};
+}
+
 try {
   mkdirSync(repo);
   const git = (...args) => execFileSync("git", ["-c","user.name=Fixture","-c","user.email=fixture@example.invalid",
@@ -284,7 +325,13 @@ try {
   const code = await new Promise((yes,no) => {child.once("error",no);child.once("close",yes);});
   const status = existsSync(statusPath) ? JSON.parse(readFileSync(statusPath)) : {};
   if (fixtureError) throw fixtureError;
-  if (code !== 0) {
+  if (fixture && process.platform === "win32" && engine === "openclaw") {
+    assert.equal(code,2);
+    assert.match(diagnostic,/requires a POSIX host with private directory permissions/);
+    assert.ok(!existsSync(statusPath) && !existsSync(reportPath) && requests === 0);
+    const diff = git("diff","--no-ext-diff","HEAD^","HEAD","--","discount.js").toString();
+    console.log(JSON.stringify(await windowsOpenClawTransport(python,extra[1],diff)));
+  } else if (code !== 0) {
     // Keep provider output and operator configuration out of qualification logs.
     const stage = diagnostic.match(/fixture-stage=([\w/-]+)/g)?.at(-1);
     const kind = /tool sandbox preflight failed/i.test(diagnostic) ? "tool sandbox" :
@@ -294,15 +341,16 @@ try {
       /unsupported|requires |missing from --help|not found/i.test(diagnostic) ? "CLI capability" :
       status.reason || "review";
     throw Error(`${engine}: ${kind} failed, exit ${code}, status ${status.status ?? "unpublished"}, provider requests ${requests}${stage ? ", " + stage : ""}`);
+  } else {
+    assert.equal(status.status,"findings");
+    assert.equal(status.report_produced,true);
+    assert.ok(existsSync(marker),"native decoder did not run");
+    const actual = JSON.parse(readFileSync(reportPath));
+    assert.ok(actual.findings.some(f => f.code_location.file_path === "discount.js" && f.code_location.line === 3));
+    if (fixture) assert.ok(delivered && requests > 0, "provider never received the committed change");
+    console.log(JSON.stringify({engine,provider:fixture?"loopback":"configured",status:status.status,exit:code,
+      native_decoded:true,fixture_requests:requests,location:"discount.js:3"}));
   }
-  assert.equal(status.status,"findings");
-  assert.equal(status.report_produced,true);
-  assert.ok(existsSync(marker),"native decoder did not run");
-  const actual = JSON.parse(readFileSync(reportPath));
-  assert.ok(actual.findings.some(f => f.code_location.file_path === "discount.js" && f.code_location.line === 3));
-  if (fixture) assert.ok(delivered && requests > 0, "provider never received the committed change");
-  console.log(JSON.stringify({engine,provider:fixture?"loopback":"configured",status:status.status,exit:code,
-    native_decoded:true,fixture_requests:requests,location:"discount.js:3"}));
 } finally {
   if (server) {server.closeAllConnections(); await new Promise(yes => server.close(yes));}
   rmSync(root,{recursive:true,force:true});

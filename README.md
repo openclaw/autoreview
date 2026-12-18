@@ -33,6 +33,8 @@ Codex, Claude, Pi and direct OpenClaw can use `--fixture-provider` to send synth
 
 `decode-result` reads the terminal payload selected by the adapter. Codex selects its final-message file, Pi supplies printed output, and Claude can supply JSON, a JSON array or JSONL. A malformed final result supersedes earlier messages. Amp's private result file is eligible only after independent stream, process and file checks. `check-amp-stream` verifies the single adapter invocation and returns its success boolean. `openclaw-completion` checks the bounded terminal envelope and optional selected model and returns its final text and effective model. None of these diagnostic commands publishes a review verdict.
 
+On Windows the v0.9.1 parser refuses both OpenClaw routes before launching a child. The fixture checks this refusal, sends a synthetic Git diff through the published Windows OpenClaw package using a disposable config, and validates its terminal model and finding in Rust. A Windows operator review still needs native private-directory and process ownership. On Linux the Codex test requires a working read-only sandbox. The CI job tests Bubblewrap startup and uses the distribution's AppArmor profile.
+
 ## Test an OpenClaw handoff
 
 The integration writes a response spool beside its private exchange directory, then invokes `autoreview --native-submit <exchange> <response-spool>`. The binary checks the run, pass and prompt digest, commits the complete response and removes the owned spool. On Windows the current protocol reports that POSIX directory custody is required.
