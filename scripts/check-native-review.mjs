@@ -52,7 +52,7 @@ try {
   const shim=join(bin,"codex-fixture"+suffix);
   execFileSync("rustc",["--crate-name","review_fixture",fileURLToPath(new URL("./fixtures/native-review-cli.rs",import.meta.url)),"-o",shim],
     {env:{...process.env,TEST_CODEX:vendor,TEST_GIT:git,TEST_URL:"http://127.0.0.1:"+server.address().port+"/v1",
-      TEST_BEHAVIOR:behavior,TEST_READY:ready,TEST_ORPHAN:orphan,TEST_DIAG:join(root,"vendor.log")}});
+      TEST_BEHAVIOR:behavior,TEST_READY:ready,TEST_ORPHAN:orphan,TEST_DIAG:join(root,"vendor.log"),TEST_RSS:join(root,"rss")}});
   copyFileSync(shim,join(bin,"git"+suffix));
   // Keep the operator PATH free of interpreters even on Python-equipped CI hosts.
   for(const cmd of ["bwrap","sh","bash","uname"]) {
@@ -68,9 +68,10 @@ try {
   const review=async(kind,extra=[],interrupt=false)=>{
     writeFileSync(behavior,kind);rmSync(ready,{force:true});
     const consoleInterrupt=interrupt && win;
-    const measured=process.platform==="darwin" && ["clean","findings"].includes(kind);
-    const exe=consoleInterrupt?shim:measured?"/usr/bin/time":native;
-    const prefix=consoleInterrupt?["interrupt-console",native]:measured?["-l",native]:[];
+    const measured=["clean","findings"].includes(kind) && (win || existsSync("/usr/bin/time"));
+    const exe=consoleInterrupt || (win && measured)?shim:measured?"/usr/bin/time":native;
+    const measureArgs=win?["measure-native",native]:process.platform==="darwin"?["-l",native]:["-f","native_maxrss_kib=%M",native];
+    const prefix=consoleInterrupt?["interrupt-console",native]:measured?measureArgs:[];
     const child=spawn(exe,[...prefix,"--mode","commit","--engine","codex","--commit","HEAD","--codex-bin",shim,"--model","gpt-6.1-sol",
       "--max-priority","P3","--engine-timeout-seconds",kind==="timeout"?"2":"45","--json-output",jsonPath,"--status-output",statusPath,...extra],
       {cwd:repo,env,stdio:["ignore","pipe","pipe"]});
@@ -86,11 +87,14 @@ try {
       const log=existsSync(join(root,"vendor.log"))?readFileSync(join(root,"vendor.log"),"utf8"):"no vendor launch";
       const events=log.split("\n").map(s=>{try{return JSON.parse(s).type;}catch{return null;}}).filter(Boolean);
       const stage=log.startsWith("preflight")||log==="exec"||log==="no vendor launch"?log:"vendor exited";
-      diagnostic+="\n"+JSON.stringify({stage,requests,events});
+      const sandbox=log.startsWith("sandbox preflight:")?log.replaceAll(root,"<fixture>").replaceAll(vendor,"<codex>").slice(-1200):undefined;
+      diagnostic+="\n"+JSON.stringify({stage,requests,events,sandbox});
     }
     if(fixtureError)throw fixtureError;
-    const rss=measured ? Number(diagnostic.match(/(\d+)\s+maximum resident set size/)?.[1]) : null;
-    if(measured && code===0)assert.ok(rss>0,"missing macOS time -l RSS sample");
+    const rss=!measured || code!==0 ? null : win ? Number(readFileSync(join(root,"rss"),"utf8")) :
+      process.platform==="darwin" ? Number(diagnostic.match(/(\d+)\s+maximum resident set size/)?.[1]) :
+      Number(diagnostic.match(/native_maxrss_kib=(\d+)/)?.[1])*1024;
+    if(measured && code===0)assert.ok(rss>0,"missing native peak RSS sample");
     return {code,rss,status:existsSync(statusPath)?JSON.parse(readFileSync(statusPath)):null,diagnostic};
   };
   const rootCommit=runGit("rev-parse","HEAD").toString().trim();
@@ -108,7 +112,7 @@ try {
   run=await review("clean",["--commit",rootCommit]);assert.equal(run.code,0,run.diagnostic);
   const prior=readFileSync(jsonPath);assert.equal(JSON.parse(prior).review_status,"scoped-clean");
   run=await review("mutation");assert.equal(run.code,1,run.diagnostic);assert.equal(run.status.report_produced,false);assert.equal(run.status.reason,"source_changed");assert.deepEqual(readFileSync(jsonPath),prior);
-  run=await review("timeout");assert.equal(run.code,1,run.diagnostic);assert.equal(run.status.timed_out,true);assert.deepEqual(readFileSync(jsonPath),prior);
+  run=await review("timeout");assert.equal(run.code,1,run.diagnostic);assert.equal(run.status.timed_out,true);assert.ok(existsSync(ready),"timeout fixture did not start its descendant");assert.deepEqual(readFileSync(jsonPath),prior);
   run=await review("interrupt",[],true);assert.equal(run.code,130,run.diagnostic);assert.equal(run.status.status,"interrupted");assert.deepEqual(readFileSync(jsonPath),prior);
   await delay(4200);assert.ok(!existsSync(orphan),"reviewer descendant survived termination");
   console.log(JSON.stringify({os:process.platform,arch:process.arch,vendor:basename(vendor),requests,clean_ms:cleanMs,findings_ms:findingsMs,clean_cli_maxrss_bytes:cleanRss,findings_cli_maxrss_bytes:findingsRss,

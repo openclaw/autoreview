@@ -13,6 +13,43 @@ fn run(command: &mut Command) -> ! {
     std::process::exit(command.status().unwrap().code().unwrap_or(1));
 }
 #[cfg(windows)]
+fn measure_native(args: &[std::ffi::OsString]) -> ! {
+    use std::os::windows::io::AsRawHandle;
+    #[repr(C)]
+    #[derive(Default)]
+    struct Counters {
+        cb: u32,
+        faults: u32,
+        peak_working_set: usize,
+        rest: [usize; 7],
+    }
+    #[link(name = "psapi")]
+    extern "system" {
+        fn GetProcessMemoryInfo(
+            process: *mut std::ffi::c_void,
+            counters: *mut Counters,
+            size: u32,
+        ) -> i32;
+    }
+    let mut child = Command::new(&args[1]).args(&args[2..]).spawn().unwrap();
+    let mut peak = 0;
+    let status = loop {
+        let mut counters = Counters::default();
+        let size = std::mem::size_of::<Counters>() as u32;
+        // Read the kernel-maintained process peak while the child handle is live.
+        if unsafe { GetProcessMemoryInfo(child.as_raw_handle(), &mut counters, size) } != 0 {
+            peak = peak.max(counters.peak_working_set);
+        }
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    fs::write(env!("TEST_RSS"), peak.to_string()).unwrap();
+    std::process::exit(status.code().unwrap_or(1));
+}
+
+#[cfg(windows)]
 fn interrupt_in_private_console(args: &[std::ffi::OsString]) -> ! {
     use std::os::windows::process::CommandExt;
     #[link(name = "kernel32")]
@@ -47,6 +84,10 @@ fn main() {
     let mut args: Vec<_> = env::args_os().skip(1).collect();
     let exe = env::current_exe().unwrap();
     #[cfg(windows)]
+    if args.first().is_some_and(|a| a == "measure-native") {
+        measure_native(&args);
+    }
+    #[cfg(windows)]
     if args
         .first()
         .is_some_and(|a| a == "interrupt-console" || a == "send-interrupt")
@@ -66,7 +107,15 @@ fn main() {
     if args.first().is_some_and(|a| a == "sandbox") {
         let i = args.iter().position(|s| s == "--").unwrap();
         args[i + 1] = env!("TEST_CODEX").into();
-        run(Command::new(env!("TEST_CODEX")).args(args));
+        let observed = Command::new(env!("TEST_CODEX"))
+            .args(args)
+            .output()
+            .unwrap();
+        std::io::stdout().write_all(&observed.stdout).unwrap();
+        let mut log = fs::File::create(env!("TEST_DIAG")).unwrap();
+        log.write_all(b"sandbox preflight: ").unwrap();
+        log.write_all(&observed.stderr).unwrap();
+        std::process::exit(observed.status.code().unwrap_or(1));
     }
     if !args.iter().any(|a| a == "exec") {
         fs::write(env!("TEST_DIAG"), "preflight").unwrap();

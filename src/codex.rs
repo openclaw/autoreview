@@ -176,7 +176,9 @@ impl Runner {
             "skills.include_instructions=false",
             "skills.config=[]",
             "allow_login_shell=false",
-            "shell_environment_policy.inherit=\"none\"",
+            // The Linux sandbox re-exec needs PATH and the isolated HOME.
+            // Codex's core allowlist excludes the reviewer's API credential.
+            "shell_environment_policy.inherit=\"core\"",
             "shell_environment_policy.experimental_use_profile=false",
             "web_search=\"disabled\"",
             "default_permissions=\"autoreview\"",
