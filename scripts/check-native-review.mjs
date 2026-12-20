@@ -23,29 +23,46 @@ const finding={title:"Restore the inclusive threshold",body:"An order of exactly
   category:"regression",code_location:{file_path:"discount.js",line:3},source_attribution:null};
 const good={review_completion:"complete",findings:[],overall_correctness:"patch is correct",overall_explanation:"The selected threshold is inclusive.",overall_confidence:1};
 const bad={...good,findings:[finding],overall_correctness:"patch is incorrect",overall_explanation:"The new threshold excludes an eligible order."};
+let observedPasses = [], firstClaim;
 const server=createServer(async(req,res)=>{
   try {
     if(req.method!=="POST" || req.url!=="/v1/responses"){res.writeHead(404).end();return;}
     assert.equal(req.headers.authorization,"Bearer fixture");
     let body=""; for await(const chunk of req){body+=chunk;assert.ok(body.length<4_000_000);}
     const input=JSON.stringify(JSON.parse(body).input);
-    if (!input.includes("return total >= 100;")) throw Error("review prompt omitted committed source");
+
     requests++;
     const kind=readFileSync(behavior,"utf8");
-    if (kind!=="clean") {assert.ok(input.includes("return total > 100;"),"review prompt omitted new source");delivered++;}
+    const multi = kind.startsWith("multi-");
+    const final = multi && input.includes("final-source-sentinel");
+    if (multi) observedPasses.push(final ? "other.js" : "discount.js");
+    if (!final && kind !== "large-commit") assert.ok(input.includes("return total >= 100;"), "review prompt omitted committed source");
+    if (!final && kind!=="clean" && kind!=="large-commit") {assert.ok(input.includes("return total > 100;"),"review prompt omitted new source");delivered++;}
     if (kind==="mutation") writeFileSync(filename,"changed during review\n");
     let report=kind==="clean"?good:kind==="scope"?{...bad,findings:[{...finding,code_location:{file_path:"unchanged.js",line:1}}]}:bad;
+    if (kind === "large-commit") {
+      assert.ok(input.includes("-  return total >= 100;") && input.includes("+  return total > 100;"), "unified hunk lost the changed comparison");
+      assert.ok(!input.includes("outside-hunk-sentinel"));
+      report = {...bad, findings:[{...finding,code_location:{file_path:"large.js",line:253}}]};
+    }
     if (kind==="branch") {
       assert.ok(!input.includes("base branch only") && !input.includes("dirty working copy"),"branch prompt included changes outside its merge-base delta");
     }
-    if (kind.startsWith("mixed")) {
+    if (kind.startsWith("mixed") || (multi && !final)) {
       assert.ok(!input.includes("ignore-membership-sentinel") && !input.includes("line-ending-membership-sentinel"),"local evidence included an excluded or line-ending-only file");
       const identity=input.match(/record_id=([a-f0-9]{64})/)?.[1];
       const target=kind==="mixed-wrong" ? "working_tree" : "index";
       const sourceId=input.match(new RegExp(target+" source_id=([a-z0-9:]+)"))?.[1];
       assert.ok(identity && sourceId,"prompt omitted mixed source identities");
       const attributed={...finding,source_attribution:{record_id:identity,target,source_id:sourceId,side:"present",column:3,excerpt:"return total > 100;"}};
+      firstClaim = attributed;
+      if (kind === "multi-omit" || kind === "multi-exit") writeFileSync(behavior, kind+"-final");
       report={...bad,findings:kind==="mixed"?[attributed,{...attributed,confidence:0.6,priority:"P3"}]:[attributed]};
+    }
+    if (final) {
+      assert.ok(!input.includes("record_id=") && !input.includes("return total > 100;"), "final prompt included a foreign mixed record");
+      report = kind === "multi-cross" ? {...bad, findings:[firstClaim]} :
+        kind === "multi-incomplete" ? {...good, review_completion:"incomplete"} : good;
     }
     const msg={type:"message",role:"assistant",id:"msg_review",content:[{type:"output_text",text:JSON.stringify(report)}]};
     const response={id:"resp_review",status:"completed"};
@@ -64,7 +81,7 @@ try {
   const shim=join(bin,"codex-fixture"+suffix);
   execFileSync("rustc",["--crate-name","review_fixture",fileURLToPath(new URL("./fixtures/native-review-cli.rs",import.meta.url)),"-o",shim],
     {env:{...process.env,TEST_CODEX:vendor,TEST_GIT:git,TEST_URL:"http://127.0.0.1:"+server.address().port+"/v1",
-      TEST_BEHAVIOR:behavior,TEST_READY:ready,TEST_ORPHAN:orphan,TEST_DIAG:join(root,"vendor.log"),TEST_RSS:join(root,"rss")}});
+      TEST_RUNTIME:join(root,"runtime"),TEST_BEHAVIOR:behavior,TEST_READY:ready,TEST_ORPHAN:orphan,TEST_DIAG:join(root,"vendor.log"),TEST_RSS:join(root,"rss")}});
   copyFileSync(shim,join(bin,"git"+suffix));
   // Keep the operator PATH free of interpreters even on Python-equipped CI hosts.
   for(const cmd of ["bwrap","sh","bash","uname"]) {
@@ -169,6 +186,63 @@ try {
   const rejected=JSON.parse(readFileSync(jsonPath));assert.equal(rejected.findings.length,0);
   assert.match(rejected.attribution_rejected_findings[0].attribution_rejection_reason,/excerpt/);
   assert.equal(rejected.provider_report.findings[0].source_attribution.target,"working_tree");
+  const secondSource = join(repo,"other.js");
+  writeFileSync(secondSource, "// final-source-sentinel " + "x".repeat(1800) + "\n");
+  const bounded = ["--max-prompt-bytes","3200","--max-review-passes","2","--expect-findings"];
+  const beforeLimit = requests;
+  run = await review("multi-limit",[...bounded,"--max-review-passes","1"],false,local);
+  assert.equal(run.code,1,run.diagnostic);
+  assert.match(run.diagnostic,/max-review-passes/);
+  assert.equal(requests,beforeLimit);
+  assert.deepEqual(JSON.parse(readFileSync(jsonPath)),rejected);
+  for (const kind of ["multi-success","multi-incomplete","multi-cross","multi-omit","multi-exit"]) {
+    observedPasses = [];
+    firstClaim = undefined;
+    const previous = readFileSync(jsonPath);
+    run = await review(kind,bounded,false,local);
+    assert.deepEqual(observedPasses,["discount.js","other.js"],run.diagnostic);
+    assert.ok(!existsSync(readFileSync(join(root,"runtime"),"utf8")), "review process left its private spool directory behind");
+    if (kind === "multi-omit" || kind === "multi-exit") {
+      assert.equal(run.code,1,run.diagnostic);
+      assert.equal(run.status.reason,kind === "multi-omit" ? "invalid_report" : "engine_error");
+      if (kind === "multi-exit") {
+        assert.equal(run.status.reviewer_exit_code,23);
+        assert.equal(run.status.usage.partial_attempts,1);
+        assert.equal(run.status.usage.complete,false);
+      }
+      assert.equal(run.status.usage.attempts,2);
+      assert.equal(run.status.report_produced,false);
+      assert.deepEqual(readFileSync(jsonPath),previous);
+      continue;
+    }
+    const aggregate = JSON.parse(readFileSync(jsonPath));
+    assert.equal(run.code, kind === "multi-success" ? 0 : 2,run.diagnostic);
+    assert.equal(run.status.status,kind === "multi-success" ? "findings" : "incomplete");
+    assert.equal(aggregate.findings.length,1);
+    assert.deepEqual(aggregate.findings[0].source_attribution,firstClaim.source_attribution);
+    assert.deepEqual(aggregate.pass_reports.map(p=>p.label),["chunk 1/2","chunk 2/2"]);
+    assert.equal(aggregate.pass_reports[0].report.provider_report.findings.length,1);
+    assert.deepEqual(aggregate.pass_reports[1].report.available_source_records,[]);
+    assert.equal(aggregate.usage.attempts,2);
+    if (oracleArg) {
+      // Run the released merge function outside the Python-free operator PATH.
+      const oracleMerge = [
+        "import json,runpy,sys",
+        "helper=runpy.run_path(sys.argv[1])",
+        "passes=json.load(sys.stdin)",
+        "merged=helper['merge_chunk_reports']([(p['label'],p['report']) for p in passes])",
+        "merged['review_status']=helper['review_status'](merged,complete=sys.argv[2]=='yes')",
+        "print(json.dumps(merged))"
+      ].join("\n");
+      const expected = execFileSync(process.env.PYTHON || (win?"python":"python3"),
+        ["-I","-B","-c",oracleMerge,realpathSync(oracleArg),kind === "multi-success" ? "yes" : "no"],
+        {input:JSON.stringify(aggregate.pass_reports),encoding:"utf8"});
+      const { usage, ...merged } = aggregate;
+      assert.deepEqual(merged,JSON.parse(expected),"multi-pass aggregate differs from the pinned Python oracle");
+    }
+    if (kind === "multi-cross") assert.match(aggregate.attribution_rejected_findings[0].attribution_rejection_reason,/not supplied/);
+  }
+  rmSync(secondSource);
   const previousLocal=readFileSync(jsonPath);
   run=await review("timeout",[],false,local);
   assert.equal(run.code,1,run.diagnostic);assert.equal(run.status.status,"reviewer_unavailable");
@@ -177,7 +251,16 @@ try {
   await delay(4200);assert.ok(!existsSync(orphan),"mixed local reviewer descendant survived timeout");
   run=await review("mutation",[],false,local);
   assert.equal(run.code,1,run.diagnostic);assert.equal(run.status.reason,"source_changed");assert.deepEqual(readFileSync(jsonPath),previousLocal);
-  console.log(JSON.stringify({branch_merge_base:true,mixed_index:true,mixed_rejection:true,local_timeout:true,local_mutation:true,mixed_oracle:!!oracleArg,os:process.platform,arch:process.arch,vendor:basename(vendor),requests,clean_ms:cleanMs,findings_ms:findingsMs,clean_cli_maxrss_bytes:cleanRss,findings_cli_maxrss_bytes:findingsRss,
+  runGit("reset","--hard",rootCommit);
+  const large = "// outside-hunk-sentinel\n" + "// baseline context\n".repeat(249) + source + "// tail\n".repeat(250);
+  writeFileSync(join(repo,"large.js"),large);
+  runGit("add","large.js");runGit("commit","-qm","large comparison base");
+  writeFileSync(join(repo,"large.js"),large.replace("return total >=", "return total >"));
+  runGit("commit","-qam","large comparison regression");
+  run=await review("large-commit",["--expect-findings","--max-prompt-bytes","1600","--max-review-passes","1"]);
+  assert.equal(run.code,0,run.diagnostic);
+  assert.equal(JSON.parse(readFileSync(jsonPath)).findings[0].code_location.line,253);
+  console.log(JSON.stringify({large_commit_comparison:true,multi_pass_staged:true,final_pass_missing:true,foreign_record_rejected:true,branch_merge_base:true,mixed_index:true,mixed_rejection:true,local_timeout:true,local_mutation:true,mixed_oracle:!!oracleArg,os:process.platform,arch:process.arch,vendor:basename(vendor),requests,clean_ms:cleanMs,findings_ms:findingsMs,clean_cli_maxrss_bytes:cleanRss,findings_cli_maxrss_bytes:findingsRss,
     clean:true,findings:"discount.js:3",scope:"incomplete",mutation:true,timeout:true,interrupt:true,python_on_path:false}));
 }finally {
   if(active && active.exitCode===null){active.kill("SIGINT");await once(active,"close").catch(()=>{});}

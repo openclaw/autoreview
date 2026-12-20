@@ -6,6 +6,7 @@ mod engine;
 #[cfg(unix)]
 mod handoff;
 mod local;
+mod plan;
 #[cfg(unix)]
 mod private;
 mod result;
@@ -18,7 +19,7 @@ use std::io;
 use std::io::Read;
 use std::process::ExitCode;
 
-const HELP: &str = "autoreview --mode commit|branch|local [--commit REV] [--base REV] [--engine codex] [--dry-run] [--json-output PATH] [--status-output PATH]\nautoreview --version\nautoreview --build-info\nautoreview capture --commit <revision> --path <repository-relative path>\nautoreview --native-submit <handoff> <response>\nautoreview decode-result\nautoreview openclaw-completion [--model provider/model]\nautoreview openclaw-policy\nautoreview check-amp-stream --workspace <private-review-directory>\nautoreview amp-completion --runtime-dir <private-runtime> --exit-code <observed-exit>\n\nThe result commands read reviewer output from stdin. The review owner verifies execution success and finding scope.";
+const HELP: &str = "autoreview --mode commit|branch|local [--commit REV] [--base REV] [--engine codex] [--max-prompt-bytes N] [--max-review-passes N] [--dry-run] [--json-output PATH] [--status-output PATH]\nautoreview --version\nautoreview --build-info\nautoreview capture --commit <revision> --path <repository-relative path>\nautoreview --native-submit <handoff> <response>\nautoreview decode-result\nautoreview openclaw-completion [--model provider/model]\nautoreview openclaw-policy\nautoreview check-amp-stream --workspace <private-review-directory>\nautoreview amp-completion --runtime-dir <private-runtime> --exit-code <observed-exit>\n\nThe result commands read reviewer output from stdin. The review owner verifies execution success and finding scope.";
 
 fn read_amp_stream() -> io::Result<String> {
     let mut input = String::new();

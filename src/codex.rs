@@ -56,7 +56,7 @@ pub fn interrupted(signal: &AtomicUsize) -> Result<(), Failure> {
         })
     }
 }
-fn usage(event: Option<&Value>) -> Value {
+fn usage(event: Option<&Value>, completed: bool) -> Value {
     let keys = [
         "input_tokens",
         "cached_input_tokens",
@@ -75,7 +75,36 @@ fn usage(event: Option<&Value>) -> Value {
             )
         });
     let known = usize::from(tokens.is_some());
-    json!({"attempts":1,"reported_attempts":known,"unknown_attempts":1-known,"partial_attempts":0,"complete":known==1,"tokens":tokens})
+    json!({"attempts":1,"reported_attempts":known,"unknown_attempts":1-known,"partial_attempts":usize::from(known==1 && !completed),"complete":known==1 && completed,"tokens":tokens})
+}
+
+pub fn add_usage(total: &mut Value, next: &Value) -> Result<(), Failure> {
+    if total.is_null() {
+        *total = next.clone();
+        return Ok(());
+    }
+    let add = |v: &Value, n: &Value| {
+        v.as_u64()
+            .unwrap_or(0)
+            .checked_add(n.as_u64().unwrap_or(0))
+            .map(Value::from)
+            .ok_or_else(|| Failure::new("invalid_report"))
+    };
+    for key in [
+        "attempts",
+        "reported_attempts",
+        "unknown_attempts",
+        "partial_attempts",
+    ] {
+        total[key] = add(&total[key], &next[key])?;
+    }
+    total["complete"] = Value::from(total["complete"] == true && next["complete"] == true);
+    if let Some(tokens) = next["tokens"].as_object() {
+        for (key, n) in tokens {
+            total["tokens"][key] = add(&total["tokens"][key], n)?;
+        }
+    }
+    Ok(())
 }
 
 pub struct Runner {
@@ -202,10 +231,20 @@ impl Runner {
         }
     }
 
+    pub fn spool(&self) -> io::Result<File> {
+        tempfile::tempfile_in(self.runtime.path())
+    }
+
     pub fn preflight(&self, signal: &AtomicUsize) -> Result<(), Failure> {
         let mut cmd = self.command();
         cmd.arg("--version");
-        supervise(cmd, self.runtime.path(), Duration::from_secs(15), signal)?;
+        supervise(
+            cmd,
+            self.runtime.path(),
+            Duration::from_secs(15),
+            signal,
+            None,
+        )?;
         if cfg!(target_os = "linux") {
             let mut cmd = self.command();
             cmd.args([
@@ -220,7 +259,13 @@ impl Runner {
                 .arg("--")
                 .arg(&self.binary)
                 .arg("--version");
-            supervise(cmd, self.runtime.path(), Duration::from_secs(20), signal)?;
+            supervise(
+                cmd,
+                self.runtime.path(),
+                Duration::from_secs(20),
+                signal,
+                None,
+            )?;
         }
         Ok(())
     }
@@ -231,11 +276,16 @@ impl Runner {
         model: &str,
         timeout: Duration,
         signal: &AtomicUsize,
-    ) -> Result<(Vec<u8>, Value), Failure> {
+        observed_usage: &mut Option<Value>,
+    ) -> Result<Vec<u8>, Failure> {
         let key = env::var_os("CODEX_API_KEY")
             .filter(|k| !k.is_empty())
             .ok_or_else(|| Failure::new("authentication"))?;
         let r = self.runtime.path();
+        // A later successful turn that omitted its last message must fail.
+        // Each invocation gets an empty directory for its terminal payload.
+        let result_dir = tempfile::tempdir_in(r).map_err(|_| Failure::new("runtime_error"))?;
+        let out = result_dir.path().join("last.json");
         let mut stdin = tempfile::tempfile_in(r).map_err(|_| Failure::new("runtime_error"))?;
         stdin
             .write_all(prompt.as_bytes())
@@ -265,16 +315,28 @@ impl Runner {
         .arg("--output-schema")
         .arg(r.join("schema.json"))
         .arg("--output-last-message")
-        .arg(r.join("last.json"))
+        .arg(&out)
         .arg("-")
         .stdin(stdin);
-        let events = supervise(cmd, self.runtime.path(), timeout, signal)?;
+        let events = supervise(
+            cmd,
+            self.runtime.path(),
+            timeout,
+            signal,
+            Some(observed_usage),
+        )?;
         let mut terminal = None;
         for line in events.split(|b| *b == b'\n').filter(|v| !v.is_empty()) {
             let event: Value =
                 serde_json::from_slice(line).map_err(|_| Failure::new("invalid_report"))?;
             match event["type"].as_str() {
-                Some("turn.completed") => terminal = Some(event["usage"].clone()),
+                Some("turn.completed") => {
+                    let sample = usage(Some(&event["usage"]), false);
+                    if !sample["tokens"].is_null() {
+                        *observed_usage = Some(sample);
+                    }
+                    terminal = Some(event["usage"].clone());
+                }
                 // Codex emits an error event during a recoverable transport retry.
                 // Only the subsequently completed turn can authorize its last message.
                 Some("turn.started" | "error") => terminal = None,
@@ -284,7 +346,10 @@ impl Runner {
             }
         }
         let event = terminal.ok_or_else(|| Failure::new("invalid_report"))?;
-        let out = r.join("last.json");
+        let complete = usage(Some(&event), true);
+        if !complete["tokens"].is_null() {
+            *observed_usage = Some(complete);
+        }
         if !fs::symlink_metadata(&out).is_ok_and(|m| m.file_type().is_file()) {
             return Err(Failure::new("invalid_report"));
         }
@@ -295,7 +360,7 @@ impl Runner {
         if bytes.len() > 2_000_000 {
             return Err(Failure::new("invalid_report"));
         }
-        Ok((bytes, usage(Some(&event))))
+        Ok(bytes)
     }
 }
 
@@ -335,6 +400,7 @@ fn supervise(
     runtime: &Path,
     timeout: Duration,
     signal: &AtomicUsize,
+    mut observed_usage: Option<&mut Option<Value>>,
 ) -> Result<Vec<u8>, Failure> {
     interrupted(signal)?;
     let problem = |error: io::Error| {
@@ -351,6 +417,9 @@ fn supervise(
     #[cfg(windows)]
     wrapped.wrap(JobObject);
     let mut child = wrapped.spawn().map_err(problem)?;
+    if let Some(out) = observed_usage.as_deref_mut() {
+        *out = Some(usage(None, false));
+    }
     let start = Instant::now();
     let observed = loop {
         if let Err(e) = interrupted(signal) {
@@ -399,22 +468,43 @@ fn supervise(
         }
     }
     let status = child.inner_mut().wait().map_err(problem)?;
-    interrupted(signal)?;
-    observed?;
-    if !status.success() {
-        eprintln!("Codex process exited with {status}");
-        return Err(Failure {
-            reason: "engine_error",
-            code: status.code(),
-            signal: 0,
-        });
-    }
-    output.rewind().map_err(problem)?;
+    let outcome = interrupted(signal).and(observed).and_then(|()| {
+        if status.success() {
+            Ok(())
+        } else {
+            eprintln!("Codex process exited with {status}");
+            Err(Failure {
+                reason: "engine_error",
+                code: status.code(),
+                signal: 0,
+            })
+        }
+    });
     let mut bytes = Vec::new();
-    output
-        .take(8_000_001)
-        .read_to_end(&mut bytes)
-        .map_err(problem)?;
+    let read = output
+        .rewind()
+        .and_then(|()| output.take(8_000_001).read_to_end(&mut bytes));
+    if let Err(failure) = outcome {
+        // A CLI can emit billable usage before failing or being interrupted.
+        // Keep the last valid sample without authorizing its terminal result.
+        if let Some(out) = observed_usage {
+            if read.is_ok() && bytes.len() <= 8_000_000 {
+                for line in bytes.split(|&b| b == b'\n').rev().filter(|l| !l.is_empty()) {
+                    if let Ok(event) = serde_json::from_slice::<Value>(line) {
+                        if event["type"] == "turn.completed" {
+                            let sample = usage(Some(&event["usage"]), false);
+                            if !sample["tokens"].is_null() {
+                                *out = Some(sample);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return Err(failure);
+    }
+    read.map_err(problem)?;
     if bytes.len() > 8_000_000 {
         return Err(Failure::new("invalid_report"));
     }

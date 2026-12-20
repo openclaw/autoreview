@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+* Native Codex reviews now split larger commit, branch and local text changes across bounded prompts. Multi-pass reports preserve per-pass conclusions, staged-only findings and their source records. A later reviewer failure preserves the previous report. Use `--max-review-passes` to limit calls before dispatch.
 * The development Codex runner can review explicit-base branches and local staged, unstaged and untracked regular text in one pass. Mixed local findings must bind their line and excerpt to the frozen index or working-tree version.
 
 * The development executable can perform a single-pass Codex review of a root or single-parent text commit with an explicit API identity. Capture, process supervision, scope validation and report/status publication run in Rust. On Linux the Codex sandbox preflight uses the isolated home and executable search path. The production skill continues to select the released helper.

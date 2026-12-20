@@ -129,14 +129,11 @@ fn main() {
     fs::write(env!("TEST_DIAG"), "exec").unwrap();
     assert_eq!(env::var("CODEX_API_KEY").unwrap(), "fixture");
     assert!(env::var_os("AUTOREVIEW_UNRELATED_SECRET").is_none());
-    assert!(env::split_paths(&env::var_os("PATH").unwrap()).all(|d| [
-        "python",
-        "python3",
-        "python.exe",
-        "python3.exe"
-    ]
-    .iter()
-    .all(|p| !d.join(p).exists())));
+    assert!(env::split_paths(&env::var_os("PATH").unwrap()).all(|d| {
+        ["python", "python3", "python.exe", "python3.exe"]
+            .iter()
+            .all(|p| !d.join(p).exists())
+    }));
     let behavior = fs::read_to_string(env!("TEST_BEHAVIOR")).unwrap();
     if behavior == "timeout" || behavior == "interrupt" {
         io::stdin().read_to_end(&mut Vec::new()).unwrap();
@@ -144,6 +141,20 @@ fn main() {
         fs::write(env!("TEST_READY"), "started").unwrap();
         thread::sleep(Duration::from_secs(30));
         return;
+    }
+    let schema = args.iter().position(|a| a == "--output-schema").unwrap() + 1;
+    let runtime = std::path::Path::new(&args[schema]).parent().unwrap();
+    fs::write(env!("TEST_RUNTIME"), runtime.to_str().unwrap()).unwrap();
+    if behavior == "multi-omit-final" {
+        // Preserve a genuine completed event, but send its last message elsewhere.
+        let index = args
+            .iter()
+            .position(|a| a == "--output-last-message")
+            .unwrap()
+            + 1;
+        args[index] = std::path::Path::new(&args[index])
+            .with_file_name("fixture-last.json")
+            .into();
     }
     let mut cmd = Command::new(env!("TEST_CODEX"));
     cmd.args(["-c", &format!("openai_base_url=\"{}\"", env!("TEST_URL"))]);
@@ -153,5 +164,8 @@ fn main() {
     let mut diagnostics = fs::File::create(env!("TEST_DIAG")).unwrap();
     diagnostics.write_all(&observed.stdout).unwrap();
     diagnostics.write_all(&observed.stderr).unwrap();
+    if behavior == "multi-exit-final" && observed.status.success() {
+        std::process::exit(23);
+    }
     std::process::exit(observed.status.code().unwrap_or(1));
 }

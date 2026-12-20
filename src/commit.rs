@@ -19,7 +19,67 @@ pub struct Candidate {
     pub parent: Option<String>,
     pub paths: BTreeSet<String>,
     pub evidence: String,
+    pub files: Vec<crate::plan::FileSpan>,
     pub mixed: BTreeMap<String, crate::local::Record>,
+}
+
+impl Candidate {
+    /// Keep the ordinary single-prompt input unchanged. For larger images,
+    /// Git's unified patch keeps both sides of a small change in the same hunk.
+    pub fn prepare_commit_diffs(&mut self, repo: &Repository, capacity: usize) -> io::Result<()> {
+        if self.evidence.len() <= capacity {
+            return Ok(());
+        }
+        let original = std::mem::take(&mut self.evidence);
+        let mut spans = vec![];
+        for (i, capture) in self.files.iter().enumerate() {
+            let end = self.files.get(i + 1).map_or(original.len(), |f| f.start());
+            let body = &original[capture.start()..end];
+            let mut next = crate::plan::FileSpan::new(&capture.path, self.evidence.len());
+            // Multi-pass framing also consumes prompt bytes.
+            if body.len() <= capacity.saturating_sub(crate::plan::PASS_HEADER_BYTES) {
+                self.evidence.push_str(body);
+            } else {
+                let mut args = vec![
+                    "diff-tree",
+                    "-r",
+                    "--root",
+                    "--no-commit-id",
+                    "--patch",
+                    "--text",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-renames",
+                    "--no-color",
+                    "--unified=3",
+                    "--diff-algorithm=myers",
+                    "--submodule=short",
+                ];
+                if let Some(parent) = &self.parent {
+                    args.push(parent);
+                }
+                args.extend([&self.commit, "--", &capture.path]);
+                let patch = repo.read(
+                    &args,
+                    crate::plan::CAPTURE_LIMIT.saturating_sub(self.evidence.len()),
+                )?;
+                if patch.is_empty() {
+                    return Err(io::Error::other("missing unified diff for changed file"));
+                }
+                next.section(self.evidence.len(), "committed diff", true);
+                self.evidence
+                    .push_str(std::str::from_utf8(&patch).map_err(io::Error::other)?);
+            }
+            if self.evidence.len() > crate::plan::CAPTURE_LIMIT {
+                return Err(io::Error::other(
+                    "candidate exceeds the native capture limit",
+                ));
+            }
+            spans.push(next);
+        }
+        self.files = spans;
+        Ok(())
+    }
 }
 
 pub fn executable(name: &Path, path: &std::ffi::OsStr, repo: &Path) -> io::Result<PathBuf> {
@@ -140,7 +200,7 @@ impl Repository {
         result?;
         if bytes.len() > limit {
             return Err(io::Error::other(
-                "candidate exceeds the native single-pass budget",
+                "Git output exceeds the native capture limit",
             ));
         }
         if !status.success() {
@@ -453,6 +513,7 @@ impl Repository {
         let mut entries = records.split(|b| *b == 0).filter(|_| !records.is_empty());
         let mut paths = BTreeSet::new();
         let mut evidence = String::new();
+        let mut files = Vec::new();
         while let Some(header) = entries.next() {
             let fields: Vec<_> = std::str::from_utf8(header)
                 .map_err(io::Error::other)?
@@ -488,6 +549,7 @@ impl Repository {
             if !paths.insert(path.to_owned()) {
                 return Err(io::Error::other("duplicate change path"));
             }
+            let span = crate::plan::FileSpan::new(path, evidence.len());
             evidence.push_str(&format!(
                 "\nfile {} mode {old} -> {new}\n",
                 serde_json::to_string(path)?
@@ -513,22 +575,23 @@ impl Repository {
                         "binary blob outside native text admission",
                     ));
                 }
-                evidence.push_str(&format!(
-                    "{side} ({oid}, {} UTF-8 bytes):\n{body}\n",
-                    bytes.len()
-                ));
+                evidence.push_str(&format!("{side} ({oid}, {} UTF-8 bytes):\n", bytes.len()));
+                evidence.push_str(body);
+                evidence.push('\n');
             }
             if evidence.len() > limit {
                 return Err(io::Error::other(
-                    "candidate exceeds the native single-pass budget",
+                    "candidate exceeds the native capture limit",
                 ));
             }
+            files.push(span);
         }
         Ok(Candidate {
             commit,
             parent,
             paths,
             evidence,
+            files,
             mixed: BTreeMap::new(),
         })
     }
