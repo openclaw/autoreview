@@ -1,8 +1,8 @@
 # Auto Review
 
-This repository is building the native successor to the [Auto Review agent skill](https://github.com/openclaw/agent-skills/tree/main/skills/autoreview). For a review today, use the released agent skill. The development binary verifies committed file identities, decodes terminal reviewer responses, checks Amp execution streams and OpenClaw model identity, and submits responses to live POSIX guest exchanges. The released helper still owns review preparation, reviewer launch and verdict publication.
+This repository is building the native successor to the [Auto Review agent skill](https://github.com/openclaw/agent-skills/tree/main/skills/autoreview). For a review today, use the released agent skill. The development binary verifies committed file identities, decodes terminal reviewer responses, checks Amp execution streams and OpenClaw model identity, and submits responses to live POSIX guest exchanges. For the single-pass Codex routes below, the development binary owns capture, reviewer launch and verdict publication.
 
-## Run a native commit review
+## Run a native Codex review
 
 From a working tree, run the development binary with an installed Codex CLI and an explicitly configured `CODEX_API_KEY`. To review the current commit and get machine-readable output, choose report paths outside the checkout.
 
@@ -12,6 +12,10 @@ autoreview --mode commit --commit HEAD --engine codex --max-priority P2 \
 ```
 
 This development route reviews a single commit (including a root) in one pass. The reviewer receives the entire parent and commit versions of admitted regular UTF-8 source and text files. It refuses merges, missing history, protected or unsupported paths, binary content, and candidates that exceed the prompt budget. `--dry-run` checks capture and Codex startup. Add `--codex-bin` to select an installed executable.
+
+For a committed branch, run `autoreview --mode branch --base origin/main --engine codex`. The native route requires an explicit base and compares its merge base with HEAD. To review the index and working tree, run `autoreview --mode local --engine codex` (`uncommitted` is an alias). An optional local `--base REV` replaces HEAD as the staged comparison. Untracked regular text files are included. On a path changed in both layers, each finding must identify the exact frozen source and excerpt. An index finding is labeled `INDEX-only` even when the working copy fixes it.
+
+Local capture currently requires an existing HEAD, a normal index, and the single-pass budget. Custom diff/filter policy, sparse or split indexes and local attribute overrides are outside this route. The runner prepares a private index for Git diffs and verifies the candidate again before dispatch and report publication.
 
 The native runner uses a private temporary workspace, the public Codex API route, and the model selected by `--model` or `AUTOREVIEW_CODEX_MODEL`. File login, keyring and configured-provider routing remain migration work. It checks the commit, index and working tree before dispatch and again before publication. Read the status for each invocation. A failure can leave a previous JSON report on disk. Concurrent writers to either destination are refused. Each output has a zero-byte sibling lock file that can be reused after an interruption. Exit 0 indicates a clean or qualifying result, exit 1 indicates findings, an incorrect verdict or failure, and exit 2 indicates an incomplete review. `--expect-findings` makes an accepted finding the success condition.
 

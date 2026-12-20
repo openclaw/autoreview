@@ -1,6 +1,7 @@
+use crate::local::Record;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::Path;
 
@@ -41,6 +42,57 @@ struct Attribution {
     excerpt: String,
 }
 
+fn attribution_error(a: Option<&Attribution>, record: &Record, line: u64) -> Option<&'static str> {
+    let Some(a) = a else {
+        return Some("mixed path requires explicit source attribution");
+    };
+    if a.record_id != record.id {
+        return Some("mixed source record identity does not match");
+    }
+    let index = a.target == "index";
+    let removed = a.side == "removed";
+    let source = record.source(index, removed);
+    if a.source_id != source.id {
+        return Some("target/side source identity does not match");
+    }
+    let Some(body) = source.body.as_deref() else {
+        return Some("anchor refers to an absent source");
+    };
+    let row = if removed {
+        let lines = if index {
+            &record.index_removed
+        } else {
+            &record.working_removed
+        };
+        let Some(row) = lines.get(&line) else {
+            return Some("anchor is not a genuinely removed line of this transition");
+        };
+        row.as_str()
+    } else if body.is_empty() && line == 1 {
+        ""
+    } else {
+        let Some(row) = usize::try_from(line - 1)
+            .ok()
+            .and_then(|n| body.split_terminator('\n').nth(n))
+        else {
+            return Some("source anchor line is out of range");
+        };
+        row
+    };
+    if a.excerpt.is_empty() {
+        return (!(row.is_empty() && a.column == 1))
+            .then_some("source anchor excerpt does not match exactly at line/column");
+    }
+    let offset = usize::try_from(a.column - 1)
+        .ok()
+        .and_then(|n| row.char_indices().nth(n).map(|(byte, _)| byte));
+    if a.excerpt.contains('\n') || !offset.is_some_and(|i| row[i..].starts_with(&a.excerpt)) {
+        Some("source anchor excerpt does not match exactly at line/column")
+    } else {
+        None
+    }
+}
+
 fn text(s: &str, max: usize) -> bool {
     !s.is_empty() && s.chars().count() <= max
 }
@@ -52,6 +104,7 @@ pub fn classify(
     payload: &[u8],
     repo: &Path,
     paths: &BTreeSet<String>,
+    mixed: &BTreeMap<String, Record>,
     threshold: &str,
     expect: bool,
     usage: &Value,
@@ -76,6 +129,7 @@ pub fn classify(
     let mut kept = vec![];
     let mut rejected = vec![];
     let mut filtered = vec![];
+    let mut attribution_rejected = vec![];
     for (f, mut value) in provider.findings.into_iter().zip(original.drain(..)) {
         if !text(&f.title, 140)
             || !text(&f.body, 2000)
@@ -90,17 +144,13 @@ pub fn classify(
         {
             return Err(invalid());
         }
-        if let Some(a) = f.source_attribution {
+        if let Some(a) = &f.source_attribution {
             if !matches!(a.target.as_str(), "index" | "working_tree")
                 || !matches!(a.side.as_str(), "present" | "removed")
                 || a.column == 0
-                || a.record_id.is_empty()
-                || a.source_id.is_empty()
-                || a.excerpt.is_empty()
             {
                 return Err(invalid());
             }
-            value["source_attribution"] = Value::Null;
         }
         let raw = f.code_location.file_path.replace('\\', "/");
         if raw.split('/').any(|p| p == "..") {
@@ -123,13 +173,28 @@ pub fn classify(
         value["code_location"]["file_path"] = json!(path);
         if !paths.contains(&path) {
             rejected.push(value);
-        } else if f.priority.as_str() > threshold {
+            continue;
+        }
+        if let Some(record) = mixed.get(&path) {
+            if let Some(reason) =
+                attribution_error(f.source_attribution.as_ref(), record, f.code_location.line)
+            {
+                value["attribution_rejection_reason"] = json!(reason);
+                attribution_rejected.push(value);
+                continue;
+            }
+        } else if f.source_attribution.is_some() {
+            value["source_attribution"] = Value::Null;
+        }
+        if f.priority.as_str() > threshold {
             filtered.push(value);
         } else {
             kept.push(value);
         }
     }
-    let incomplete = provider.review_completion == "incomplete" || !rejected.is_empty();
+    let incomplete = provider.review_completion == "incomplete"
+        || !rejected.is_empty()
+        || !attribution_rejected.is_empty();
     let findings = !kept.is_empty();
     let incorrect = provider.overall_correctness == "patch is incorrect";
     let status = if incomplete {
@@ -149,6 +214,68 @@ pub fn classify(
     }
     if !filtered.is_empty() {
         report["priority_filtered_findings"] = json!(filtered);
+    }
+    if !attribution_rejected.is_empty() {
+        report["attribution_rejected_findings"] = json!(attribution_rejected);
+    }
+    if !mixed.is_empty() {
+        let mut ids: Vec<_> = mixed.values().map(|r| &r.id).collect();
+        ids.sort();
+        report["available_source_records"] = json!(ids);
+        let label = "chunk 1/1";
+        report["pass_reports"] = json!([{"label":label,"report":report.clone()}]);
+        // Keep all observations of the same frozen source anchor in the audit.
+        let mut merged: Vec<Value> = vec![];
+        let mut ordinary = BTreeSet::new();
+        for mut f in report["findings"].as_array_mut().unwrap().drain(..) {
+            if f["source_attribution"].is_null() {
+                let path = f["code_location"]["file_path"].as_str().unwrap().to_owned();
+                let line = f["code_location"]["line"].as_u64().unwrap();
+                let category = f["category"].as_str().unwrap().to_owned();
+                let title = f["title"]
+                    .as_str()
+                    .unwrap()
+                    .to_lowercase()
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if ordinary.insert((path, line, category, title)) {
+                    let mut body = format!("{label}:\n\n{}", f["body"].as_str().unwrap());
+                    if body.chars().count() > 2000 {
+                        let tail = "\n\n[truncated]";
+                        body = body.chars().take(2000 - tail.len()).collect();
+                        body.push_str(tail);
+                    }
+                    f["body"] = json!(body);
+                    merged.push(f);
+                }
+                continue;
+            }
+            let observation = json!({"pass":label,"title":f["title"],"priority":f["priority"],"confidence":f["confidence"]});
+            let body = f["body"].clone();
+            if let Some(existing) = merged.iter_mut().find(|old| {
+                old["code_location"] == f["code_location"]
+                    && old["category"] == f["category"]
+                    && old["source_attribution"] == f["source_attribution"]
+            }) {
+                if f["priority"].as_str() < existing["priority"].as_str() {
+                    existing["priority"] = f["priority"].clone();
+                }
+                if f["confidence"].as_f64() < existing["confidence"].as_f64() {
+                    existing["confidence"] = f["confidence"].clone();
+                }
+                let variants = existing["claim_variants"].as_array_mut().unwrap();
+                if let Some(v) = variants.iter_mut().find(|v| v["body"] == body) {
+                    v["observations"].as_array_mut().unwrap().push(observation);
+                } else {
+                    variants.push(json!({"body":body,"observations":[observation]}));
+                }
+            } else {
+                f["claim_variants"] = json!([{"body":body,"observations":[observation]}]);
+                merged.push(f);
+            }
+        }
+        report["findings"] = json!(merged);
     }
     report["review_status"] = json!(status);
     report["usage"] = usage.clone();
@@ -177,6 +304,7 @@ mod tests {
                 &serde_json::to_vec(v).unwrap(),
                 Path::new("."),
                 &paths,
+                &BTreeMap::new(),
                 p,
                 expect,
                 &Value::Null,

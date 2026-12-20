@@ -120,7 +120,7 @@ jobs:
           [[ ${#archives[@]} == 1 && -f "${archives[0]}" ]]
           mkdir "$install_root/autoreview"
           tar -xzf "${archives[0]}" -C "$install_root/autoreview"
-          node scripts/check-native-review.mjs "$install_root/autoreview/${native##*/}" "$codex_bin" "$(command -v git)"
+          node scripts/check-native-review.mjs "$install_root/autoreview/${native##*/}" "$codex_bin" "$(command -v git)" "$helper"
       - name: Compare full review outcomes with native POSIX response submission
         if: runner.os != 'Windows'
         run: node scripts/check-handoff.mjs target/qualification-reference/skills/autoreview/scripts/autoreview target/release/autoreview

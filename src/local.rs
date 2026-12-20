@@ -1,0 +1,619 @@
+//! Capture local Git transitions separately so an index-only change remains reviewable.
+use crate::commit::{Candidate, Repository, admitted_path, oid_ok, verify_object};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use tempfile::TempDir;
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct Version {
+    pub id: String,
+    pub body: Option<String>,
+}
+
+impl Version {
+    fn absent() -> Self {
+        Self {
+            id: "absent".into(),
+            body: None,
+        }
+    }
+
+    fn blob(repo: &Repository, mode: &str, oid: &str, limit: usize) -> io::Result<Self> {
+        if mode == "000000" {
+            return Ok(Self::absent());
+        }
+        let data = repo.read(&["cat-file", "blob", oid], limit)?;
+        verify_object("blob", &data, oid)?;
+        Ok(Self {
+            id: format!("git:{oid}:{mode}"),
+            body: Some(text(data)?),
+        })
+    }
+
+    fn working(repo: &Repository, path: &str, limit: usize) -> io::Result<Self> {
+        let Some((file, meta)) = repo.open_working_file(path)? else {
+            return Ok(Self::absent());
+        };
+        if meta.len() > limit as u64 {
+            return Err(io::Error::other("working source exceeds text admission"));
+        }
+        #[cfg(unix)]
+        let executable = {
+            use std::os::unix::fs::PermissionsExt;
+            meta.permissions().mode() & 0o100 != 0
+        };
+        #[cfg(not(unix))]
+        let executable = false;
+        let mode = if executable { "100755" } else { "100644" };
+        let mut data = Vec::new();
+        file.take(limit as u64 + 1).read_to_end(&mut data)?;
+        if data.len() > limit {
+            return Err(io::Error::other("working source exceeds the native budget"));
+        }
+        Ok(Self {
+            id: format!("sha256:{}:{mode}", hex::encode(Sha256::digest(&data))),
+            body: Some(text(data)?),
+        })
+    }
+}
+
+fn text(data: Vec<u8>) -> io::Result<String> {
+    let s = String::from_utf8(data).map_err(io::Error::other)?;
+    if s.chars()
+        .any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
+    {
+        return Err(io::Error::other("local review requires regular UTF-8 text"));
+    }
+    Ok(s)
+}
+
+#[derive(PartialEq, Eq)]
+pub struct Record {
+    pub id: String,
+    pub base: Version,
+    pub index: Version,
+    pub working: Version,
+    pub index_removed: BTreeMap<u64, String>,
+    pub working_removed: BTreeMap<u64, String>,
+}
+
+impl Record {
+    pub fn source(&self, index: bool, removed: bool) -> &Version {
+        match (index, removed) {
+            (true, true) => &self.base,
+            (true, false) | (false, true) => &self.index,
+            (false, false) => &self.working,
+        }
+    }
+}
+
+fn removed_lines(patch: &str, source: &Version) -> io::Result<BTreeMap<u64, String>> {
+    let mut removed = BTreeMap::new();
+    let mut old = None;
+    let lines: Vec<_> = source
+        .body
+        .as_deref()
+        .unwrap_or("")
+        .split_terminator('\n')
+        .collect();
+    for line in patch.split_terminator('\n') {
+        if let Some(hunk) = line.strip_prefix("@@ -") {
+            let n = hunk
+                .split([',', ' '])
+                .next()
+                .unwrap()
+                .parse::<u64>()
+                .map_err(io::Error::other)?;
+            old = Some(n);
+        } else if let Some(n) = old {
+            if let Some(body) = line.strip_prefix('-') {
+                if n == 0 || lines.get((n - 1) as usize) != Some(&body) {
+                    return Err(io::Error::other(
+                        "removed local line differs from its frozen source",
+                    ));
+                }
+                removed.insert(n, body.to_owned());
+            }
+            if line.starts_with(['-', ' ']) {
+                old = n.checked_add(1);
+            }
+        }
+    }
+    Ok(removed)
+}
+
+struct Change {
+    old_mode: String,
+    new_mode: String,
+    before: String,
+    after: String,
+    patch: String,
+}
+
+fn changes(raw: &[u8]) -> io::Result<BTreeMap<String, Change>> {
+    let mut result = BTreeMap::new();
+    if raw.is_empty() {
+        return Ok(result);
+    }
+    let bad = || io::Error::other("cannot bind complete local Git patches");
+    let s = std::str::from_utf8(raw).map_err(io::Error::other)?;
+    let (header, patch) = s.split_once("\0\0").ok_or_else(bad)?;
+    if patch
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+    {
+        return Err(io::Error::other("local patch outside UTF-8 text admission"));
+    }
+    let mut fields = header.split('\0').peekable();
+    let mut queue = Vec::new();
+    while fields.peek().is_some_and(|s| s.starts_with(':')) {
+        let f: Vec<_> = fields.next().unwrap()[1..]
+            .split_ascii_whitespace()
+            .collect();
+        let [old, new, before, after, kind] = f.as_slice() else {
+            return Err(bad());
+        };
+        let path = fields.next().ok_or_else(bad)?;
+        if !admitted_path(path)
+            || ![old, new]
+                .into_iter()
+                .all(|m| matches!(*m, "100644" | "100755" | "000000"))
+            || !matches!(*kind, "A" | "D" | "M")
+            || !oid_ok(before)
+            || !oid_ok(after)
+        {
+            return Err(io::Error::other(
+                "local candidate outside regular text admission",
+            ));
+        }
+        queue.push((
+            path,
+            Change {
+                old_mode: old.to_string(),
+                new_mode: new.to_string(),
+                before: before.to_string(),
+                after: after.to_string(),
+                patch: String::new(),
+            },
+        ));
+    }
+    let mut offset = 0;
+    for (path, mut change) in queue {
+        let stats: Vec<_> = fields.next().ok_or_else(bad)?.splitn(3, '\t').collect();
+        if stats.len() != 3
+            || stats[2] != path
+            || !stats[..2].iter().all(|n| n.parse::<u64>().is_ok())
+        {
+            return Err(bad());
+        }
+        let rest = &patch[offset..];
+        // Git prefixes every hunk line, so source text cannot synthesize these headers.
+        if !rest.starts_with(&format!("diff --git a/{path} b/{path}\n")) {
+            return Err(bad());
+        }
+        let len = rest.find("\ndiff --git ").map_or(rest.len(), |i| i + 1);
+        change.patch = rest[..len].to_owned();
+        if result.insert(path.to_owned(), change).is_some() {
+            return Err(bad());
+        }
+        offset += len;
+    }
+    if offset != patch.len() || fields.next().is_some() {
+        return Err(bad());
+    }
+    Ok(result)
+}
+
+fn path_from_git(repo: &Repository, name: &str) -> io::Result<PathBuf> {
+    let s = String::from_utf8(repo.read(
+        &["rev-parse", "--path-format=absolute", "--git-path", name],
+        32768,
+    )?)
+    .map_err(io::Error::other)?;
+    let path = Path::new(s.trim_end_matches(['\r', '\n']));
+    if !path.is_absolute() {
+        return Err(io::Error::other("invalid Git metadata path"));
+    }
+    Ok(path.to_owned())
+}
+
+// Git may run repository-configured clean filters even for ordinary working-tree
+// diffs. Read the index through a private Git directory with no executable drivers.
+fn local_git(repo: &Repository, base: &str) -> io::Result<TempDir> {
+    let temp = std::env::temp_dir();
+    if !temp.is_absolute() || temp.canonicalize()?.starts_with(&repo.root) {
+        return Err(io::Error::other(
+            "local capture needs an external temporary directory",
+        ));
+    }
+    let keys = repo.read(
+        &["config", "--includes", "--name-only", "--null", "--list"],
+        1_000_000,
+    )?;
+    let keys = std::str::from_utf8(&keys).map_err(io::Error::other)?;
+    if keys.split('\0').any(|k| {
+        k.starts_with("filter.")
+            || k.starts_with("diff.")
+            || matches!(
+                k,
+                "core.attributesfile" | "core.sparsecheckout" | "index.sparse"
+            )
+    }) {
+        return Err(io::Error::other(
+            "configured Git diff, filter, or sparse-index policy outside native local admission",
+        ));
+    }
+    if !repo
+        .read(&["rev-parse", "--shared-index-path"], 32768)?
+        .is_empty()
+    {
+        return Err(io::Error::other(
+            "split index outside native local admission",
+        ));
+    }
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("autoreview-index-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    let git = builder.tempdir_in(temp)?;
+    let dir = git
+        .path()
+        .to_str()
+        .ok_or_else(|| io::Error::other("non-UTF-8 temporary path"))?;
+    let format = if base.len() == 64 {
+        "--object-format=sha256"
+    } else {
+        "--object-format=sha1"
+    };
+    repo.read(&["init", "-q", "--bare", "--template=", format, dir], 1024)?;
+    let owned = format!("--git-dir={dir}");
+    repo.read(
+        &[
+            &owned,
+            "config",
+            "--local",
+            "core.autocrlf",
+            &repo.autocrlf()?,
+        ],
+        1024,
+    )?;
+    for key in [
+        "core.filemode",
+        "core.eol",
+        "core.ignorecase",
+        "core.precomposeunicode",
+    ] {
+        if keys.split('\0').any(|k| k == key) {
+            let value = String::from_utf8(repo.read(&["config", "--includes", "--get", key], 128)?)
+                .map_err(io::Error::other)?;
+            repo.read(&[&owned, "config", "--local", key, value.trim_end()], 1024)?;
+        }
+    }
+    let index = path_from_git(repo, "index")?;
+    if index.try_exists()? {
+        if !index.symlink_metadata()?.is_file() || index.metadata()?.len() > 32_000_000 {
+            return Err(io::Error::other("unsafe or oversized Git index"));
+        }
+        let modified = index.metadata()?.modified()?;
+        let copy = git.path().join("index");
+        fs::copy(index, &copy)?;
+        // Git uses the index mtime to identify racily clean entries. A fresh
+        // timestamp could hide same-size content changes in an otherwise identical copy.
+        fs::OpenOptions::new()
+            .write(true)
+            .open(copy)?
+            .set_modified(modified)?;
+    }
+    let attrs = path_from_git(repo, "info/attributes")?;
+    if attrs.try_exists()? {
+        return Err(io::Error::other(
+            "repository-local info/attributes outside native local admission",
+        ));
+    }
+    let objects = path_from_git(repo, "objects")?;
+    let objects = objects
+        .to_str()
+        .filter(|p| !p.contains(['\r', '\n']))
+        .ok_or_else(|| io::Error::other("invalid Git object store path"))?;
+    // Alternates are read-only for this queue. Only the private index may be refreshed.
+    fs::write(
+        git.path().join("objects/info/alternates"),
+        format!("{}\n", objects.replace(std::path::MAIN_SEPARATOR, "/")),
+    )?;
+    // Check the same private index the diff will consume. Masked entries can
+    // hide working edits, and gitlinks could recurse into another repository.
+    let tracked = repo.read(
+        &[&owned, "--work-tree=.", "ls-files", "-v", "--stage", "-z"],
+        16_000_000,
+    )?;
+    if tracked
+        .split(|&b| b == 0)
+        .filter(|e| !e.is_empty())
+        .any(|e| !e.starts_with(b"H 100644 ") && !e.starts_with(b"H 100755 "))
+    {
+        return Err(io::Error::other(
+            "masked, unmerged or nonregular entry outside native local admission",
+        ));
+    }
+    Ok(git)
+}
+
+fn ascii_json(s: &str) -> String {
+    use std::fmt::Write;
+    let quoted = serde_json::to_string(s).expect("string serialization");
+    let mut out = String::new();
+    for c in quoted.chars() {
+        if c < '\u{7f}' {
+            out.push(c);
+        } else {
+            for unit in c.encode_utf16(&mut [0; 2]) {
+                write!(out, "\\u{unit:04x}").unwrap();
+            }
+        }
+    }
+    out
+}
+
+pub fn capture(
+    repo: &Repository,
+    base: String,
+    explicit: bool,
+    limit: usize,
+) -> io::Result<Candidate> {
+    let tmp = local_git(repo, &base)?;
+    let dir = format!("--git-dir={}", tmp.path().display());
+    let diff = |extra: &[&str]| {
+        let mut args = vec![
+            &dir[..],
+            "--work-tree=.",
+            "-c",
+            "diff.suppressBlankEmpty=false",
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--no-color",
+            "--no-abbrev",
+            "--submodule=short",
+            "--ignore-submodules=none",
+            "--raw",
+            "--numstat",
+            "--patch",
+            "-z",
+        ];
+        args.extend_from_slice(extra);
+        changes(&repo.read(&args, limit)?)
+    };
+    let staged = diff(&["--cached", &base])?;
+    let unstaged = diff(&[])?;
+    let extra = repo.files(false, limit)?;
+    let untracked: BTreeSet<_> = std::str::from_utf8(&extra)
+        .map_err(io::Error::other)?
+        .split_terminator('\0')
+        .collect();
+    let paths: BTreeSet<_> = staged
+        .keys()
+        .chain(unstaged.keys())
+        .map(String::as_str)
+        .chain(untracked.iter().copied())
+        .map(str::to_owned)
+        .collect();
+    if paths.is_empty() && !explicit {
+        return Err(io::Error::other("no local changes to review"));
+    }
+    let mut evidence = String::new();
+    let mut mixed = BTreeMap::new();
+    for path in &paths {
+        let a = staged.get(path);
+        let b = unstaged.get(path);
+        let new = untracked.contains(path.as_str());
+        if !admitted_path(path)
+            || (new
+                && path
+                    .split('/')
+                    .any(|part| part.eq_ignore_ascii_case("private")))
+        {
+            return Err(io::Error::other("local path outside native admission"));
+        }
+        let mut working = None;
+        if new || (a.is_some() && b.is_some()) || a.is_some_and(|c| c.new_mode == "000000") {
+            working = Some(Version::working(
+                repo,
+                path,
+                limit.saturating_sub(evidence.len()),
+            )?);
+        }
+        if a.is_some_and(|c| c.new_mode == "000000")
+            && working.as_ref().is_some_and(|v| v.body.is_some())
+            && !new
+        {
+            return Err(io::Error::other(
+                "staged deletion was re-added outside untracked membership",
+            ));
+        }
+        if let Some(c) = a {
+            evidence.push_str("\n# Staged Diff\n");
+            evidence.push_str(&c.patch);
+        }
+        let untracked_section;
+        let working_patch = if new {
+            let content = working
+                .as_ref()
+                .and_then(|v| v.body.as_deref())
+                .ok_or_else(|| io::Error::other("untracked file disappeared"))?;
+            use std::fmt::Write;
+            let mut section = format!("# Untracked File\npath: {}", ascii_json(path));
+            let lines = content
+                .split_inclusive('\n')
+                .chain(content.is_empty().then_some(""));
+            for (i, line) in lines.enumerate() {
+                write!(section, "\nsource-line {}: {}", i + 1, ascii_json(line)).unwrap();
+                if section.len() > limit.saturating_sub(evidence.len()) {
+                    return Err(io::Error::other(
+                        "untracked candidate exceeds the single-pass budget",
+                    ));
+                }
+            }
+            untracked_section = section;
+            Some(untracked_section.as_str())
+        } else {
+            b.map(|c| c.patch.as_str())
+        };
+        if let Some(patch) = working_patch {
+            evidence.push_str("\n# Unstaged Diff\n");
+            evidence.push_str(patch);
+        }
+        if let (Some(c), Some(patch)) = (a, working_patch) {
+            let before = Version::blob(
+                repo,
+                &c.old_mode,
+                &c.before,
+                limit.saturating_sub(evidence.len()),
+            )?;
+            let index = Version::blob(
+                repo,
+                &c.new_mode,
+                &c.after,
+                limit.saturating_sub(evidence.len()),
+            )?;
+            let working = working.unwrap();
+            if b.is_some_and(|v| v.before != c.after || v.old_mode != c.new_mode) {
+                return Err(io::Error::other("staged and unstaged queues disagree"));
+            }
+            let index_removed = removed_lines(&c.patch, &before)?;
+            let working_removed = removed_lines(patch, &index)?;
+            let fields = [
+                path,
+                &base,
+                &before.id,
+                &index.id,
+                &working.id,
+                &c.patch,
+                patch,
+            ];
+            // The released helper hashes Python's ensure_ascii JSON array,
+            // including comma-space delimiters and the complete Git patch units.
+            let mut hash = Sha256::new();
+            hash.update(b"[");
+            for (i, field) in fields.into_iter().enumerate() {
+                if i > 0 {
+                    hash.update(b", ");
+                }
+                hash.update(ascii_json(field));
+            }
+            hash.update(b"]");
+            let id = hex::encode(hash.finalize());
+            evidence.push_str(&format!(
+                "\nMixed source {} record_id={id}\n",
+                ascii_json(path)
+            ));
+            for (label, v) in [
+                ("base", &before),
+                ("index", &index),
+                ("working_tree", &working),
+            ] {
+                evidence.push_str(&format!(
+                    "{label} source_id={}\n{}\n",
+                    v.id,
+                    v.body.as_deref().unwrap_or("(absent)")
+                ));
+            }
+            mixed.insert(
+                path.clone(),
+                Record {
+                    id,
+                    base: before,
+                    index,
+                    working,
+                    index_removed,
+                    working_removed,
+                },
+            );
+        }
+        if evidence.len() > limit {
+            return Err(io::Error::other(
+                "local candidate exceeds the single-pass budget",
+            ));
+        }
+    }
+    Ok(Candidate {
+        commit: base,
+        parent: None,
+        paths,
+        evidence,
+        mixed,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    fn git(repo: &Path, args: &[&str]) {
+        assert!(
+            Command::new("git")
+                .current_dir(repo)
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "commit.gpgSign=false"
+                ])
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
+
+    #[test]
+    fn captures_staged_unstaged_untracked_and_empty_explicit_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q", "--template="]);
+        for path in ["staged.js", "unstaged.js", "mixed.js", "readded.js"] {
+            fs::write(root.join(path), "// base\n").unwrap();
+        }
+        git(root, &["add", "."]);
+        git(root, &["commit", "-qm", "base"]);
+        let repo = Repository::open(root).unwrap();
+        let head = repo.pin("HEAD").unwrap();
+        assert!(capture(&repo, head.clone(), false, 512000).is_err());
+        assert!(
+            capture(&repo, head.clone(), true, 512000)
+                .unwrap()
+                .paths
+                .is_empty()
+        );
+        for path in ["staged.js", "mixed.js"] {
+            fs::write(root.join(path), "// index α\n").unwrap();
+        }
+        git(root, &["add", "staged.js", "mixed.js"]);
+        git(root, &["rm", "--cached", "--", "readded.js"]);
+        for path in ["unstaged.js", "mixed.js", "new.js", "readded.js"] {
+            fs::write(root.join(path), "// working β\n").unwrap();
+        }
+        let result = capture(&repo, head.clone(), false, 512000).unwrap();
+        assert_eq!(result.paths.len(), 5);
+        assert_eq!(result.mixed.len(), 2);
+        let m = &result.mixed["mixed.js"];
+        assert_eq!(m.index_removed.get(&1).unwrap(), "// base");
+        assert_eq!(m.working_removed.get(&1).unwrap(), "// index α");
+        let readded = &result.mixed["readded.js"];
+        assert!(readded.index.body.is_none());
+        assert_eq!(readded.working.body.as_deref(), Some("// working β\n"));
+
+        git(root, &["config", "diff.custom.textconv", "fixture"]);
+        assert!(capture(&repo, head, false, 512000).is_err());
+    }
+}

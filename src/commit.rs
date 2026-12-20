@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::ffi::OsString;
 use std::io::{self, Read};
@@ -19,6 +19,7 @@ pub struct Candidate {
     pub parent: Option<String>,
     pub paths: BTreeSet<String>,
     pub evidence: String,
+    pub mixed: BTreeMap<String, crate::local::Record>,
 }
 
 pub fn executable(name: &Path, path: &std::ffi::OsStr, repo: &Path) -> io::Result<PathBuf> {
@@ -73,7 +74,16 @@ impl Repository {
         Ok(Self { root, git, path })
     }
 
-    fn read(&self, args: &[&str], limit: usize) -> io::Result<Vec<u8>> {
+    pub(crate) fn read(&self, args: &[&str], limit: usize) -> io::Result<Vec<u8>> {
+        self.read_with_home(args, limit, None)
+    }
+
+    fn read_with_home(
+        &self,
+        args: &[&str],
+        limit: usize,
+        home: Option<&Path>,
+    ) -> io::Result<Vec<u8>> {
         let mut cmd = Command::new(&self.git);
         cmd.env_clear().env("PATH", &self.path);
         for key in ["SystemRoot", "WINDIR", "TEMP", "TMP", "TMPDIR"] {
@@ -90,6 +100,18 @@ impl Repository {
             .env("GIT_OPTIONAL_LOCKS", "0")
             .env("GIT_ALLOW_PROTOCOL", "")
             .env("LC_ALL", "C");
+        if let Some(home) = home {
+            // Only scalar config queries get the caller's config. Git operations
+            // that read paths or run diff never receive global commands or drivers.
+            cmd.env("HOME", home).env_remove("GIT_CONFIG_GLOBAL");
+            for key in ["GIT_CONFIG_GLOBAL", "XDG_CONFIG_HOME"] {
+                if let Some(raw) = env::var_os(key).filter(|v| !v.is_empty()) {
+                    let p = PathBuf::from(raw);
+                    self.require_external(&p)?;
+                    cmd.env(key, p);
+                }
+            }
+        }
         let mut child = cmd
             .current_dir(&self.root)
             .args([
@@ -130,6 +152,159 @@ impl Repository {
         Ok(bytes)
     }
 
+    fn require_external(&self, p: &Path) -> io::Result<()> {
+        if !p.is_absolute()
+            || p.starts_with(&self.root)
+            || p.components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(io::Error::other(
+                "Git config source must be outside the reviewed repository",
+            ));
+        }
+        let parent = p
+            .ancestors()
+            .find(|part| part.exists())
+            .ok_or_else(|| io::Error::other("Git config source cannot be resolved"))?;
+        if parent.canonicalize()?.starts_with(&self.root) {
+            return Err(io::Error::other(
+                "Git config source resolves inside the repository",
+            ));
+        }
+        Ok(())
+    }
+
+    fn config_home(&self) -> io::Result<PathBuf> {
+        let home = env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(env::home_dir)
+            .ok_or_else(|| io::Error::other("cannot establish the operator's Git config home"))?;
+        self.require_external(&home)?;
+        let xdg = env::var_os("XDG_CONFIG_HOME")
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".config"));
+        if let Some(p) = env::var_os("GIT_CONFIG_GLOBAL").filter(|p| !p.is_empty()) {
+            self.require_external(Path::new(&p))?;
+        } else {
+            self.require_external(&home.join(".gitconfig"))?;
+            self.require_external(&xdg.join("git/config"))?;
+        }
+        Ok(home)
+    }
+
+    pub(crate) fn autocrlf(&self) -> io::Result<String> {
+        let value = String::from_utf8(self.read_with_home(
+            &[
+                "config",
+                "--includes",
+                "--type=bool-or-str",
+                "--default",
+                "false",
+                "--get",
+                "core.autocrlf",
+            ],
+            64,
+            Some(&self.config_home()?),
+        )?)
+        .map_err(io::Error::other)?;
+        let value = value.trim_end();
+        if !matches!(value, "true" | "false" | "input") {
+            return Err(io::Error::other("invalid Git line-ending configuration"));
+        }
+        Ok(value.to_owned())
+    }
+
+    pub(crate) fn files(&self, cached: bool, limit: usize) -> io::Result<Vec<u8>> {
+        let home = self.config_home()?;
+        let raw = String::from_utf8(self.read_with_home(
+            &[
+                "config",
+                "--global",
+                "--includes",
+                "--path",
+                "--default",
+                "",
+                "--get",
+                "core.excludesFile",
+            ],
+            32768,
+            Some(&home),
+        )?)
+        .map_err(io::Error::other)?;
+        let raw = raw.trim_end_matches(['\r', '\n']);
+        let ignore = if raw.is_empty() {
+            env::var_os("XDG_CONFIG_HOME")
+                .filter(|p| !p.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".config"))
+                .join("git/ignore")
+        } else {
+            home.join(raw)
+        };
+        self.require_external(&ignore)?;
+        let mut args = Vec::new();
+        let policy;
+        if ignore.try_exists()? {
+            if !ignore.is_file() {
+                return Err(io::Error::other("invalid global excludes file"));
+            }
+            policy = format!(
+                "core.excludesFile={}",
+                ignore
+                    .to_str()
+                    .ok_or_else(|| io::Error::other("non-UTF-8 global excludes path"))?
+            );
+            args.extend(["-c", &policy]);
+        }
+        args.push("ls-files");
+        if cached {
+            args.push("--cached");
+        }
+        args.extend(["--others", "--exclude-standard", "-z"]);
+        self.read(&args, limit)
+    }
+
+    pub(crate) fn open_working_file(
+        &self,
+        rel: &str,
+    ) -> io::Result<Option<(std::fs::File, std::fs::Metadata)>> {
+        let file = self.root.join(rel);
+        match file.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+            Ok(meta) if !meta.file_type().is_file() => {
+                return Err(io::Error::other(
+                    "source snapshot requires regular working-tree files",
+                ));
+            }
+            Ok(_) => (),
+        }
+        if file.canonicalize()? != file {
+            return Err(io::Error::other(
+                "source snapshot requires an unlinked path",
+            ));
+        }
+        let mut open = std::fs::OpenOptions::new();
+        open.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            open.custom_flags(
+                (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
+            );
+        }
+        let handle = open.open(file)?;
+        let meta = handle.metadata()?;
+        if !meta.is_file() {
+            return Err(io::Error::other("source changed during capture"));
+        }
+        Ok(Some((handle, meta)))
+    }
+
     pub fn snapshot(&self, signal: &std::sync::atomic::AtomicUsize) -> io::Result<Vec<u8>> {
         let cancelled = || {
             if signal.load(std::sync::atomic::Ordering::Acquire) != 0 {
@@ -144,16 +319,7 @@ impl Repository {
         let index = self.read(&["ls-files", "--stage", "-z"], 16_000_000)?;
         state.update((index.len() as u64).to_le_bytes());
         state.update(&index);
-        let files = self.read(
-            &[
-                "ls-files",
-                "--cached",
-                "--others",
-                "--exclude-standard",
-                "-z",
-            ],
-            16_000_000,
-        )?;
+        let files = self.files(true, 16_000_000)?;
         for raw in files.split(|b| *b == 0).filter(|v| !v.is_empty()) {
             cancelled()?;
             let rel = std::str::from_utf8(raw).map_err(io::Error::other)?;
@@ -165,39 +331,10 @@ impl Repository {
             }
             state.update((raw.len() as u64).to_le_bytes());
             state.update(raw);
-            let file = self.root.join(rel);
-            match file.symlink_metadata() {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    state.update(b"absent");
-                    continue;
-                }
-                Err(e) => return Err(e),
-                Ok(meta) if !meta.file_type().is_file() => {
-                    return Err(io::Error::other(
-                        "source snapshot requires regular working-tree files",
-                    ));
-                }
-                Ok(_) => (),
-            }
-            if file.canonicalize()? != file {
-                return Err(io::Error::other(
-                    "source snapshot requires an unlinked path",
-                ));
-            }
-            let mut open = std::fs::OpenOptions::new();
-            open.read(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                open.custom_flags(
-                    (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
-                );
-            }
-            let handle = open.open(file)?;
-            let meta = handle.metadata()?;
-            if !meta.is_file() {
-                return Err(io::Error::other("source changed during capture"));
-            }
+            let Some((handle, meta)) = self.open_working_file(rel)? else {
+                state.update(b"absent");
+                continue;
+            };
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -263,6 +400,26 @@ impl Repository {
             }
             parent = Some(p.to_owned());
         }
+        self.range(commit, parent, limit)
+    }
+
+    pub fn merge_base(&self, head: &str, base: &str) -> io::Result<String> {
+        let raw = self.read(&["merge-base", head, base], 66)?;
+        let oid = std::str::from_utf8(&raw)
+            .map_err(io::Error::other)?
+            .trim_end();
+        if !oid_ok(oid) || oid.len() != head.len() {
+            return Err(io::Error::other("invalid merge base"));
+        }
+        Ok(oid.to_owned())
+    }
+
+    pub fn range(
+        &self,
+        commit: String,
+        parent: Option<String>,
+        limit: usize,
+    ) -> io::Result<Candidate> {
         let mut args = vec![
             "diff-tree",
             "--root",
@@ -369,6 +526,7 @@ impl Repository {
             parent,
             paths,
             evidence,
+            mixed: BTreeMap::new(),
         })
     }
 }
@@ -383,11 +541,11 @@ impl<R: Read> Read for CancelReader<'_, R> {
         self.inner.read(buf)
     }
 }
-fn oid_ok(s: &str) -> bool {
+pub(crate) fn oid_ok(s: &str) -> bool {
     matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn verify_object(kind: &str, bytes: &[u8], oid: &str) -> io::Result<()> {
+pub(crate) fn verify_object(kind: &str, bytes: &[u8], oid: &str) -> io::Result<()> {
     let header = format!("{kind} {}\0", bytes.len());
     let hash = if oid.len() == 40 {
         hex::encode(
@@ -411,7 +569,7 @@ fn verify_object(kind: &str, bytes: &[u8], oid: &str) -> io::Result<()> {
     }
 }
 
-fn admitted_path(path: &str) -> bool {
+pub(crate) fn admitted_path(path: &str) -> bool {
     // This initial lane only sends ordinary source/document paths. Refuse the
     // whole candidate before inference when broader tracked-path policy is needed.
     let name = path.to_ascii_lowercase();
