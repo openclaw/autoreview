@@ -346,6 +346,9 @@ impl Repository {
                 check: &cancelled,
             };
             let (len, digest) = crate::capture::hash_stream(checked, |_| {})?;
+            if len != meta.len() {
+                return Err(io::Error::other("working file size changed during capture"));
+            }
             state.update(len.to_le_bytes());
             state.update(digest);
         }
