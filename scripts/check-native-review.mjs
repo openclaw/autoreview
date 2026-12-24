@@ -1,4 +1,5 @@
 import { qualifyTabular, tabularReport } from "./fixtures/tabular-branch.mjs";
+import { qualifyUnborn } from "./fixtures/unborn-local.mjs";
 import { qualifyFileLogin, loginEndpoints } from "./fixtures/codex-file-login.mjs";
 import { qualifyCompressed } from "./fixtures/compressed-branch.mjs";
 import { referenceRelease } from "./reference-release.mjs";
@@ -20,7 +21,8 @@ const compressedOnly=input[0]==="--compressed-smoke";
 const loginOnly=input[0]==="--login-smoke";
 const tabularOnly=input[0]==="--tabular-smoke";
 const streamOnly=input[0]==="--stream-smoke";
-if (smoke || compressedOnly || loginOnly || tabularOnly || streamOnly) input.shift();
+const unbornOnly=input[0]==="--unborn-smoke";
+if (smoke || compressedOnly || loginOnly || tabularOnly || streamOnly || unbornOnly) input.shift();
 const [nativeArg, vendorArg, gitArg, ...oracles] = input;
 const npmLauncher=nativeArg?.endsWith(".cjs");
 const releases = oracles.map(referenceRelease);
@@ -41,6 +43,7 @@ let observedPasses = [], firstClaim;
 const loginState={deny:false,refresh:0,policy:0};
 const attemptedModels=[];
 let archive;
+let changeUnborn;
 let stageRoot, streamTurnSeen = false;
 const server=createServer(async(req,res)=>{
   try {
@@ -82,11 +85,14 @@ const server=createServer(async(req,res)=>{
     const multi = kind.startsWith("multi-");
     const final = multi && input.includes("final-source-sentinel");
     if (multi) observedPasses.push(final ? "other.js" : "discount.js");
-    if (!final && kind !== "large-commit" && kind !== "compressed" && !kind.startsWith("tabular")) assert.ok(input.includes("return total >= 100;"), "review prompt omitted committed source");
-    if (!final && kind!=="clean" && kind!=="large-commit" && kind!=="compressed" && !kind.startsWith("login-") && !kind.startsWith("tabular")) {assert.ok(input.includes("return total > 100;"),"review prompt omitted new source");delivered++;}
+    const emptyLocal=kind==="unborn-explicit-empty";
+    if (!emptyLocal && !final && kind !== "large-commit" && kind !== "compressed" && !kind.startsWith("tabular")) assert.ok(input.includes("return total >= 100;"), "review prompt omitted committed source");
+    if (!emptyLocal && !final && kind!=="clean" && kind!=="large-commit" && kind!=="compressed" && !kind.startsWith("login-") && !kind.startsWith("tabular")) {assert.ok(input.includes("return total > 100;"),"review prompt omitted new source");delivered++;}
     if (kind==="mutation") writeFileSync(filename,"changed during review\n");
     let report=kind==="clean"?good:kind==="scope"?{...bad,findings:[{...finding,code_location:{file_path:"unchanged.js",line:1}}]}:bad;
     if (kind.startsWith("login-")) report=good;
+    if(emptyLocal) { assert.ok(input.includes("Zero selected changes") && input.includes("index") && input.includes("working tree")); report=good; }
+    if(kind.startsWith("mixed-unborn-")) changeUnborn();
     if (kind==="stream") report={...bad,overall_explanation:"visible key-redaction-check=fixture-end"};
     if (kind.startsWith("tabular")) report=tabularReport(kind,input,good,bad,finding);
     if (kind === "compressed") {
@@ -171,7 +177,7 @@ try {
   if (npmLauncher) {
     if (win) copyFileSync(process.execPath,join(bin,"node.exe")); else symlinkSync(realpathSync(process.execPath),join(bin,"node"));
   }
-  const review=async(kind,extra=[],interrupt=false,target=["--mode","commit","--commit","HEAD"])=>{
+  const review=async(kind,extra=[],interrupt=false,target=["--mode","commit","--commit","HEAD"],cwd=repo)=>{
     writeFileSync(behavior,kind);rmSync(ready,{force:true});
     const consoleInterrupt=interrupt && win;
     const measured=!smoke && ["clean","findings"].includes(kind) && (win || existsSync("/usr/bin/time"));
@@ -180,7 +186,7 @@ try {
     const prefix=npmLauncher?[native]:consoleInterrupt?["interrupt-console",native]:measured?measureArgs:[];
     const child=spawn(exe,[...prefix,...target,"--engine","codex","--codex-bin",shim,...(kind.startsWith("access-") ? [] : ["--model","gpt-6.1-sol"]),
       "--max-priority","P3","--engine-timeout-seconds",kind==="timeout"?"2":"45","--json-output",jsonPath,"--status-output",statusPath,...extra],
-      {cwd:repo,env,stdio:["ignore","pipe","pipe"]});
+      {cwd,env,stdio:["ignore","pipe","pipe"]});
     active=child;
     let diagnostic="", leakedTrace=false, visibleRedaction=false;
     for(const stream of [child.stdout,child.stderr]) {
@@ -231,6 +237,7 @@ try {
   const checkCompressed = () => qualifyCompressed({repo,runGit,review,jsonPath,oracles,releases,requests:()=>requests,bind:a=>{archive=a;}});
   const checkLogin = () => qualifyFileLogin({env,home,repo,review,jsonPath,state:loginState,requests:()=>requests});
   const checkTabular = () => qualifyTabular({repo,runGit,review,jsonPath,oracles,releases,requests:()=>requests});
+  const checkUnborn = () => qualifyUnborn({root,home,source,runGit,review,jsonPath,oracles,requests:()=>requests,bind:fn=>{changeUnborn=fn;}});
   const stageArgs = (name) => {
     // The released sidecar deliberately refuses a world-writable ancestor.
     stageRoot ??= mkdtempSync(join(realpathSync(homedir()), ".autoreview-stage-qualification-"));
@@ -291,7 +298,7 @@ try {
     assert.ok(performance.now()-started<11_000,"unread operator stdout blocked child cleanup");
     checkStage(args,"engine_timeout");
   }
-  if (streamOnly) {
+  if (unbornOnly) { await checkUnborn(); } else if (streamOnly) {
     writeFileSync(filename,source.replace(">= 100","> 100"));runGit("commit","-qam","streaming defect");
     await checkStream();
     await checkRetryStage();
@@ -505,6 +512,7 @@ with m['capture_storage'](Path.cwd()) if 'capture_storage' in m else nullcontext
   assert.equal(JSON.parse(readFileSync(jsonPath)).findings[0].code_location.line,253);
   await checkCompressed();
   await checkTabular();
+  await checkUnborn();
   console.log(JSON.stringify({large_commit_comparison:true,multi_pass_staged:true,final_pass_missing:true,foreign_record_rejected:true,branch_merge_base:true,mixed_index:true,mixed_rejection:true,local_timeout:true,local_mutation:true,oracle_releases:releases,os:process.platform,arch:process.arch,vendor:basename(vendor),requests,clean_ms:cleanMs,findings_ms:findingsMs,clean_cli_maxrss_bytes:cleanRss,findings_cli_maxrss_bytes:findingsRss,
     clean:true,findings:"discount.js:3",scope:"incomplete",mutation:true,timeout:true,interrupt:true,python_on_path:false}));
   }}

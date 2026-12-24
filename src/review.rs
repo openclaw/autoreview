@@ -418,7 +418,12 @@ fn check_source(
         opt.revision.as_deref()
     }
     .unwrap_or("HEAD");
-    if repo.pin(revision).ok().as_deref() != Some(candidate.commit.as_str())
+    let current = if opt.mode == "local" && opt.base.is_none() {
+        repo.head_state()
+    } else {
+        repo.pin(revision)
+    };
+    if current.ok().as_deref() != Some(candidate.commit.as_str())
         || opt
             .base
             .as_deref()
@@ -621,7 +626,7 @@ pub fn run(args: &[String], signal: &AtomicUsize, output: &mut dyn io::Write) ->
             base_pin
                 .clone()
                 .map(Ok)
-                .unwrap_or_else(|| repo.pin("HEAD"))?,
+                .unwrap_or_else(|| repo.head_state())?,
             opt.base.is_some(),
             CAPTURE_LIMIT,
         ),

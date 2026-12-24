@@ -261,7 +261,19 @@ fn local_git(repo: &Repository, base: &str, for_capture: bool) -> io::Result<Tem
         .path()
         .to_str()
         .ok_or_else(|| io::Error::other("non-UTF-8 temporary path"))?;
-    let format = if base.len() == 64 {
+    let sha256 = if base.starts_with("unborn:") {
+        match repo
+            .read(&["rev-parse", "--show-object-format"], 32)?
+            .trim_ascii()
+        {
+            b"sha256" => true,
+            b"sha1" => false,
+            _ => return Err(io::Error::other("unsupported Git object format")),
+        }
+    } else {
+        base.len() == 64
+    };
+    let format = if sha256 {
         "--object-format=sha256"
     } else {
         "--object-format=sha1"
@@ -343,7 +355,7 @@ pub fn dirty(repo: &Repository) -> io::Result<bool> {
     if !repo.files(false, 16_000_000)?.paths.is_empty() {
         return Ok(true);
     }
-    let head = repo.pin("HEAD")?;
+    let head = repo.head_state()?;
     let tmp = local_git(repo, &head, false)?;
     let dir = format!("--git-dir={}", tmp.path().display());
     // Examine names without rendering patches or invoking checkout-configured
@@ -361,7 +373,10 @@ pub fn dirty(repo: &Repository) -> io::Result<bool> {
             "-z",
         ];
         if staged {
-            args.extend(["--cached", &head]);
+            args.push("--cached");
+            if !head.starts_with("unborn:") {
+                args.push(&head);
+            }
         }
         repo.read(&args, 16_000_000).map(|bytes| !bytes.is_empty())
     };
@@ -414,7 +429,12 @@ pub fn capture(
         args.extend_from_slice(extra);
         changes(&repo.read(&args, limit)?)
     };
-    let staged = diff(&["--cached", &base])?;
+    let unborn = base.starts_with("unborn:");
+    let staged = if unborn {
+        diff(&["--cached"])?
+    } else {
+        diff(&["--cached", &base])?
+    };
     let unstaged = diff(&[])?;
     let extra = repo.files(false, limit)?.paths;
     let untracked: BTreeSet<_> = std::str::from_utf8(&extra)
@@ -432,6 +452,9 @@ pub fn capture(
         return Err(io::Error::other("no local changes to review"));
     }
     let mut evidence = crate::spool::Spool::new(&repo.root)?;
+    if paths.is_empty() {
+        evidence.append(&format!("# Selected Local Scope\nbase: {base}\nZero selected changes: base, index and working tree agree; no untracked inputs.\n"))?;
+    }
     let mut files = Vec::new();
     let mut mixed = BTreeMap::new();
     for path in &paths {
@@ -541,7 +564,13 @@ pub fn capture(
                 if i > 0 {
                     hash.update(b", ");
                 }
-                hash.update(ascii_json(field));
+                if unborn && i == 1 {
+                    // The released record hashes a missing base revision as
+                    // JSON null; the separate worktree snapshot binds its ref.
+                    hash.update(b"null");
+                } else {
+                    hash.update(ascii_json(field));
+                }
             }
             hash.update(b"]");
             let id = hex::encode(hash.finalize());

@@ -312,14 +312,29 @@ impl Repository {
         Ok(base.map_or_else(|| "origin/main".into(), |name| format!("origin/{name}")))
     }
 
+    fn git_command(&self) -> Command {
+        let mut cmd = Command::new(&self.git);
+        self.git_environment(&mut cmd);
+        cmd.current_dir(&self.root)
+            .args([
+                "--no-pager",
+                "--no-replace-objects",
+                "--literal-pathspecs",
+                "-c",
+                "core.fsmonitor=false",
+            ])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null());
+        cmd
+    }
+
     pub(crate) fn stream<T>(
         &self,
         args: &[&str],
         home: Option<&Path>,
         consume: impl FnOnce(std::process::ChildStdout) -> io::Result<T>,
     ) -> io::Result<T> {
-        let mut cmd = Command::new(&self.git);
-        self.git_environment(&mut cmd);
+        let mut cmd = self.git_command();
         if let Some(home) = home {
             // Only scalar config queries get the caller's config. Git operations
             // that read paths or run diff never receive global commands or drivers.
@@ -332,20 +347,7 @@ impl Repository {
                 }
             }
         }
-        let mut child = cmd
-            .current_dir(&self.root)
-            .args([
-                "--no-pager",
-                "--no-replace-objects",
-                "--literal-pathspecs",
-                "-c",
-                "core.fsmonitor=false",
-            ])
-            .args(args)
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .stdout(Stdio::piped())
-            .spawn()?;
+        let mut child = cmd.args(args).stdout(Stdio::piped()).spawn()?;
         let result = consume(child.stdout.take().unwrap());
         if result.is_err() {
             let _ = child.kill();
@@ -524,7 +526,7 @@ impl Repository {
         };
         cancelled()?;
         let mut state = Sha256::new();
-        state.update(self.pin("HEAD")?);
+        state.update(self.head_state()?);
         let index = self.read(&["ls-files", "--stage", "-z"], 16_000_000)?;
         state.update((index.len() as u64).to_le_bytes());
         state.update(&index);
@@ -563,6 +565,31 @@ impl Repository {
             state.update(digest);
         }
         Ok(state.finalize().to_vec())
+    }
+
+    pub fn head_state(&self) -> io::Result<String> {
+        if let Ok(oid) = self.pin("HEAD") {
+            return Ok(oid);
+        }
+        let bytes = self.read(&["symbolic-ref", "-q", "HEAD"], 32768)?;
+        let name = std::str::from_utf8(&bytes)
+            .map_err(io::Error::other)?
+            .trim_end_matches(['\r', '\n']);
+        if !name.starts_with("refs/") || name.bytes().any(|b| b.is_ascii_control()) {
+            return Err(io::Error::other("invalid symbolic HEAD"));
+        }
+        // A missing object or a broken existing ref is not an empty branch.
+        // Bind the full symbolic ref so switching unborn branches invalidates
+        // the source even if their index and working files are identical.
+        let status = self
+            .git_command()
+            .args(["show-ref", "--verify", "--quiet", name])
+            .stdout(Stdio::null())
+            .status()?;
+        if status.code() != Some(1) {
+            return Err(io::Error::other("cannot verify unborn HEAD"));
+        }
+        Ok(format!("unborn:{name}"))
     }
 
     pub fn pin(&self, revision: &str) -> io::Result<String> {

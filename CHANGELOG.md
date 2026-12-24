@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Local and automatic reviews work before the first commit. A staged-only defect stays attributable to the index, and creating or changing the unborn branch during review preserves the previous report.
+
 * Codex displays streamed review progress and can export first-attempt local observations on private POSIX storage. Timeout, interruption and fallback retain distinct stage evidence.
 
 * Branch reviews accept `--escape-non-utf8` for legacy CSV and TSV. Review hunks distinguish invalid source bytes from literal backslashes and retain their committed line numbers.
