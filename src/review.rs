@@ -22,6 +22,7 @@ struct Options {
     budget: usize,
     max_passes: usize,
     dry: bool,
+    escape_non_utf8: bool,
     expect: bool,
     required: Vec<String>,
     prompt: Vec<String>,
@@ -74,6 +75,7 @@ impl Options {
             budget: 512000,
             max_passes: PASS_LIMIT,
             dry: false,
+            escape_non_utf8: false,
             expect: false,
             required: vec![],
             prompt: vec![],
@@ -140,6 +142,7 @@ impl Options {
                 "--require-finding" => opt.required.push(nonblank()?.into()),
                 "--expect-findings" => opt.expect = true,
                 "--dry-run" => opt.dry = true,
+                "--escape-non-utf8" => opt.escape_non_utf8 = true,
                 "--codex-no-fallback" => no_codex_fallback = true,
                 "--codex-speed" => speed = Some(nonblank()?.to_owned()),
                 "--codex-config" => codex_config.push(nonblank()?.to_owned()),
@@ -563,6 +566,11 @@ pub fn run(args: &[String], signal: &AtomicUsize, output: &mut dyn io::Write) ->
             opt.mode = "branch".into();
         }
     }
+    if opt.escape_non_utf8 && opt.mode != "branch" {
+        return Err(io::Error::other(
+            "--escape-non-utf8 requires a committed branch comparison",
+        ));
+    }
     if opt.mode == "branch" && opt.base.is_none() {
         opt.base = Some(repo.branch_base(signal)?);
     }
@@ -577,7 +585,15 @@ pub fn run(args: &[String], signal: &AtomicUsize, output: &mut dyn io::Write) ->
         "branch" => {
             let head = repo.pin("HEAD")?;
             let parent = repo.merge_base(&head, base_pin.as_deref().unwrap())?;
-            repo.range(head, Some(parent), CAPTURE_LIMIT, Some(signal))
+            repo.range(
+                head,
+                Some(parent),
+                CAPTURE_LIMIT,
+                Some(crate::commit::BranchCapture {
+                    signal,
+                    escape_non_utf8: opt.escape_non_utf8,
+                }),
+            )
         }
         _ => crate::local::capture(
             &repo,

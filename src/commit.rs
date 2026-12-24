@@ -10,6 +10,13 @@ use sha1::{Digest, Sha1};
 use sha2::Sha256;
 #[path = "compressed.rs"]
 mod compressed;
+#[path = "tabular.rs"]
+mod tabular;
+
+pub struct BranchCapture<'a> {
+    pub signal: &'a std::sync::atomic::AtomicUsize,
+    pub escape_non_utf8: bool,
+}
 
 pub struct Repository {
     pub root: PathBuf,
@@ -625,7 +632,7 @@ impl Repository {
         commit: String,
         parent: Option<String>,
         limit: usize,
-        branch_signal: Option<&std::sync::atomic::AtomicUsize>,
+        branch: Option<BranchCapture<'_>>,
     ) -> io::Result<Candidate> {
         let mut args = vec![
             "diff-tree",
@@ -687,8 +694,9 @@ impl Repository {
                     "native commit review supports regular text files only",
                 ));
             }
-            let archive_kind = branch_signal.and_then(|_| compressed::kind(path));
-            if !(admitted_path(path) || archive_kind.is_some() && safe_path(path)) {
+            let archive_kind = branch.as_ref().and_then(|_| compressed::kind(path));
+            let table = branch.is_some() && tabular::path(path);
+            if !(admitted_path(path) || (table || archive_kind.is_some()) && safe_path(path)) {
                 return Err(io::Error::other(
                     "candidate includes a path outside native text admission",
                 ));
@@ -697,8 +705,8 @@ impl Repository {
                 return Err(io::Error::other("duplicate change path"));
             }
             let mut span = crate::plan::FileSpan::new(path, evidence.len());
-            if let (Some(label), Some(signal)) = (archive_kind, branch_signal) {
-                if before == after && old != new {
+            if let Some(branch) = branch.as_ref().filter(|_| table || archive_kind.is_some()) {
+                if archive_kind.is_some() && before == after && old != new {
                     evidence.append(&format!(
                         "Mode of {} changed from {old} to {new}; unchanged blob {before}.\n",
                         serde_json::to_string(path)?
@@ -711,9 +719,33 @@ impl Repository {
                     stat.splice(1..1, ["--no-textconv", "--no-ext-diff"]);
                     let flag = stat.iter_mut().find(|v| **v == "--raw").unwrap();
                     *flag = "--numstat";
+                    // Admission and rendered hunks must use the same committed
+                    // attributes, including when the checkout changes its policy.
+                    let attrs = format!("--attr-source={commit}");
+                    stat.insert(0, &attrs);
                     binary_paths = Some(compressed::binary_paths(&self.read(&stat, limit)?)?);
                 }
-                if binary_paths.as_ref().unwrap().contains(path) {
+                let binary = binary_paths.as_ref().unwrap().contains(path);
+                if table {
+                    tabular::append(
+                        self,
+                        branch.signal,
+                        tabular::Change {
+                            parent: parent
+                                .as_deref()
+                                .ok_or_else(|| io::Error::other("missing branch merge base"))?,
+                            head: &commit,
+                            sides: [(*old, *before), (*new, *after)],
+                        },
+                        branch.escape_non_utf8,
+                        binary,
+                        &mut span,
+                        &mut evidence,
+                    )?;
+                    files.push(span);
+                    continue;
+                }
+                if binary {
                     if *kind == "D" {
                         evidence.append(&format!(
                             "Deleted binary archive {} ({before}, mode {old}).\n",
@@ -722,8 +754,8 @@ impl Repository {
                     } else {
                         projection.append(
                             self,
-                            signal,
-                            label,
+                            branch.signal,
+                            archive_kind.unwrap(),
                             &mut span,
                             &mut evidence,
                             [(*old, *before), (*new, *after)],

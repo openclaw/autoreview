@@ -10,7 +10,7 @@ Run the executable from this installed skill's `scripts` directory with the work
 Choose the scope the operator requested:
 
 - `--mode commit --commit HEAD` reviews the named commit against its parent, including an initial commit.
-- `--mode branch --base <ref>` reviews the change from the merge base to the current branch head. For a reviewed `.sql.gz` or `.json.gz` file, use the archive path and decoded text line.
+- `--mode branch --base <ref>` reviews the change from the merge base to the current branch head. For a reviewed `.sql.gz` or `.json.gz` file, use the archive path and decoded text line. For committed CSV or TSV with invalid UTF-8, add `--escape-non-utf8` and report the original path and line.
 - `--mode local` reviews staged, unstaged and eligible untracked changes. A staged defect that is fixed only in the working tree still requires a finding.
 
 Select `--engine codex`, `pi` or `claude` for text reviews. Use `--engine amp` on Linux or macOS with a trusted installed Amp CLI and explicit `AMP_API_KEY`. Direct `--engine openclaw` requires a POSIX host and a CLI with restricted agent execution. Use a trusted installed CLI and its qualified authentication route. For native Codex, use the operator’s external file login or supply `CODEX_API_KEY` through the environment. The saved account’s workspace policy applies to both. Keep credentials out of commands, output and source. Run `--dry-run` to check capture and reviewer prerequisites before inference.

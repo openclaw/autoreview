@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Branch reviews accept `--escape-non-utf8` for legacy CSV and TSV. Review hunks distinguish invalid source bytes from literal backslashes and retain their committed line numbers.
+
 * Native Codex can use an external file login, preserve workspace-managed policy alongside an explicit API key, and retain refreshed credentials across isolated reviewer invocations.
 
 * Branch reviews compare compressed SQL and JSON from the frozen Git range. Each review fragment binds both archive sides and attributes findings to decoded lines.

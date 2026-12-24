@@ -1,3 +1,4 @@
+import { qualifyTabular, tabularReport } from "./fixtures/tabular-branch.mjs";
 import { qualifyFileLogin, loginEndpoints } from "./fixtures/codex-file-login.mjs";
 import { qualifyCompressed } from "./fixtures/compressed-branch.mjs";
 import { referenceRelease } from "./reference-release.mjs";
@@ -17,7 +18,8 @@ const input=process.argv.slice(2);
 const smoke=input[0]==="--installed-smoke";
 const compressedOnly=input[0]==="--compressed-smoke";
 const loginOnly=input[0]==="--login-smoke";
-if (smoke || compressedOnly || loginOnly) input.shift();
+const tabularOnly=input[0]==="--tabular-smoke";
+if (smoke || compressedOnly || loginOnly || tabularOnly) input.shift();
 const [nativeArg, vendorArg, gitArg, ...oracles] = input;
 const npmLauncher=nativeArg?.endsWith(".cjs");
 const releases = oracles.map(referenceRelease);
@@ -71,11 +73,12 @@ const server=createServer(async(req,res)=>{
     const multi = kind.startsWith("multi-");
     const final = multi && input.includes("final-source-sentinel");
     if (multi) observedPasses.push(final ? "other.js" : "discount.js");
-    if (!final && kind !== "large-commit" && kind !== "compressed") assert.ok(input.includes("return total >= 100;"), "review prompt omitted committed source");
-    if (!final && kind!=="clean" && kind!=="large-commit" && kind!=="compressed" && !kind.startsWith("login-")) {assert.ok(input.includes("return total > 100;"),"review prompt omitted new source");delivered++;}
+    if (!final && kind !== "large-commit" && kind !== "compressed" && !kind.startsWith("tabular")) assert.ok(input.includes("return total >= 100;"), "review prompt omitted committed source");
+    if (!final && kind!=="clean" && kind!=="large-commit" && kind!=="compressed" && !kind.startsWith("login-") && !kind.startsWith("tabular")) {assert.ok(input.includes("return total > 100;"),"review prompt omitted new source");delivered++;}
     if (kind==="mutation") writeFileSync(filename,"changed during review\n");
     let report=kind==="clean"?good:kind==="scope"?{...bad,findings:[{...finding,code_location:{file_path:"unchanged.js",line:1}}]}:bad;
     if (kind.startsWith("login-")) report=good;
+    if (kind.startsWith("tabular")) report=tabularReport(kind,input,good,bad,finding);
     if (kind === "compressed") {
       for (const row of archive.provenance) assert.ok(input.includes(row),row);
       assert.ok(!input.includes("working-copy-only"));
@@ -193,7 +196,8 @@ try {
   const rootCommit=runGit("rev-parse","HEAD").toString().trim();
   const checkCompressed = () => qualifyCompressed({repo,runGit,review,jsonPath,oracles,releases,requests:()=>requests,bind:a=>{archive=a;}});
   const checkLogin = () => qualifyFileLogin({env,home,repo,review,jsonPath,state:loginState,requests:()=>requests});
-  if (compressedOnly) { await checkCompressed(); } else if(loginOnly) { await checkLogin(); } else {
+  const checkTabular = () => qualifyTabular({repo,runGit,review,jsonPath,oracles,releases,requests:()=>requests});
+  if (tabularOnly) { await checkTabular(); } else if (compressedOnly) { await checkCompressed(); } else if(loginOnly) { await checkLogin(); } else {
   const elapsed=performance.now();
   let run=await review("clean");assert.equal(run.code,0,run.diagnostic);assert.equal(run.status.status,"scoped-clean");
   assert.equal(run.status.report_produced,true);assert.ok(requests>0);
@@ -388,6 +392,7 @@ with m['capture_storage'](Path.cwd()) if 'capture_storage' in m else nullcontext
   assert.equal(run.code,0,run.diagnostic);
   assert.equal(JSON.parse(readFileSync(jsonPath)).findings[0].code_location.line,253);
   await checkCompressed();
+  await checkTabular();
   console.log(JSON.stringify({large_commit_comparison:true,multi_pass_staged:true,final_pass_missing:true,foreign_record_rejected:true,branch_merge_base:true,mixed_index:true,mixed_rejection:true,local_timeout:true,local_mutation:true,oracle_releases:releases,os:process.platform,arch:process.arch,vendor:basename(vendor),requests,clean_ms:cleanMs,findings_ms:findingsMs,clean_cli_maxrss_bytes:cleanRss,findings_cli_maxrss_bytes:findingsRss,
     clean:true,findings:"discount.js:3",scope:"incomplete",mutation:true,timeout:true,interrupt:true,python_on_path:false}));
   }}
