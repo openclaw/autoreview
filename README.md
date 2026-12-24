@@ -23,6 +23,8 @@ If a required pass fails, the previous report stays on disk and the current stat
 
 The native runner uses a private temporary workspace, the public Codex API route, and the model selected by `--model` or `AUTOREVIEW_CODEX_MODEL`. File login, keyring and configured-provider routing remain migration work. It checks the commit, index and working tree before dispatch and again before publication. Read the status for each invocation. A failure can leave a previous JSON report on disk. Concurrent writers to either destination are refused. Each output has a zero-byte sibling lock file that can be reused after an interruption. Exit 0 indicates a clean or qualifying result, exit 1 indicates findings, an incorrect verdict or failure, and exit 2 indicates an incomplete review. `--expect-findings` makes an accepted finding the success condition.
 
+Use `--prompt` for additional instructions and `--prompt-file instructions.md` for instructions kept in the checkout. Repeat either option as needed. Use `--dataset metrics.csv` for supplementary UTF-8 evidence. The reviewer receives literal instructions first, followed by prompt files in argument order. Larger datasets split into labeled byte ranges. Every evidence batch covers the complete change. A dataset grants no additional finding locations. If an evidence file changes during review, the prior report is preserved.
+
 ## Try the native capture
 
 Install Rust and Git, then run from this checkout:

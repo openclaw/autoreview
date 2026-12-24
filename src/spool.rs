@@ -100,6 +100,7 @@ impl Spool {
 
     pub fn append_text(
         &mut self,
+        kind: TextKind,
         mut input: impl Read,
         mut observe: impl FnMut(&[u8]),
     ) -> io::Result<usize> {
@@ -130,10 +131,13 @@ impl Spool {
                     ));
                 }
             };
-            if text
-                .chars()
-                .any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
-            {
+            let binary = match kind {
+                TextKind::Evidence => text.as_bytes().contains(&0),
+                TextKind::Source => text
+                    .chars()
+                    .any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n')),
+            };
+            if binary {
                 return Err(io::Error::other(
                     "binary source outside native text admission",
                 ));
@@ -145,6 +149,11 @@ impl Spool {
             carry = end - valid;
         }
     }
+}
+
+pub enum TextKind {
+    Source,
+    Evidence,
 }
 
 pub fn read_range(input: &mut File, range: Range<usize>, bytes: &mut Vec<u8>) -> io::Result<()> {
@@ -173,7 +182,9 @@ mod tests {
         spool.append("prefix").unwrap();
         let mut observed = Sha256::new();
         let count = spool
-            .append_text(text.as_bytes(), |bytes| observed.update(bytes))
+            .append_text(TextKind::Source, text.as_bytes(), |bytes| {
+                observed.update(bytes)
+            })
             .unwrap();
         assert_eq!(count, text.len());
         assert_eq!(observed.finalize(), Sha256::digest(&text));
@@ -193,7 +204,7 @@ mod tests {
     fn invalid_or_incomplete_text_is_refused() {
         for bytes in [&b"a\0b"[..], &[0xe7, 0x95], &[0xc2, 0x80], &[0xff]] {
             let mut spool = Spool::from_file(tempfile::tempfile().unwrap());
-            assert!(spool.append_text(bytes, |_| {}).is_err());
+            assert!(spool.append_text(TextKind::Source, bytes, |_| {}).is_err());
         }
     }
 }

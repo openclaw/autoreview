@@ -256,6 +256,7 @@ dependencies = [
  "sha2",
  "signal-hook",
  "tempfile",
+ "winapi-util",
 ]
 
 [[package]]

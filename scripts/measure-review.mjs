@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import {execFileSync, spawn} from "node:child_process";
 import {once} from "node:events";
 import {closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync,
-  readdirSync, realpathSync, rmSync, symlinkSync, writeSync} from "node:fs";
+  readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync, writeSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {basename, join} from "node:path";
 import {fileURLToPath} from "node:url";
@@ -54,6 +54,8 @@ try {
     "-c","user.email=fixture@example.invalid","-c","commit.gpgSign=false",...args],
     {cwd:repo, env, encoding:"utf8"}).trim();
   runGit("init", "--quiet", "--template=");
+  writeFileSync(join(repo, "evidence.txt"), "Synthetic contract: preserve every changed source line.\n");
+  runGit("add", "--", "evidence.txt");
   for (const size of sizes.map(Number)) {
     assert.ok(Number.isInteger(size) && size >= 1 && size <= 64);
     writeSide("before ", size);
@@ -63,7 +65,7 @@ try {
     rmSync(receipts,{force:true}); rmSync(report,{force:true}); rmSync(status,{force:true});
     const start = performance.now();
     const child = spawn(native, ["--mode","branch","--base",base,"--engine","codex",
-      "--codex-bin",fixture,"--json-output",report,"--status-output",status], {env,cwd:repo,stdio:["ignore","ignore","pipe"]});
+      "--codex-bin",fixture,"--dataset","evidence.txt","--json-output",report,"--status-output",status], {env,cwd:repo,stdio:["ignore","ignore","pipe"]});
     let stderr = "", firstMs = null;
     const peak = {parent:0, child:0};
     child.stderr.setEncoding("utf8").on("data", text => {stderr += text;});
@@ -88,6 +90,6 @@ try {
     console.log(JSON.stringify({source_bytes:perSide * 2, spool_bytes:Number(stderr.match(/(\d+) frozen bytes/)[1]),
       delivered_bytes:sum(0), passes:passes.length, first_receipt_ms:firstMs, elapsed_ms:Math.round(performance.now()-start),
       sampled_parent_peak_rss_bytes:peak.parent || null, sampled_child_peak_rss_bytes:peak.child || null,
-      scope:"ordinary branch review with a deterministic consumer and no dataset"}));
+      scope:"ordinary branch review with a deterministic consumer and one intact dataset"}));
   }
 } finally {rmSync(root,{force:true,recursive:true});}

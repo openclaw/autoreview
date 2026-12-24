@@ -18,6 +18,7 @@ fn main() {
     let mut prompt = String::new();
     io::stdin().read_to_string(&mut prompt).unwrap();
     assert!(prompt.len() <= 512000);
+    assert_eq!(prompt.matches("# Dataset: evidence.txt\n[Dataset byte offset: 0]\nSynthetic contract: preserve every changed source line.\n").count(), 1);
     let mut before = 0;
     let mut after = 0;
     for row in prompt.split_inclusive('\n') {

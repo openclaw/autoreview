@@ -5,7 +5,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::spool::{Spool, read_range};
+use crate::spool::{Spool, TextKind, read_range};
 use sha1::{Digest, Sha1};
 use sha2::Sha256;
 
@@ -65,7 +65,9 @@ impl Candidate {
                 }
                 args.extend([&self.commit, "--", &capture.path]);
                 next.section(frozen.len(), "committed diff", true);
-                let count = repo.stream(&args, None, |input| frozen.append_text(input, |_| {}))?;
+                let count = repo.stream(&args, None, |input| {
+                    frozen.append_text(TextKind::Source, input, |_| {})
+                })?;
                 if count == 0 {
                     return Err(io::Error::other("missing unified diff for changed file"));
                 }
@@ -599,7 +601,7 @@ fn append_blob<D: Digest>(
 ) -> io::Result<()> {
     let mut hash = D::new();
     hash.update(format!("blob {size}\0").as_bytes());
-    let count = spool.append_text(input, |bytes| hash.update(bytes))?;
+    let count = spool.append_text(TextKind::Source, input, |bytes| hash.update(bytes))?;
     if size != count || hex::encode(hash.finalize()) != oid {
         return Err(io::Error::other(
             "captured bytes do not match committed blob",
@@ -650,7 +652,6 @@ pub(crate) fn admitted_path(path: &str) -> bool {
     // This initial lane only sends ordinary source/document paths. Refuse the
     // whole candidate before inference when broader tracked-path policy is needed.
     let name = path.to_ascii_lowercase();
-    let flat = name.replace(['-', '_'], "");
     let suffix = name.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("");
     matches!(
         suffix,
@@ -677,7 +678,13 @@ pub(crate) fn admitted_path(path: &str) -> bool {
             && !p.starts_with('.')
             && p.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b" _-.".contains(&b))
-    }) && ![
+    }) && !credential_name(path)
+}
+
+pub(crate) fn credential_name(path: &str) -> bool {
+    let name = path.to_ascii_lowercase();
+    let flat = name.replace(['-', '_'], "");
+    [
         "secret",
         "credential",
         "token",

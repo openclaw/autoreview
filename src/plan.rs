@@ -3,13 +3,36 @@ use crate::spool::read_range;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs::File;
-use std::io;
 use std::ops::Range;
+use std::{fmt, io};
 
 pub const CAPTURE_LIMIT: usize = 64 << 20;
 pub const PASS_LIMIT: usize = 4096;
 pub const PASS_HEADER_BYTES: usize =
     "Pass 0000/0000. Review only the supplied changes. Other passes cover the rest.\n".len();
+
+#[derive(Debug)]
+struct Capacity(&'static str);
+impl fmt::Display for Capacity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for Capacity {}
+pub(crate) fn capacity_error(reason: &'static str) -> io::Error {
+    io::Error::other(Capacity(reason))
+}
+
+fn batch_header(index: usize, total: usize) -> String {
+    if total <= 1 {
+        String::new()
+    } else {
+        format!(
+            "Evidence batch {:04}/{total:04}. Every batch covers the complete change. Evidence absent from this batch cannot establish missing behavior.\n",
+            index + 1
+        )
+    }
+}
 fn pass_header(index: usize, total: usize) -> String {
     if total == 1 {
         String::new()
@@ -44,16 +67,19 @@ impl FileSpan {
     }
 }
 
+#[derive(Clone)]
 pub struct Pass {
     range: Range<usize>,
     context: String,
     digest: [u8; 32],
     suffix: Range<usize>,
     pub records: BTreeSet<String>,
+    batch: usize,
 }
 pub struct Plan {
     pub passes: Vec<Pass>,
     prefix: String,
+    datasets: crate::evidence::Batches,
     spool: File,
     pub evidence_hash: [u8; 32],
 }
@@ -123,9 +149,7 @@ impl Builder<'_> {
         suffix: Range<usize>,
     ) -> io::Result<()> {
         if self.passes.len() >= self.limit {
-            return Err(io::Error::other(
-                "planned review exceeds --max-review-passes",
-            ));
+            return Err(capacity_error("planned review exceeds --max-review-passes"));
         }
         if self.prefix.len() + context.len() + range.len() + suffix.len() > self.budget
             || range.start != self.cursor
@@ -141,6 +165,7 @@ impl Builder<'_> {
             digest: [0; 32],
             suffix,
             records,
+            batch: 0,
         });
         Ok(())
     }
@@ -186,7 +211,7 @@ impl Builder<'_> {
                     Err(e) => return Err(io::Error::other(e)),
                 };
                 if part.is_empty() {
-                    return Err(io::Error::other(
+                    return Err(capacity_error(
                         "fragment framing or one UTF-8 character exceeds --max-prompt-bytes",
                     ));
                 }
@@ -223,29 +248,92 @@ impl Builder<'_> {
 }
 
 impl Plan {
+    pub fn with_evidence(
+        candidate: &Candidate,
+        repo: &crate::commit::Repository,
+        evidence: &crate::evidence::Evidence,
+        prefix: String,
+        budget: usize,
+        limit: usize,
+    ) -> io::Result<Self> {
+        let (whole, minimum) = evidence.dataset_sizes()?;
+        if whole == 0 {
+            return Self::build(candidate, prefix, budget, limit, Default::default());
+        }
+        let available = budget.saturating_sub(prefix.len());
+        let shared = available.saturating_sub(PASS_HEADER_BYTES + batch_header(0, 2).len());
+        // Try the intact dataset first, then keep all changes in each data
+        // pass when possible. Reduce the data share only when mixed-source
+        // anchors or the pass limit make the initial allocation infeasible.
+        let mut sizes = vec![];
+        if whole <= available {
+            sizes.push(whole);
+        }
+        let change = candidate.evidence.len();
+        let first_chunks = change.div_ceil(shared.max(1)).max(1);
+        for chunks in first_chunks..first_chunks.saturating_add(4) {
+            let keep_change = shared.saturating_sub(change.div_ceil(chunks)).min(whole);
+            if keep_change >= minimum && !sizes.contains(&keep_change) {
+                sizes.push(keep_change);
+            }
+        }
+        let mut share = (shared / 2).max(minimum).min(whole);
+        loop {
+            if !sizes.contains(&share) {
+                sizes.push(share);
+            }
+            if share <= minimum {
+                break;
+            }
+            share = (share / 2).max(minimum);
+        }
+        let mut last = capacity_error("evidence and changes exceed the prompt budget");
+        for target in sizes {
+            let result = evidence
+                .datasets(repo, target, limit)
+                .and_then(|batches| Self::build(candidate, prefix.clone(), budget, limit, batches));
+            match result {
+                Err(e)
+                    if e.get_ref()
+                        .and_then(|cause| cause.downcast_ref::<Capacity>())
+                        .is_some() =>
+                {
+                    last = e
+                }
+                other => return other,
+            }
+        }
+        Err(last)
+    }
     pub fn build(
         candidate: &Candidate,
         prefix: String,
         budget: usize,
         limit: usize,
+        datasets: crate::evidence::Batches,
     ) -> io::Result<Self> {
         let evidence = &candidate.evidence;
         let mut spool = evidence.reader()?;
-        let reserve = if prefix.len() + evidence.len() > budget {
+        let reserve = if datasets.count() > 1
+            || prefix.len() + evidence.len() + datasets.largest() > budget
+        {
             PASS_HEADER_BYTES
         } else {
             0
         };
-        let usable = budget.saturating_sub(reserve);
+        let usable = budget
+            .saturating_sub(reserve)
+            .saturating_sub(batch_header(0, datasets.count()).len())
+            .saturating_sub(datasets.largest());
         let capacity = usable
             .checked_sub(prefix.len())
-            .ok_or_else(|| io::Error::other("review instructions exceed --max-prompt-bytes"))?;
+            .ok_or_else(|| capacity_error("review instructions exceed --max-prompt-bytes"))?;
         let mut builder = Builder {
             prefix: &prefix,
             evidence: &mut spool,
             budget: usable,
             cursor: 0,
-            limit,
+            limit: limit / datasets.count(),
             passes: vec![],
         };
         let mut records = BTreeSet::new();
@@ -276,8 +364,18 @@ impl Plan {
         if pending < evidence.len() || builder.passes.is_empty() {
             builder.push(pending..evidence.len(), String::new(), records, 0..0)?;
         }
+        let mut passes = builder.passes;
+        let changes = passes.len();
+        for batch in 1..datasets.count() {
+            for i in 0..changes {
+                let mut pass = passes[i].clone();
+                pass.batch = batch;
+                passes.push(pass);
+            }
+        }
         let mut plan = Self {
-            passes: builder.passes,
+            passes,
+            datasets,
             evidence_hash: evidence.digest(),
             spool,
             prefix,
@@ -300,6 +398,8 @@ impl Plan {
         );
         bytes.extend_from_slice(self.prefix.as_bytes());
         bytes.extend_from_slice(pass_header(index, self.passes.len()).as_bytes());
+        bytes.extend_from_slice(batch_header(p.batch, self.datasets.count()).as_bytes());
+        self.datasets.append(p.batch, &mut bytes)?;
         bytes.extend_from_slice(p.context.as_bytes());
         read_range(&mut self.spool, p.range.clone(), &mut bytes)?;
         read_range(&mut self.spool, p.suffix.clone(), &mut bytes)?;
@@ -341,7 +441,7 @@ mod tests {
         let mut file = FileSpan::new("patch.js", 0);
         file.section(0, "staged diff", true);
         let c = candidate(text.clone(), file);
-        let mut plan = Plan::build(&c, "scope\n".into(), 230, 32).unwrap();
+        let mut plan = Plan::build(&c, "scope\n".into(), 230, 32, Default::default()).unwrap();
         let mut delivered = String::new();
         for i in 0..plan.passes.len() {
             let prompt = plan.render(i).unwrap();
@@ -386,7 +486,14 @@ mod tests {
             c.evidence.append("other file").unwrap();
             c
         };
-        let mut p = Plan::build(&make(), "scope\n".into(), 300, PASS_LIMIT).unwrap();
+        let mut p = Plan::build(
+            &make(),
+            "scope\n".into(),
+            300,
+            PASS_LIMIT,
+            Default::default(),
+        )
+        .unwrap();
         let mut joined = String::new();
         for i in 0..p.passes.len() - 1 {
             let message = p.render(i).unwrap();
@@ -399,6 +506,15 @@ mod tests {
         let i = p.passes.len() - 1;
         assert!(p.passes[i].records.is_empty());
         assert!(!p.render(i).unwrap().contains(context));
-        assert!(Plan::build(&make(), "scope\n".into(), 100, PASS_LIMIT,).is_err());
+        assert!(
+            Plan::build(
+                &make(),
+                "scope\n".into(),
+                100,
+                PASS_LIMIT,
+                Default::default()
+            )
+            .is_err()
+        );
     }
 }

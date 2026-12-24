@@ -70,6 +70,9 @@ jobs:
             node scripts/check-reference.mjs "$ref/skills/autoreview/scripts/autoreview" "$native"
             node scripts/check-terminal-parity.mjs "$ref" "$native"
           done
+      - name: Measure the released helper on the native scale runner
+        if: matrix.os == 'ubuntu-24.04'
+        run: python3 -I -B target/qualification-current/skills/autoreview/scripts/measure_capture.py --sizes-mib 1 4 8 16 32 64
       - name: Exercise installed Pi and Claude Code with loopback providers
         shell: bash
         run: |

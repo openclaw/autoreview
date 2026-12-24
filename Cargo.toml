@@ -36,3 +36,4 @@ libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 ctrlc = "3"
+winapi-util = "0.1"

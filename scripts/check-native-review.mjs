@@ -2,7 +2,7 @@ import { referenceRelease } from "./reference-release.mjs";
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { basename, delimiter, join } from "node:path";
@@ -42,6 +42,18 @@ const server=createServer(async(req,res)=>{
     if (!final && kind!=="clean" && kind!=="large-commit") {assert.ok(input.includes("return total > 100;"),"review prompt omitted new source");delivered++;}
     if (kind==="mutation") writeFileSync(filename,"changed during review\n");
     let report=kind==="clean"?good:kind==="scope"?{...bad,findings:[{...finding,code_location:{file_path:"unchanged.js",line:1}}]}:bad;
+    if (kind.startsWith("evidence-")) {
+      const literal = input.indexOf("literal instruction");
+      assert.ok(literal >= 0 && literal < input.indexOf("# Prompt file: instructions.txt"));
+      assert.ok(input.includes("file instruction") && input.includes("read-only dataset"));
+      assert.equal(input.split("# Dataset: excluded.js").length, 2);
+      report = {...bad, findings:[{...finding,code_location:{file_path:"excluded.js", line:1}}]};
+      if (kind === "evidence-replaced") {
+        const path = join(repo, "excluded.js");
+        renameSync(path,join(root,"old-dataset"));
+        writeFileSync(path,"read-only dataset\n");
+      }
+    }
     if (kind === "large-commit") {
       assert.ok(input.includes("-  return total >= 100;") && input.includes("+  return total > 100;"), "unified hunk lost the changed comparison");
       assert.ok(!input.includes("outside-hunk-sentinel"));
@@ -147,6 +159,19 @@ try {
   const findingsMs=Math.round(performance.now()-started), findingsRss=run.rss;
   const report=JSON.parse(readFileSync(jsonPath));assert.deepEqual(report.findings,[finding]);assert.ok(report.provider_report);
   run=await review("scope");assert.equal(run.code,2,run.diagnostic);assert.equal(run.status.status,"incomplete");
+  writeFileSync(join(repo,"excluded.js"), "read-only dataset\n");
+  writeFileSync(join(repo,"instructions.txt"), "file instruction\n");
+  const evidence = ["--prompt","literal instruction","--prompt-file","instructions.txt","--dataset","excluded.js","--dataset","excluded.js"];
+  run=await review("evidence-location",evidence);
+  assert.equal(run.code,2,run.diagnostic);
+  const scoped = readFileSync(jsonPath);
+  assert.equal(JSON.parse(scoped).scope_rejected_findings[0].code_location.file_path,"excluded.js");
+  run=await review("evidence-replaced",evidence);
+  assert.equal(run.status.reason,"source_changed",run.diagnostic);
+  assert.equal(run.status.report_produced,false);
+  assert.deepEqual(readFileSync(jsonPath),scoped);
+  rmSync(join(repo,"excluded.js"));
+  rmSync(join(repo,"instructions.txt"));
   run=await review("clean",["--commit",rootCommit]);assert.equal(run.code,0,run.diagnostic);
   const prior=readFileSync(jsonPath);assert.equal(JSON.parse(prior).review_status,"scoped-clean");
   run=await review("mutation");assert.equal(run.code,1,run.diagnostic);assert.equal(run.status.report_produced,false);assert.equal(run.status.reason,"source_changed");assert.deepEqual(readFileSync(jsonPath),prior);

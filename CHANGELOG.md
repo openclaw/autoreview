@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+* Native Codex reviews accept repeated `--prompt`, `--prompt-file` and `--dataset`. Instructions stay intact on every pass. Dataset fragments carry byte offsets and are checked against every assigned change. Replacing a selected evidence file invalidates the review before publication.
+* Windows local review supplies Git with the verified drive or UNC spelling of its temporary index directory.
+
 * The native commit and branch routes stream admitted UTF-8 blobs and unified diffs into private temporary files. Reviews can deliver more than 64 MiB of committed text while holding one bounded prompt in memory. Local capture retains its 64 MiB limit.
 
 * Development qualification compares capture, terminal reports, mixed findings and POSIX guest submission against v0.12.0 and v0.9.1. Blank commit, base and output arguments fail before touching existing status files.
