@@ -12,6 +12,9 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 use crate::commit::{Repository, executable};
+#[cfg(unix)]
+#[path = "amp.rs"]
+mod amp;
 
 pub struct Failure {
     pub reason: &'static str,
@@ -112,6 +115,7 @@ pub fn add_usage(total: &mut Value, next: &Value) -> Result<(), Failure> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Engine {
+    Amp,
     Codex,
     Pi,
     Claude,
@@ -120,6 +124,7 @@ pub enum Engine {
 impl Engine {
     pub fn name(self) -> &'static str {
         match self {
+            Self::Amp => "amp",
             Self::Codex => "codex",
             Self::Pi => "pi",
             Self::Claude => "claude",
@@ -128,6 +133,10 @@ impl Engine {
     }
     pub fn parse(value: &str) -> io::Result<Self> {
         match value {
+            "amp" if cfg!(unix) => Ok(Self::Amp),
+            "amp" => Err(io::Error::other(
+                "amp requires Linux, macOS, or Windows via WSL for private runtime files",
+            )),
             "codex" => Ok(Self::Codex),
             "pi" => Ok(Self::Pi),
             "claude" => Ok(Self::Claude),
@@ -140,7 +149,7 @@ impl Engine {
                 "kimi review is unavailable: its supported CLI prompt mode has no private input channel; refusing to place review content in process arguments",
             )),
             _ => Err(io::Error::other(
-                "native review supports codex, pi, claude and POSIX openclaw",
+                "native review supports codex, pi, claude and POSIX amp or openclaw",
             )),
         }
     }
@@ -258,7 +267,7 @@ impl<'a> Runner<'a> {
                 ".claude",
                 &["settings.json", ".credentials.json"],
             )?,
-            Engine::Codex | Engine::OpenClaw => None,
+            Engine::Codex | Engine::OpenClaw | Engine::Amp => None,
         };
         let mut provider_keys = vec![];
         if settings.engine == Engine::Pi {
@@ -333,7 +342,7 @@ impl<'a> Runner<'a> {
             }
         }
         match self.settings.engine {
-            Engine::Codex => (),
+            Engine::Codex | Engine::Amp => (),
             Engine::OpenClaw => self.openclaw.as_ref().unwrap().configure(&mut cmd),
             Engine::Pi => {
                 cmd.env("PI_OFFLINE", "1").env("PI_SKIP_VERSION_CHECK", "1");
@@ -430,6 +439,10 @@ impl<'a> Runner<'a> {
         signal: &AtomicUsize,
         timeout: Duration,
     ) -> Result<(), Failure> {
+        #[cfg(unix)]
+        if self.settings.engine == Engine::Amp {
+            return self.amp_preflight(signal);
+        }
         let mut cmd = self.command();
         cmd.arg("--version");
         let version = supervise(
@@ -677,7 +690,7 @@ impl<'a> Runner<'a> {
                 );
                 &[]
             }
-            Engine::Codex => unreachable!(),
+            Engine::Codex | Engine::Amp => unreachable!(),
         };
         for key in creds
             .iter()
@@ -701,7 +714,7 @@ impl<'a> Runner<'a> {
             timeout,
             signal,
             if settings.stream {
-                Output::ClaudeStream
+                Output::EngineStream("claude")
             } else {
                 Output::Plain
             },
@@ -734,6 +747,10 @@ impl<'a> Runner<'a> {
         observed_usage: &mut Option<Value>,
         models: &mut Vec<String>,
     ) -> Result<Vec<u8>, Failure> {
+        #[cfg(unix)]
+        if self.settings.engine == Engine::Amp {
+            return self.run_amp(prompt, timeout, signal);
+        }
         if self.settings.engine != Engine::Codex {
             return self.run_print_cli(prompt, timeout, signal, models);
         }
@@ -883,7 +900,14 @@ pub fn discovered_base(
 
 enum Output<'a> {
     Plain,
-    ClaudeStream,
+    #[cfg(unix)]
+    Diagnostic,
+    EngineStream(&'static str),
+    #[cfg(unix)]
+    Amp {
+        stream: bool,
+        exit: &'a mut i32,
+    },
     Codex(&'a mut Option<Value>),
     Config(&'a str),
 }
@@ -902,7 +926,14 @@ fn supervise(
     };
     // File-backed stdout cannot keep the caller waiting for EOF if a vendor
     // helper retains a duplicated descriptor after its launcher exits.
-    let mut stream = matches!(mode, Output::ClaudeStream)
+    let progress = match &mode {
+        Output::EngineStream(name) => Some(*name),
+        #[cfg(unix)]
+        Output::Amp { stream: true, .. } => Some("amp"),
+        _ => None,
+    };
+    let mut stream = progress
+        .is_some()
         .then(|| tempfile::NamedTempFile::new_in(runtime))
         .transpose()
         .map_err(problem)?;
@@ -913,6 +944,11 @@ fn supervise(
     let mut position = 0;
     let mut incomplete = vec![];
     cmd.stdout(output.try_clone().map_err(problem)?);
+    #[cfg(unix)]
+    if matches!(mode, Output::Diagnostic) {
+        cmd.stdout(Stdio::null())
+            .stderr(output.try_clone().map_err(problem)?);
+    }
     let mut wrapped = StdCommandWrap::from(cmd);
     #[cfg(unix)]
     wrapped.wrap(ProcessGroup::leader());
@@ -935,6 +971,7 @@ fn supervise(
             Ok(m) if m.len() > 8_000_000 => break Err(Failure::new("invalid_report")),
             Ok(m) if stream.is_some() && m.len() > position => {
                 let reader = stream.as_mut().unwrap().as_file_mut();
+                let engine = progress.unwrap();
                 match reader.take(m.len() - position).read_to_end(&mut incomplete) {
                     Err(err) => break Err(problem(err)),
                     Ok(n) => position += n as u64,
@@ -948,9 +985,11 @@ fn supervise(
                     {
                         if let Ok(event) = serde_json::from_slice::<Value>(row) {
                             match event["type"].as_str() {
-                                Some("system") => eprintln!("claude turn started"),
-                                Some("assistant") => eprintln!("claude assistant message received"),
-                                Some("result") => eprintln!("claude result received"),
+                                Some("system") => eprintln!("{engine} turn started"),
+                                Some("assistant") => {
+                                    eprintln!("{engine} assistant message received")
+                                }
+                                Some("result") => eprintln!("{engine} result received"),
                                 _ => (),
                             }
                         }
@@ -997,6 +1036,17 @@ fn supervise(
     }
     let status = child.inner_mut().wait().map_err(problem)?;
     let outcome = interrupted(signal).and(observed).and_then(|()| {
+        #[cfg(unix)]
+        if let Output::Amp { exit, .. } = &mut mode {
+            use std::os::unix::process::ExitStatusExt;
+            // Amp validates the stream and private result together with the
+            // observed child exit. A partial stream cannot authorize a report.
+            **exit = status
+                .code()
+                .or_else(|| status.signal().map(|s| -s))
+                .ok_or_else(|| Failure::new("process_wait"))?;
+            return Ok(());
+        }
         if status.success() {
             Ok(())
         } else {

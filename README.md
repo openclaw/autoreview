@@ -1,6 +1,6 @@
 # Auto Review
 
-This repository is building the native successor to the [Auto Review agent skill](https://github.com/openclaw/agent-skills/tree/main/skills/autoreview). For a review today, use the released agent skill. The development binary verifies committed file identities, decodes terminal reviewer responses, checks Amp execution streams and OpenClaw model identity, and prepares and submits POSIX guest reviews. For Codex, Pi, Claude Code and direct OpenClaw on POSIX, the development binary owns capture, reviewer launch and verdict publication.
+This repository is building the native successor to the [Auto Review agent skill](https://github.com/openclaw/agent-skills/tree/main/skills/autoreview). For a review today, use the released agent skill. The development binary verifies committed file identities, decodes terminal reviewer responses, checks Amp execution streams and OpenClaw model identity, and prepares and submits POSIX guest reviews. For Codex, Pi, Claude Code, and the POSIX Amp and direct OpenClaw routes, the development binary owns capture, reviewer launch and verdict publication.
 
 ## Install the matching development skill
 
@@ -41,6 +41,10 @@ Use `--prompt` for additional instructions and `--prompt-file instructions.md` f
 Use `--engine pi` with Pi 0.79.0 or newer, or `--engine claude` with Claude Code 2.1.169 or newer. Claude Fable requires 2.1.170. Select the binary with `--pi-bin` or `--claude-bin`. Both use the same native commit, branch and local capture and report paths as Codex.
 
 Pi reads the selected external profile, receives the prompt on stdin and runs with tools and project customization disabled. Claude runs in safe mode, uses its selected external profile and accepts `--no-tools`, `--no-web-search`, `--claude-allowed-tools` and `--stream-engine-output`. WebFetch requires a named domain. Streaming prints event progress while the CLI runs. Use `--model` and `--thinking` to override the selected reviewer defaults.
+
+## Run an Amp review on Linux or macOS
+
+Use `--engine amp` with a trusted Amp CLI and an explicit `AMP_API_KEY`. Select a provider-qualified model with `--model` and an effort with `--thinking`. Use `--amp-bin` to select a specific installation. Before sending the change, Auto Review checks the CLI options, verifies that the private runtime rejects an MCP probe, and checks that only its generated review plugin is active. Native Windows requires running this route in WSL. Hosted Amp inference still requires qualification.
 
 ## Run a direct OpenClaw review
 

@@ -215,44 +215,54 @@ pub fn amp_attestation(input: &str, workspace: &Path) -> io::Result<bool> {
 }
 
 #[cfg(unix)]
-pub fn amp_completion(input: &str, runtime: &Path, exit_code: i32) -> io::Result<String> {
+pub fn amp_result(
+    input: &str,
+    runtime: &Path,
+    exit_code: i32,
+) -> io::Result<Result<String, &'static str>> {
     use crate::private::{READ, bounded, owned_file, private_directory};
     use rustix::fs::{AtFlags, Mode, OFlags, open, openat, statat};
     use std::os::unix::fs::PermissionsExt;
 
     if exit_code == 124 {
-        return Err(io::Error::other("Amp execution timed out"));
+        return Ok(Err("engine_failed"));
+    }
+    if input.chars().count() > AMP_MAX_CHARS {
+        return Ok(Err("invalid_report"));
     }
     let dir = open(runtime, READ | OFlags::DIRECTORY, Mode::empty())?;
     private_directory(&dir)?;
     let workspace = openat(&dir, "empty", READ | OFlags::DIRECTORY, Mode::empty())?;
     private_directory(&workspace)?;
     let succeeded = amp_attestation(input, &runtime.join("empty"))?;
+    let read_private = |name: &str, max: usize| -> io::Result<String> {
+        let file = owned_file(&dir, name)?;
+        if file.metadata()?.permissions().mode() & 0o077 != 0 {
+            return Err(io::Error::other("Amp output file must be private"));
+        }
+        let bytes = bounded(&file, max as u64 * 4)?;
+        let mut text = String::from_utf8(bytes)
+            .map_err(|_| io::Error::other("invalid UTF-8 in Amp output"))?;
+        if text.contains('\r') {
+            text = text.replace("\r\n", "\n").replace('\r', "\n");
+        }
+        if text.chars().count() > max {
+            return Err(io::Error::other("Amp output exceeds the character limit"));
+        }
+        Ok(text)
+    };
     // The process has exited. Its private error takes precedence over any
     // report left in the runtime, even if the outer turn acknowledged success.
     match statat(&dir, "review-error.txt", AtFlags::SYMLINK_NOFOLLOW) {
         Err(rustix::io::Errno::NOENT) => {}
         Err(err) => return Err(err.into()),
-        Ok(_) => return Err(io::Error::other("Amp direct generation failed")),
+        Ok(_) => {
+            read_private("review-error.txt", 4000)?;
+            return Ok(Err("engine_failed"));
+        }
     }
     if !succeeded || exit_code != 0 {
-        return Err(io::Error::other(
-            "Amp adapter did not complete successfully",
-        ));
+        return Ok(Err("engine_failed"));
     }
-    let file = owned_file(&dir, "review-result.json")?;
-    if file.metadata()?.permissions().mode() & 0o077 != 0 {
-        return Err(io::Error::other("Amp result file must be private"));
-    }
-    let bytes = bounded(&file, AMP_MAX_CHARS as u64 * 4)?;
-    let mut text =
-        String::from_utf8(bytes).map_err(|_| io::Error::other("invalid UTF-8 in Amp result"))?;
-    // The released adapter reads a text file with universal newlines.
-    if text.contains('\r') {
-        text = text.replace("\r\n", "\n").replace('\r', "\n");
-    }
-    if text.chars().count() > AMP_MAX_CHARS {
-        return Err(io::Error::other("Amp result exceeds the character limit"));
-    }
-    Ok(text)
+    Ok(Ok(read_private("review-result.json", AMP_MAX_CHARS)?))
 }

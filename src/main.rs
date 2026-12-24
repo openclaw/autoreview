@@ -26,7 +26,7 @@ use std::io;
 use std::io::Read;
 use std::process::ExitCode;
 
-const HELP: &str = "autoreview [--mode auto|commit|branch|local] [--commit REV] [--base REV] [--engine codex|pi|claude|openclaw] [--prompt TEXT] [--prompt-file PATH] [--dataset PATH] [--source-context PATH] [--source-context-file PATH] [--max-prompt-bytes N] [--max-review-passes N] [--dry-run] [--json-output PATH] [--status-output PATH]\nautoreview --version\nautoreview --build-info\nautoreview skill export --dir <absolute-directory> [--symlink]\nautoreview skill verify --dir <installed-directory>\nautoreview capture --commit <revision> --path <repository-relative path>\nautoreview --native-submit <handoff> <response>\nautoreview guest verify <installed-skill-directory>\nautoreview guest run <fresh-directory> [review-options]\nautoreview guest request|respond <directory> <pass>\nautoreview decode-result\nautoreview openclaw-completion [--model provider/model]\nautoreview openclaw-policy\nautoreview check-amp-stream --workspace <private-review-directory>\nautoreview amp-completion --runtime-dir <private-runtime> --exit-code <observed-exit>\n\nThe result commands read reviewer output from stdin. The review owner verifies execution success and finding scope.";
+const HELP: &str = "autoreview [--mode auto|commit|branch|local] [--commit REV] [--base REV] [--engine codex|pi|claude|amp|openclaw] [--prompt TEXT] [--prompt-file PATH] [--dataset PATH] [--source-context PATH] [--source-context-file PATH] [--max-prompt-bytes N] [--max-review-passes N] [--dry-run] [--json-output PATH] [--status-output PATH]\nautoreview --version\nautoreview --build-info\nautoreview skill export --dir <absolute-directory> [--symlink]\nautoreview skill verify --dir <installed-directory>\nautoreview capture --commit <revision> --path <repository-relative path>\nautoreview --native-submit <handoff> <response>\nautoreview guest verify <installed-skill-directory>\nautoreview guest run <fresh-directory> [review-options]\nautoreview guest request|respond <directory> <pass>\nautoreview decode-result\nautoreview openclaw-completion [--model provider/model]\nautoreview openclaw-policy\nautoreview check-amp-stream --workspace <private-review-directory>\nautoreview amp-completion --runtime-dir <private-runtime> --exit-code <observed-exit>\n\nThe result commands read reviewer output from stdin. The review owner verifies execution success and finding scope.";
 
 fn read_amp_stream() -> io::Result<String> {
     let mut input = String::new();
@@ -72,7 +72,8 @@ fn run(args: &[String]) -> io::Result<()> {
                 let code = _code
                     .parse()
                     .map_err(|_| io::Error::other("expected a process exit code"))?;
-                let result = engine::amp_completion(&read_amp_stream()?, _root.as_ref(), code)?;
+                let result = engine::amp_result(&read_amp_stream()?, _root.as_ref(), code)?
+                    .map_err(io::Error::other)?;
                 io::stdout().lock().write_all(result.as_bytes())?;
             }
             #[cfg(not(unix))]

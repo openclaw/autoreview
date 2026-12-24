@@ -107,7 +107,8 @@ impl Options {
                 "--thinking" => thinking.add(flag, nonblank()?)?,
                 "--fallback-model" => fallback.add(flag, nonblank()?)?,
                 "--max-priority" => opt.threshold = value()?.to_owned(),
-                "--codex-bin" | "--pi-bin" | "--claude-bin" | "--kimi-bin" | "--openclaw-bin" => {
+                "--codex-bin" | "--pi-bin" | "--claude-bin" | "--amp-bin" | "--kimi-bin"
+                | "--openclaw-bin" => {
                     bins.insert(flag, nonblank()?);
                 }
                 "--openclaw-config" => opt.settings.openclaw_config = Some(nonblank()?.into()),
@@ -170,19 +171,21 @@ impl Options {
         let env_name = engine.to_ascii_uppercase();
         opt.settings.model = model.value(&engine, "MODEL").unwrap_or_else(|| {
             match selected {
+                reviewer::Engine::Amp => "openai/gpt-5.6-sol",
                 reviewer::Engine::Codex => "gpt-6.1-sol",
                 reviewer::Engine::Claude => "claude-fable-5",
                 reviewer::Engine::Pi | reviewer::Engine::OpenClaw => "",
             }
             .into()
         });
-        opt.settings.thinking = thinking.value(&engine, "THINKING").unwrap_or_else(|| {
-            if selected == reviewer::Engine::Codex {
-                "medium".into()
-            } else {
-                String::new()
-            }
-        });
+        opt.settings.thinking =
+            thinking
+                .value(&engine, "THINKING")
+                .unwrap_or_else(|| match selected {
+                    reviewer::Engine::Codex => "medium".into(),
+                    reviewer::Engine::Amp => "high".into(),
+                    _ => String::new(),
+                });
         opt.bin = bins
             .get(format!("--{engine}-bin").as_str())
             .map(PathBuf::from)
@@ -191,9 +194,11 @@ impl Options {
         if selected == reviewer::Engine::Codex && !tools {
             return Err(io::Error::other("--no-tools is unsupported for Codex"));
         }
-        if opt.settings.stream && selected != reviewer::Engine::Claude {
+        if opt.settings.stream
+            && !matches!(selected, reviewer::Engine::Claude | reviewer::Engine::Amp)
+        {
             return Err(io::Error::other(
-                "stream-engine-output is qualified only for native Claude",
+                "stream-engine-output requires native Claude or Amp",
             ));
         }
         if selected == reviewer::Engine::Claude {
@@ -616,7 +621,10 @@ pub fn run(args: &[String], signal: &AtomicUsize, output: &mut dyn io::Write) ->
         }
     };
     if let Err(f) = runner.preflight(&repo, signal, opt.timeout) {
-        if opt.dry || (engine == reviewer::Engine::OpenClaw && f.signal == 0) {
+        if opt.dry
+            || (matches!(engine, reviewer::Engine::OpenClaw | reviewer::Engine::Amp)
+                && f.signal == 0)
+        {
             return Err(io::Error::other(format!(
                 "{} preflight failed: {}",
                 engine.name(),
@@ -681,6 +689,11 @@ pub fn run(args: &[String], signal: &AtomicUsize, output: &mut dyn io::Write) ->
         }
         let payload = match outcome {
             Ok(v) => v,
+            Err(f) if engine == reviewer::Engine::Amp && f.reason == "isolation_failed" => {
+                return Err(io::Error::other(
+                    "Amp isolation verification failed before launch",
+                ));
+            }
             Err(f) => return status.failed(f, (!usage.is_null()).then_some(&usage)),
         };
         match verdict::classify(

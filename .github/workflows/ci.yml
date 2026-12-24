@@ -99,6 +99,14 @@ jobs:
           cache-dependency-path: scripts/qualification-packages/package-lock.json
       - name: Validate the release crate
         run: cargo +stable package --locked
+      - name: Qualify installed POSIX Amp options and isolated adapter execution
+        if: runner.os != 'Windows'
+        env:
+          AUTOREVIEW_QUALIFICATION_CACHE: ${{ runner.temp }}/autoreview-reviewer-archives
+        run: node scripts/check-engine-package.mjs amp target/qualification-current/skills/autoreview/scripts/autoreview target/release/autoreview
+      - name: Verify the native Windows Amp custody boundary
+        if: runner.os == 'Windows'
+        run: node scripts/check-amp-contract.mjs target/release/autoreview.exe
       - name: Exercise published OpenClaw and Codex CLIs with loopback providers
         shell: bash
         run: |

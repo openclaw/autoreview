@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Native Amp reviews on Linux and macOS verify the CLI, isolated plugin inventory and MCP denial before exposing review content. Execution checks the private result, outer stream and observed exit code before publishing.
+
 * Branch and commit reviews can supply supplementary source from the frozen Git revision with `--source-context` or `--source-context-file`. The intact form repeats on every pass. Both check the checkout and Git blob before accepting a result.
 
 * The POSIX development binary prepares, submits and validates OpenClaw guest reviews. Sandbox clients can verify the protocol of their installed skill and use native run, request and respond commands without Python. Automatic target selection checks local changes first and uses the PR base on a clean branch. Registered nested worktrees keep their own review scope.

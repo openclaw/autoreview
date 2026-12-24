@@ -25,15 +25,23 @@ const claudeDigests = {
   "win32-x64":"g2aYBzYM5YTDio0ulAoGIGgtGRMa08WAecer4wuOUrKPwVPRfyRdmoZI01BNS8jF9yupDmQycBMuBcVui/VGNw==",
 };
 const [engine, helper, native] = process.argv.slice(2);
-assert.ok(["claude","pi"].includes(engine) && helper && native);
+assert.ok(["claude","pi","amp"].includes(engine) && helper && native);
 const windows = process.platform === "win32";
 const pi = engine === "pi";
 const platform = (pi && windows ? "windows" : process.platform) + "-" + process.arch;
-const expected = (pi ? piDigests : claudeDigests)[platform];
+const ampVersion = "0.0.1798113653-g2071c5";
+const ampDigests = {
+  "linux-x64":"KiNvrfig621NaZpDUE4I6mWo5lKAmF51Rit5ww3P3nakamvcEUp6nqIFnFW0Avw670TQtNSR5+qRCX2R1WRjfw==",
+  "linux-arm64":"5isBxEnuGauT4kKk7e0d6jEx4cLGQPwSUkLk1tcslNhKKVDXNSB+ca30fr7L2R46Tm6dlS3xN8Mm/reOARXZ4A==",
+  "darwin-x64":"LPUIN7Alpx56A+FgwsTXTVM4NmQNqJt9vRmrZpgubPDwl++DXfFMWPc66EYu7RUiEkut5vDueqFNI/BiMZ/m0w==",
+  "darwin-arm64":"yjqCKn9LgFIyablF0ICFxNr0UsJ3olTZl37q7txFTlAwnnQb37kXCw/Al6ZWcEBnIl8IxCr0DUqTxCKLWE1SaQ==",
+};
+const amp = engine === "amp";
+const expected = (pi ? piDigests : amp ? ampDigests : claudeDigests)[platform];
 assert.ok(expected, "unsupported CLI package target");
-const name = pi ? "pi-" + platform + (windows ? ".zip" : ".tar.gz") : "claude-code-" + platform + "-2.1.296.tgz";
+const name = pi ? "pi-" + platform + (windows ? ".zip" : ".tar.gz") : amp ? "cli-"+platform+"-"+ampVersion+".tgz" : "claude-code-" + platform + "-2.1.296.tgz";
 const url = pi ? "https://github.com/earendil-works/pi/releases/download/v0.79.0/" + name :
-  "https://registry.npmjs.org/@anthropic-ai/claude-code-" + platform + "/-/" + name;
+  amp ? "https://registry.npmjs.org/@ampcode/cli-"+platform+"/-/"+name : "https://registry.npmjs.org/@anthropic-ai/claude-code-" + platform + "/-/" + name;
 const dir = mkdtempSync(join(tmpdir(),"autoreview-engine-package-"));
 try {
   const archive = join(dir,name);
@@ -72,10 +80,13 @@ try {
     statSync(join(dir,path)).isFile());
   assert.equal(names.length,1,"archive must contain one engine executable");
   const binary = join(dir,names[0]);
-  assert.match(execFileSync(binary,["--version"],{encoding:"utf8"}),pi ? /\b0\.79\.0\b/ : /\b2\.1\.296\b/);
+  const version = execFileSync(binary,["--version"],{encoding:"utf8"});
+  if (amp) assert.equal(version.split(" ")[0],ampVersion);
+  else assert.match(version,pi ? /\b0\.79\.0\b/ : /\b2\.1\.296\b/);
   const args = [resolve("scripts/check-engine.mjs"),helper,native,engine,"--bin",binary,"--fixture-provider"];
-  execFileSync(process.execPath,args,{stdio:"inherit"});
-  if (!pi) {
+  if (amp) execFileSync(process.execPath,[resolve("scripts/check-amp-contract.mjs"),native,binary,helper],{stdio:"inherit"});
+  else execFileSync(process.execPath,args,{stdio:"inherit"});
+  if (engine==="claude") {
     execFileSync(process.execPath,[...args,"--stream"],{stdio:"inherit"});
     execFileSync(process.execPath,[...args,"--claude-tools","default"],{stdio:"inherit"});
     execFileSync(process.execPath,[...args,"--claude-tools","WebFetch(domain:example.invalid)"],{stdio:"inherit"});
