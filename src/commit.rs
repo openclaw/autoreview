@@ -12,6 +12,8 @@ use sha2::Sha256;
 mod compressed;
 #[path = "tabular.rs"]
 mod tabular;
+#[path = "text_blob.rs"]
+mod text_blob;
 
 pub struct BranchCapture<'a> {
     pub signal: &'a std::sync::atomic::AtomicUsize,
@@ -22,6 +24,85 @@ pub struct Repository {
     pub root: PathBuf,
     git: PathBuf,
     pub path: OsString,
+}
+
+fn read_command<T>(
+    mut cmd: Command,
+    args: &[&str],
+    consume: impl FnOnce(std::process::ChildStdout) -> io::Result<T>,
+) -> io::Result<T> {
+    let mut child = cmd.args(args).stdout(Stdio::piped()).spawn()?;
+    let result = consume(child.stdout.take().unwrap());
+    if result.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
+    let value = result?;
+    if !status.success() {
+        return Err(io::Error::other(format!(
+            "git {} failed ({status})",
+            args[0]
+        )));
+    }
+    Ok(value)
+}
+
+struct FrozenDiff<'a> {
+    repo: &'a Repository,
+    flags: Vec<OsString>,
+    private_index: Option<tempfile::TempDir>,
+}
+
+impl<'a> FrozenDiff<'a> {
+    fn new(repo: &'a Repository, commit: &str) -> io::Result<Self> {
+        let flag = format!("--attr-source={commit}");
+        if repo.read(&[&flag, "version"], 256).is_ok() {
+            return Ok(Self {
+                repo,
+                flags: vec![flag.into()],
+                private_index: None,
+            });
+        }
+        // Git before 2.43 reads missing worktree attributes from its index.
+        // Give it the reviewed tree's index and an empty worktree. The source
+        // index, its locks and its configured hooks must remain untouched.
+        let storage = tempfile::tempdir_in(crate::spool::temp_root(&repo.root)?)?;
+        let work = storage.path().join("work");
+        std::fs::create_dir(&work)?;
+        let git = String::from_utf8(repo.read(&["rev-parse", "--absolute-git-dir"], 32768)?)
+            .map_err(io::Error::other)?;
+        let flags = vec![
+            "--git-dir".into(),
+            git.trim_end_matches(['\r', '\n']).into(),
+            "--work-tree".into(),
+            work.as_os_str().into(),
+            "-c".into(),
+            format!("core.hooksPath={}", work.display()).into(),
+        ];
+        let view = Self {
+            repo,
+            flags,
+            private_index: Some(storage),
+        };
+        view.stream(&["read-tree", commit], |mut input| {
+            io::copy(&mut input, &mut io::sink())
+        })?;
+        Ok(view)
+    }
+
+    fn stream<T>(
+        &self,
+        args: &[&str],
+        consume: impl FnOnce(std::process::ChildStdout) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let mut cmd = self.repo.git_command();
+        cmd.args(&self.flags);
+        if let Some(storage) = &self.private_index {
+            cmd.env("GIT_INDEX_FILE", storage.path().join("index"));
+            cmd.current_dir(storage.path().join("work"));
+        }
+        read_command(cmd, args, consume)
+    }
 }
 
 enum WorkingSource {
@@ -42,8 +123,8 @@ pub struct Candidate {
 
 impl Candidate {
     /// v1 assignment manifests name the released branch diff, including the
-    /// operator's base label and Git's diffstat. The review spool can instead
-    /// hold complete blob pairs or decoded projections and has its own digest.
+    /// operator's base label and Git's diffstat. Projected evidence has its own
+    /// digest and cannot use the identity of the original raw patch.
     pub fn plain_branch_identity(
         &self,
         repo: &Repository,
@@ -51,6 +132,7 @@ impl Candidate {
         signal: &std::sync::atomic::AtomicUsize,
     ) -> io::Result<Option<serde_json::Value>> {
         if self.omitted != (0, 0)
+            || self.files.iter().any(|file| file.projected_binary)
             || self
                 .paths
                 .iter()
@@ -62,6 +144,7 @@ impl Candidate {
             .parent
             .as_deref()
             .ok_or_else(|| io::Error::other("missing branch merge base"))?;
+        let frozen = FrozenDiff::new(repo, &self.commit)?;
         let mut digest = Sha256::new();
         digest.update(format!("# Branch Diff\n\nbase: {base_label}\n\n"));
         // Hash Git's byte stream directly so large diffs need no second spool.
@@ -85,7 +168,7 @@ impl Candidate {
                 base,
                 &self.commit,
             ];
-            repo.stream(&args, None, |mut input| {
+            frozen.stream(&args, |mut input| {
                 let mut block = [0_u8; 64 * 1024];
                 loop {
                     if signal.load(std::sync::atomic::Ordering::Relaxed) != 0 {
@@ -105,73 +188,6 @@ impl Candidate {
         Ok(Some(
             serde_json::json!({"base":base, "head":self.commit, "bundle_sha256":hex::encode(digest.finalize())}),
         ))
-    }
-
-    /// Modifications need only Git's hunks. Sending both complete file
-    /// versions would disclose unrelated unchanged text even in a small review.
-    pub fn prepare_commit_diffs(&mut self, repo: &Repository, capacity: usize) -> io::Result<()> {
-        if self.evidence.len() <= capacity && !self.files.iter().any(|f| f.use_committed_patch) {
-            return Ok(());
-        }
-        let original_len = self.evidence.len();
-        let mut original = self.evidence.reader()?;
-        let mut frozen = Spool::new(&repo.root)?;
-        let mut spans = vec![];
-        for (i, capture) in self.files.iter().enumerate() {
-            let end = self.files.get(i + 1).map_or(original_len, |f| f.start());
-            let range = capture.start()..end;
-            let mut next = crate::plan::FileSpan::new(&capture.path, frozen.len());
-            // Multi-pass framing also consumes prompt bytes.
-            if capture.repeated_suffix.is_some()
-                || !capture.use_committed_patch
-                    && range.len() <= capacity.saturating_sub(crate::plan::PASS_HEADER_BYTES)
-            {
-                // A decoded projection must remain bound to its archive. Asking
-                // Git for a second, raw-text diff here would expose gzip bytes.
-                use std::io::{Seek, SeekFrom};
-                next = capture.relocated(frozen.len());
-                original.seek(SeekFrom::Start(range.start as u64))?;
-                if frozen.append_text(
-                    TextKind::Evidence,
-                    (&mut original).take(range.len() as u64),
-                    |_| {},
-                )? != range.len()
-                {
-                    return Err(io::Error::other("frozen change was truncated"));
-                }
-            } else {
-                let mut args = vec![
-                    "diff-tree",
-                    "-r",
-                    "--root",
-                    "--no-commit-id",
-                    "--patch",
-                    "--text",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "--no-renames",
-                    "--no-color",
-                    "--unified=3",
-                    "--diff-algorithm=myers",
-                    "--submodule=short",
-                ];
-                if let Some(parent) = &self.parent {
-                    args.push(parent);
-                }
-                args.extend([&self.commit, "--", &capture.path]);
-                next.section(frozen.len(), "committed diff", true);
-                let count = repo.stream(&args, None, |input| {
-                    frozen.append_text(TextKind::Source, input, |_| {})
-                })?;
-                if count == 0 {
-                    return Err(io::Error::other("missing unified diff for changed file"));
-                }
-            }
-            spans.push(next);
-        }
-        self.evidence = frozen;
-        self.files = spans;
-        Ok(())
     }
 }
 
@@ -421,20 +437,7 @@ impl Repository {
                 }
             }
         }
-        let mut child = cmd.args(args).stdout(Stdio::piped()).spawn()?;
-        let result = consume(child.stdout.take().unwrap());
-        if result.is_err() {
-            let _ = child.kill();
-        }
-        let status = child.wait()?;
-        let value = result?;
-        if !status.success() {
-            return Err(io::Error::other(format!(
-                "git {} failed ({status})",
-                args[0]
-            )));
-        }
-        Ok(value)
+        read_command(cmd, args, consume)
     }
 
     pub(crate) fn require_external(&self, p: &Path) -> io::Result<()> {
@@ -791,8 +794,15 @@ impl Repository {
         let mut stat = args.clone();
         stat.splice(1..1, ["--no-textconv", "--no-ext-diff"]);
         *stat.iter_mut().find(|arg| **arg == "--raw").unwrap() = "--numstat";
-        let binary_paths = compressed::binary_paths(&self.read(&stat, limit)?)?;
-        let mut committed_binary_paths = None;
+        let frozen = FrozenDiff::new(self, &commit)?;
+        let binary_paths = frozen.stream(&stat, |input| {
+            let mut bytes = Vec::new();
+            input.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+            if bytes.len() > limit {
+                return Err(io::Error::other("Git numstat exceeds metadata limit"));
+            }
+            compressed::binary_paths(&bytes)
+        })?;
         let records = if raw.is_empty() {
             &[][..]
         } else {
@@ -840,10 +850,13 @@ impl Repository {
             }
             let archive_kind = branch.as_ref().and_then(|_| compressed::kind(path));
             let table = branch.is_some() && tabular::path(path);
-            if !table && archive_kind.is_none() && binary_paths.contains(path) {
-                return Err(io::Error::other(
-                    "candidate includes an unsupported binary change",
-                ));
+            if *kind == "D"
+                && (*new != "000000"
+                    || before.len() != after.len()
+                    || !after.bytes().all(|b| b == b'0')
+                    || before.bytes().all(|b| b == b'0'))
+            {
+                return Err(io::Error::other("invalid deleted object identity"));
             }
             if !paths.insert(path.to_owned()) {
                 return Err(io::Error::other("duplicate change path"));
@@ -858,19 +871,10 @@ impl Repository {
                     files.push(span);
                     continue;
                 }
-                if committed_binary_paths.is_none() {
-                    // Admission and rendered hunks must use the same committed
-                    // attributes, including when the checkout changes its policy.
-                    let attrs = format!("--attr-source={commit}");
-                    let mut pinned = stat.clone();
-                    pinned.insert(0, &attrs);
-                    committed_binary_paths =
-                        Some(compressed::binary_paths(&self.read(&pinned, limit)?)?);
-                }
-                let binary = committed_binary_paths.as_ref().unwrap().contains(path);
+                let binary = binary_paths.contains(path);
                 if table {
                     tabular::append(
-                        self,
+                        &frozen,
                         branch.signal,
                         tabular::Change {
                             parent: parent
@@ -907,20 +911,77 @@ impl Repository {
                     continue;
                 }
             }
-            span.use_committed_patch = *old != "000000" && *new != "000000";
-            evidence.append(&format!(
-                "\nfile {} mode {old} -> {new}\n",
-                serde_json::to_string(path)?
-            ))?;
-            for (side, oid, mode) in [("parent", *before, *old), ("commit", *after, *new)] {
-                if mode == "000000" {
-                    evidence.append(&format!("{side}: absent\n"))?;
-                    continue;
+            let check = || {
+                if branch.as_ref().is_some_and(|scope| {
+                    scope.signal.load(std::sync::atomic::Ordering::Relaxed) != 0
+                }) {
+                    return Err(io::Error::other("committed source capture interrupted"));
                 }
-                let size = self.blob_size(oid)?;
-                evidence.append(&format!("{side} ({oid}, {size} UTF-8 bytes):\n"))?;
-                self.copy_blob(&mut evidence, size, oid, |_| {})?;
-                evidence.append("\n")?;
+                Ok(())
+            };
+            let mut binary = binary_paths.contains(path);
+            if !binary {
+                for (mode, oid) in [(*old, *before), (*new, *after)] {
+                    if mode == "000000" {
+                        continue;
+                    }
+                    let side = text_blob::classify_blob(self, oid, &check)?;
+                    if side.binary() {
+                        binary = true;
+                    } else if side.invalid {
+                        return Err(io::Error::other(
+                            "committed source outside native text admission",
+                        ));
+                    }
+                }
+            }
+            if binary {
+                if *kind != "D" {
+                    return Err(io::Error::other(
+                        "candidate includes an unsupported binary change",
+                    ));
+                }
+                span.projected_binary = !binary_paths.contains(path);
+                evidence.append(&format!(
+                    "Deleted binary {} (mode {old}, object {before}). Evaluate the removal using metadata only.\n",
+                    serde_json::to_string(path)?
+                ))?;
+            } else {
+                // Validate both complete Git objects above. Only their change
+                // hunks belong in the spool, even if the prompt could fit more.
+                span.section(evidence.len(), "committed diff", true);
+                let mut patch = vec![
+                    "diff-tree",
+                    "-r",
+                    "--root",
+                    "--no-commit-id",
+                    "--patch",
+                    "--text",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--no-renames",
+                    "--no-color",
+                    "--unified=3",
+                    "--diff-algorithm=myers",
+                    "--submodule=short",
+                ];
+                if let Some(parent) = &parent {
+                    patch.push(parent);
+                }
+                patch.extend([&commit, "--", path]);
+                let count = frozen.stream(&patch, |input| {
+                    evidence.append_text(
+                        TextKind::Evidence,
+                        CancelReader {
+                            inner: input,
+                            check: &check,
+                        },
+                        |_| {},
+                    )
+                })?;
+                if count == 0 {
+                    return Err(io::Error::other("missing unified diff for changed file"));
+                }
             }
             files.push(span);
         }

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Committed binary deletions can be reviewed using their path, mode and object ID. Ordinary text capture verifies both blobs and spools the Git hunks directly.
+
 * Branch, commit and local reviews omit sensitive text before inference. Ordinary tracked configuration and documented examples remain reviewable. Modified committed files send only their Git hunks.
 
 * Plain-text branch dry-runs print the v0.12.0 bundle identity for assignment manifests. The digest includes the operator's original base label, Git's diffstat and the full patch.

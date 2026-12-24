@@ -47,7 +47,7 @@ fn pass_header(index: usize, total: usize) -> String {
 #[derive(Clone)]
 pub struct FileSpan {
     pub path: String,
-    pub use_committed_patch: bool,
+    pub projected_binary: bool,
     pub repeated_suffix: Option<usize>,
     sections: Vec<(usize, &'static str, bool)>,
 }
@@ -55,7 +55,7 @@ impl FileSpan {
     pub fn new(path: &str, start: usize) -> Self {
         Self {
             path: path.into(),
-            use_committed_patch: false,
+            projected_binary: false,
             repeated_suffix: None,
             sections: vec![(start, "file metadata", false)],
         }
@@ -67,16 +67,6 @@ impl FileSpan {
 
     pub fn start(&self) -> usize {
         self.sections[0].0
-    }
-
-    pub fn relocated(&self, offset: usize) -> Self {
-        let base = self.start();
-        let mut next = self.clone();
-        for (pos, _, _) in &mut next.sections {
-            *pos = offset + (*pos - base);
-        }
-        next.repeated_suffix = self.repeated_suffix.map(|pos| offset + (pos - base));
-        next
     }
 }
 

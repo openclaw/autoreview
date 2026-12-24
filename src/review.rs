@@ -635,7 +635,7 @@ pub fn run(args: &[String], signal: &AtomicUsize, output: &mut dyn io::Write) ->
     if let Err(failure) = reviewer::interrupted(signal) {
         return status.failed(failure, None);
     }
-    let mut candidate = captured?;
+    let candidate = captured?;
     let preflight_version = if opt.preflight.is_some() {
         if candidate.paths.is_empty()
             || candidate.commit.len() != 40
@@ -714,17 +714,7 @@ pub fn run(args: &[String], signal: &AtomicUsize, output: &mut dyn io::Write) ->
             "Datasets are supplementary evidence only. Report findings against changed files.\n",
         );
     }
-    let capacity = opt.budget.saturating_sub(prefix.len());
     let limit = opt.max_passes.min(PASS_LIMIT);
-    if opt.mode != "local" {
-        let (whole, _) = evidence.dataset_sizes()?;
-        let data_share = if whole < capacity {
-            whole
-        } else {
-            capacity / 2
-        };
-        candidate.prepare_commit_diffs(&repo, capacity.saturating_sub(data_share))?;
-    }
     let mut plan = Plan::with_evidence(&candidate, &repo, &evidence, prefix, opt.budget, limit)?;
     eprintln!(
         "autoreview {} {}: {} changed files, {} frozen bytes, {} review pass(es)",

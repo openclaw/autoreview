@@ -1,8 +1,7 @@
-use super::{CancelReader, Repository};
+use super::text_blob::{classify_blob, segments};
+use super::{CancelReader, FrozenDiff};
 use crate::plan::FileSpan;
 use crate::spool::{Spool, TextKind};
-use sha1::{Digest, Sha1};
-use sha2::Sha256;
 use std::fmt::Write as _;
 use std::io::{self, BufRead, BufReader, Read};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -10,86 +9,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 pub fn path(name: &str) -> bool {
     name.rsplit_once('.')
         .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("csv") || ext.eq_ignore_ascii_case("tsv"))
-}
-
-// Deliver every original byte exactly once. Preserve incomplete UTF-8 tails
-// between reads; at EOF the remaining tail consists of escaped source bytes.
-fn segments(
-    mut input: impl Read,
-    mut visit: impl FnMut(&str, &[u8]) -> io::Result<()>,
-) -> io::Result<()> {
-    let mut block = [0u8; 64 * 1024 + 4];
-    let mut carry = 0;
-    loop {
-        let n = match input.read(&mut block[carry..]) {
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            other => other?,
-        };
-        let end = carry + n;
-        let mut start = 0;
-        while start < end {
-            match std::str::from_utf8(&block[start..end]) {
-                Ok(text) => {
-                    visit(text, b"")?;
-                    start = end;
-                }
-                Err(e) => {
-                    let bad = start + e.valid_up_to();
-                    let next = e
-                        .error_len()
-                        .map_or(if n == 0 { end } else { bad }, |len| bad + len);
-                    let text = std::str::from_utf8(&block[start..bad]).map_err(io::Error::other)?;
-                    visit(text, &block[bad..next])?;
-                    start = next;
-                    if e.error_len().is_none() {
-                        break;
-                    }
-                }
-            }
-        }
-        if n == 0 {
-            return Ok(());
-        }
-        block.copy_within(start..end, 0);
-        carry = end - start;
-    }
-}
-
-#[derive(Default)]
-struct Classification {
-    invalid: bool,
-    control: bool,
-    nul: bool,
-}
-impl Classification {
-    fn binary(&self) -> bool {
-        self.nul || self.invalid && self.control
-    }
-}
-
-fn inspect<D: Digest>(reader: impl Read, size: usize, oid: &str) -> io::Result<Classification> {
-    let mut hash = D::new();
-    hash.update(format!("blob {size}\0"));
-    let mut scanned = 0usize;
-    let mut result = Classification::default();
-    segments(reader, |text, invalid| {
-        for bytes in [text.as_bytes(), invalid] {
-            hash.update(bytes);
-            scanned = scanned
-                .checked_add(bytes.len())
-                .ok_or_else(|| io::Error::other("tabular byte count overflow"))?;
-            result.nul |= bytes.contains(&0);
-            result.control |= bytes.iter().any(|b| matches!(b,0..=8|11|12|14..=31|127));
-        }
-        result.invalid |= !invalid.is_empty();
-        Ok(())
-    })?;
-    if scanned != size || hex::encode(hash.finalize()) != oid {
-        return Err(io::Error::other(
-            "tabular bytes do not match committed blob",
-        ));
-    }
-    Ok(result)
 }
 
 fn escape(input: impl Read, output: &mut Spool) -> io::Result<()> {
@@ -120,7 +39,7 @@ pub struct Change<'a> {
 }
 
 pub fn append(
-    repo: &Repository,
+    frozen: &FrozenDiff,
     signal: &AtomicUsize,
     change: Change<'_>,
     escape_requested: bool,
@@ -135,24 +54,14 @@ pub fn append(
             Err(io::Error::other("tabular projection interrupted"))
         }
     };
+    let git_binary = binary;
     let mut invalid = false;
     if !binary {
         for (mode, oid) in change.sides {
             if mode == "000000" {
                 continue;
             }
-            let size = repo.blob_size(oid)?;
-            let side = repo.stream(&["cat-file", "blob", oid], None, |input| {
-                let read = CancelReader {
-                    inner: input,
-                    check: &check,
-                };
-                if oid.len() == 40 {
-                    inspect::<Sha1>(read, size, oid)
-                } else {
-                    inspect::<Sha256>(read, size, oid)
-                }
-            })?;
+            let side = classify_blob(frozen.repo, oid, &check)?;
             binary |= side.binary();
             invalid |= side.invalid;
         }
@@ -163,6 +72,7 @@ pub fn append(
                 "binary tabular addition or modification outside review admission",
             ));
         }
+        span.projected_binary = !git_binary;
         evidence.append(&format!(
             "Deleted binary {} ({}, mode {}). Binary files differ.\n",
             serde_json::to_string(&span.path)?,
@@ -178,9 +88,7 @@ pub fn append(
         )));
     }
     span.section(evidence.len(), "committed tabular diff", true);
-    let attrs = format!("--attr-source={}", change.head);
     let args = [
-        &attrs,
         "diff-tree",
         "--no-commit-id",
         "-r",
@@ -196,7 +104,7 @@ pub fn append(
         "--",
         &span.path,
     ];
-    repo.stream(&args, None, |input| {
+    frozen.stream(&args, |input| {
         let reader = CancelReader {
             inner: input,
             check: &check,
