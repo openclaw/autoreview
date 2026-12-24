@@ -95,6 +95,12 @@ fn main() {
         interrupt_in_private_console(&args);
     }
     if exe.file_stem().unwrap() == "git" {
+        if fs::read_to_string(env!("TEST_BEHAVIOR")).is_ok_and(|b| b == "capture-interrupt")
+            && args.windows(2).any(|pair| pair[0] == "cat-file" && pair[1] == "blob")
+        {
+            fs::write(env!("TEST_READY"), "reading committed archive").unwrap();
+            thread::sleep(Duration::from_secs(60));
+        }
         run(Command::new(env!("TEST_GIT")).args(args));
     }
     if exe

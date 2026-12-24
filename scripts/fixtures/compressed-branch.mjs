@@ -88,6 +88,15 @@ export async function qualifyCompressed({
       accepted.map((f) => [f.code_location, f.source_attribution]),
       [[{ file_path: name, line: 3 }, null]],
     );
+    if (format === "sql") {
+      const before = requests();
+      const interrupted = await review("capture-interrupt", [], true, branch);
+      assert.equal(interrupted.code, 130, interrupted.diagnostic);
+      assert.equal(interrupted.status.status, "interrupted");
+      assert.equal(interrupted.status.report_produced, false);
+      assert.equal(requests(), before);
+      assert.deepEqual(readFileSync(jsonPath), previous);
+    }
     const damaged = gzipSync("checksum");
     damaged[damaged.length - 8] ^= 1;
     for (const bytes of [

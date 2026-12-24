@@ -50,10 +50,9 @@ struct Projection<'a> {
 impl Projection<'_> {
     fn remaining(&self) -> io::Result<Duration> {
         if self.signal.load(Ordering::Acquire) != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::Interrupted,
-                "compressed projection interrupted",
-            ));
+            // Spool retries interrupted system reads. An operator signal
+            // persists, so returning EINTR here would spin instead of exiting.
+            return Err(io::Error::other("compressed projection interrupted"));
         }
         self.deadline
             .checked_duration_since(Instant::now())

@@ -572,12 +572,12 @@ pub fn run(args: &[String], signal: &AtomicUsize, output: &mut dyn io::Write) ->
         ));
     }
     let base_pin = opt.base.as_deref().map(|r| repo.pin(r)).transpose()?;
-    let mut candidate = match opt.mode.as_str() {
-        "commit" => repo.capture(opt.revision.as_deref().unwrap_or("HEAD"), CAPTURE_LIMIT)?,
+    let captured = match opt.mode.as_str() {
+        "commit" => repo.capture(opt.revision.as_deref().unwrap_or("HEAD"), CAPTURE_LIMIT),
         "branch" => {
             let head = repo.pin("HEAD")?;
             let parent = repo.merge_base(&head, base_pin.as_deref().unwrap())?;
-            repo.range(head, Some(parent), CAPTURE_LIMIT, Some(signal))?
+            repo.range(head, Some(parent), CAPTURE_LIMIT, Some(signal))
         }
         _ => crate::local::capture(
             &repo,
@@ -587,8 +587,12 @@ pub fn run(args: &[String], signal: &AtomicUsize, output: &mut dyn io::Write) ->
                 .unwrap_or_else(|| repo.pin("HEAD"))?,
             opt.base.is_some(),
             CAPTURE_LIMIT,
-        )?,
+        ),
     };
+    if let Err(failure) = reviewer::interrupted(signal) {
+        return status.failed(failure, None);
+    }
+    let mut candidate = captured?;
     let preflight_version = if opt.preflight.is_some() {
         if candidate.paths.is_empty()
             || candidate.commit.len() != 40
