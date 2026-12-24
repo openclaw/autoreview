@@ -9,8 +9,8 @@ import {formula} from "../../packaging/homebrew/formula.mjs";
 export const targets = [
   ["macos-15","darwin-arm64","aarch64-apple-darwin","macOS 15","Darwin"],
   ["macos-15-intel","darwin-x64","x86_64-apple-darwin","macOS 15","Darwin"],
-  ["ubuntu-24.04-arm","linux-arm64","aarch64-unknown-linux-gnu","Ubuntu 24.04","glibc"],
-  ["ubuntu-24.04","linux-x64","x86_64-unknown-linux-gnu","Ubuntu 24.04","glibc"],
+  ["ubuntu-22.04-arm","linux-arm64","aarch64-unknown-linux-gnu","Ubuntu 22.04","glibc"],
+  ["ubuntu-22.04","linux-x64","x86_64-unknown-linux-gnu","Ubuntu 22.04","glibc"],
   ["windows-11-arm","win32-arm64","aarch64-pc-windows-msvc","Windows 11","MSVC"],
   ["windows-2022","win32-x64","x86_64-pc-windows-msvc","Windows Server 2022","MSVC"],
 ];

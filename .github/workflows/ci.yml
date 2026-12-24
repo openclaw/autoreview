@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-2022, windows-11-arm]
+        os: [ubuntu-22.04, ubuntu-22.04-arm, macos-15, macos-15-intel, windows-2022, windows-11-arm]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -36,12 +36,12 @@ jobs:
           AUTOREVIEW_BUILD_REVISION: ${{ github.sha }}
         run: cargo +stable build --locked --release
       - name: Verify bounded committed blob capture
-        if: matrix.os == 'ubuntu-24.04'
+        if: matrix.os == 'ubuntu-22.04'
         run: |
           bash scripts/check-capture-memory.sh target/release/autoreview
           node scripts/measure-capture.mjs target/release/autoreview
       - name: Deliver large committed reviews through the native CLI
-        if: matrix.os == 'ubuntu-24.04'
+        if: matrix.os == 'ubuntu-22.04'
         run: node scripts/measure-review.mjs target/release/autoreview "$(command -v git)" 1 4 8 16 32 64
       - name: Fetch v0.9.1 reference
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -73,7 +73,7 @@ jobs:
             node scripts/check-terminal-parity.mjs "$ref" "$native"
           done
       - name: Measure the released helper on the native scale runner
-        if: matrix.os == 'ubuntu-24.04'
+        if: matrix.os == 'ubuntu-22.04'
         run: python3 -I -B target/qualification-current/skills/autoreview/scripts/measure_capture.py --sizes-mib 1 4 8 16 32 64
       - name: Restore pinned reviewer archives
         uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
@@ -151,14 +151,20 @@ jobs:
           if [[ "$RUNNER_OS" == Linux ]]; then
             # Codex re-executes from its minimal filesystem sandbox. Install
             # the complete vendor tree in an admitted system location on the CI VM.
-            profile=/usr/share/apparmor/extra-profiles/bwrap-userns-restrict
-            if ! command -v bwrap >/dev/null || [[ ! -f "$profile" ]]; then
+            if ! command -v bwrap >/dev/null; then
               sudo apt-get update -qq
-              sudo apt-get install -y --no-install-recommends bubblewrap apparmor-profiles
+              sudo apt-get install -y --no-install-recommends bubblewrap
             fi
-            # Load Ubuntu's shipped Bubblewrap policy on the disposable runner.
-            # It admits namespace setup and confines the sandboxed child.
-            sudo apparmor_parser -I /etc/apparmor.d -r "$profile"
+            # Hosts restricting user namespaces need the distribution's
+            # per-executable policy before Codex can enter its sandbox.
+            if [[ "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || true)" == 1 ]]; then
+              profile=/usr/share/apparmor/extra-profiles/bwrap-userns-restrict
+              if [[ ! -f "$profile" ]]; then
+                sudo apt-get update -qq
+                sudo apt-get install -y --no-install-recommends apparmor-profiles
+              fi
+              sudo apparmor_parser -I /etc/apparmor.d -r "$profile"
+            fi
             bwrap --unshare-user --ro-bind / / -- /usr/bin/true
             system_install=$(sudo mktemp -d /usr/local/lib/autoreview-codex-XXXXXXXX)
             sudo cp -R "$(dirname "$(dirname "$codex_bin")")/." "$system_install/"
@@ -183,7 +189,7 @@ jobs:
           done
           node scripts/check-guest-cli.mjs target/release/autoreview
       - name: Measure near-limit handoff RSS and elapsed time
-        if: matrix.os == 'ubuntu-24.04'
+        if: matrix.os == 'ubuntu-22.04'
         run: node scripts/measure-handoff.mjs target/release/autoreview
       - name: Verify archive loading on Debian 12 and the OpenClaw sandbox base
         if: runner.os == 'Linux'
@@ -222,7 +228,7 @@ jobs:
       - name: Assemble one release candidate from the qualified builds
         shell: bash
         run: |
-          version=$(node -p 'require("./qualified/packages-ubuntu-24.04/qualification.json").version')
+          version=$(node -p 'require("./qualified/packages-ubuntu-22.04/qualification.json").version')
           lock=$(sha256sum Cargo.lock | cut -d' ' -f1)
           node scripts/release/manifest.mjs assemble qualified candidate "$GITHUB_SHA" "$version" "$lock"
           node scripts/release/check-manifest.mjs qualified candidate "$GITHUB_SHA" "$version" "$lock"
