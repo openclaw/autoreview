@@ -92,12 +92,6 @@ jobs:
           cache-dependency-path: scripts/qualification-packages/package-lock.json
       - name: Validate the release crate
         run: cargo +stable package --locked
-      - name: Qualify native archive and offline npm installation
-        shell: bash
-        run: |
-          native=target/release/autoreview
-          if [[ "$RUNNER_OS" == Windows ]]; then native+=.exe; fi
-          node scripts/qualify-packages.mjs "$native" target/distribution
       - name: Exercise published OpenClaw and Codex CLIs with loopback providers
         shell: bash
         run: |
@@ -137,6 +131,10 @@ jobs:
             codex_bin="$system_install/bin/codex"
           fi
           node scripts/check-engine.mjs "$helper" "$native" codex --bin "$codex_bin" --fixture-provider
+          node scripts/qualify-packages.mjs "$native" target/distribution "$codex_bin" "$(command -v git)"
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            bash scripts/check-brew.sh target/distribution "$codex_bin" "$(command -v git)"
+          fi
           archives=(target/distribution/autoreview-*.tar.gz)
           [[ ${#archives[@]} == 1 && -f "${archives[0]}" ]]
           mkdir "$install_root/autoreview"
@@ -151,9 +149,6 @@ jobs:
       - name: Measure near-limit handoff RSS and elapsed time
         if: matrix.os == 'ubuntu-24.04'
         run: node scripts/measure-handoff.mjs target/release/autoreview
-      - name: Exercise the Homebrew installation contract
-        if: runner.os == 'macOS'
-        run: bash scripts/check-brew.sh target/distribution
       - name: Retain qualified artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

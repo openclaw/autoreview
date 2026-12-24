@@ -1,12 +1,12 @@
 [package]
 name = "openclaw-autoreview"
-version = "0.1.0-alpha.1"
+version = "0.13.0-alpha.1"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"
 description = "Capture and verify inputs for independent code review"
 repository = "https://github.com/openclaw/autoreview"
-include = ["/Cargo.toml", "/Cargo.lock", "/build.rs", "/src/**", "/tests/**", "/README.md", "/SPEC.md", "/CHANGELOG.md", "/LICENSE"]
+include = ["/Cargo.toml", "/Cargo.lock", "/build.rs", "/src/**", "/tests/**", "/skills/autoreview/**", "/README.md", "/SPEC.md", "/CHANGELOG.md", "/LICENSE"]
 
 [[bin]]
 name = "autoreview"

@@ -249,3 +249,65 @@ fn native_commit_serializes_writers_and_rejects_filesystem_aliases() {
         assert!(String::from_utf8(out.stderr).unwrap().contains("distinct"));
     }
 }
+
+#[test]
+fn installed_skill_is_bound_to_its_binary_and_is_never_overwritten() {
+    let root = tempdir().unwrap();
+    let dest = root.path().join("selected skill");
+    let dir = dest.to_str().unwrap();
+    let export = || autoreview(root.path(), &["skill", "export", "--dir", dir]);
+    let verify = || autoreview(root.path(), &["skill", "verify", "--dir", dir]);
+    assert!(export().status.success());
+    assert_eq!(export().stdout, verify().stdout);
+    let saved = fs::read(dest.join("SKILL.md")).unwrap();
+    fs::write(dest.join("SKILL.md"), b"obsolete instructions").unwrap();
+    assert!(!verify().status.success());
+    assert!(!export().status.success());
+    assert_eq!(
+        fs::read(dest.join("SKILL.md")).unwrap(),
+        b"obsolete instructions"
+    );
+    fs::write(dest.join("SKILL.md"), saved).unwrap();
+    let info: serde_json::Value = serde_json::from_slice(&verify().stdout).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let exe = dest.join(info["entrypoint"].as_str().unwrap());
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!verify().status.success());
+        assert!(!export().status.success());
+        fs::set_permissions(exe, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    fs::remove_file(dest.join(info["entrypoint"].as_str().unwrap())).unwrap();
+    assert!(!verify().status.success());
+    #[cfg(unix)]
+    {
+        let link = root.path().join("linked skill");
+        let path = link.to_str().unwrap();
+        let original = root.path().join("cargo-install");
+        fs::copy(env!("CARGO_BIN_EXE_autoreview"), &original).unwrap();
+        assert!(
+            Command::new(&original)
+                .args(["skill", "export", "--dir", path, "--symlink"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(link.symlink_metadata().unwrap().is_symlink());
+        fs::write(original, b"reinstalled in place").unwrap();
+        assert!(
+            Command::new(link.join("scripts/autoreview"))
+                .arg("--version")
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            autoreview(root.path(), &["skill", "verify", "--dir", path])
+                .status
+                .success()
+        );
+    }
+}

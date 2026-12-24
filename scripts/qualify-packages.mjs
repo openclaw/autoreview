@@ -1,3 +1,4 @@
+import {installWrapper} from "./check-npm-install.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -12,7 +13,7 @@ const platforms = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "wi
 const platform = `${process.platform}-${process.arch}`;
 assert(platforms.includes(platform), `unqualified platform: ${platform}`);
 const root = fileURLToPath(new URL("../", import.meta.url));
-const [input, output] = process.argv.slice(2);
+const [input, output, vendor, git] = process.argv.slice(2);
 assert(input && output, "expected an executable and a new output directory");
 const native = resolve(input);
 const destination = resolve(output);
@@ -55,14 +56,31 @@ try {
   for (const name of ["LICENSE", "README.md", "SPEC.md"]) copyFileSync(join(root, name), join(dist, name));
   copyFileSync(native, join(dist, exe));
   chmodSync(join(dist, exe), 0o755);
+  const skillDir = join(dist,"skills","autoreview");
+  exec(native,["skill","export","--dir",skillDir],work);
+  const skill = JSON.parse(exec(native,["skill","verify","--dir",skillDir],work));
+  assert.equal(skill.build.executable_sha256,info.executable_sha256);
   // Git Bash can put GNU tar first on Windows; its remote-archive syntax
   // treats drive letters as hosts. Select the Windows archive utility there.
   const tar = process.platform === "win32" ? join(process.env.SystemRoot, "System32", "tar.exe") : "tar";
-  exec(tar, ["-czf", archive, "-C", dist, exe, "LICENSE", "README.md", "SPEC.md"], work);
+  exec(tar, ["-czf", archive, "-C", dist, exe, "LICENSE", "README.md", "SPEC.md", "skills"], work);
   const unpack = join(work, "unpack");
   mkdirSync(unpack);
   exec(tar, ["-xzf", archive, "-C", unpack], work);
   assert.equal(sha(join(unpack, exe)), info.executable_sha256);
+  const unpackedSkill = join(unpack,"skills","autoreview");
+  assert.deepEqual(JSON.parse(exec(join(unpack,exe),["skill","verify","--dir",unpackedSkill],unpack)),skill);
+  assert.equal(exec(join(unpackedSkill,skill.entrypoint),["--version"],unpack).trim(),"autoreview source-sha256:"+info.executable_sha256);
+  if (process.platform==="win32") {
+    const ps1=join(unpackedSkill,"scripts/autoreview.ps1");
+    assert.equal(exec("pwsh",["-NoProfile","-File",ps1,"--version"],unpack).trim(),"autoreview source-sha256:"+info.executable_sha256);
+    const pipeline = "'{\"findings\":[]}' | & $env:AUTOREVIEW_TEST_ENTRY decode-result";
+    for (const entry of [ps1,join(unpackedSkill,skill.entrypoint)]) {
+      const decoded=exec("pwsh",["-NoProfile","-Command",pipeline],unpack,{...process.env,AUTOREVIEW_TEST_ENTRY:entry});
+      assert.deepEqual(JSON.parse(decoded),{findings:[]});
+    }
+    assert.throws(()=>execFileSync("pwsh",["-NoProfile","-File",ps1,"--unsupported"],{cwd:unpack,stdio:"ignore"}),e=>e.status===1);
+  }
   const expected = "autoreview source-sha256:" + info.executable_sha256;
   assert.equal(exec(join(unpack, exe), ["--version"], unpack).trim(), expected);
 
@@ -75,20 +93,31 @@ try {
   chmodSync(join(arch, "bin", exe), 0o755);
   for (const dir of [wrapper, arch]) copyFileSync(join(root, "LICENSE"), join(dir, "LICENSE"));
   const prefix = "@openclaw/autoreview-";
-  manifest(arch, {...common, name: prefix + platform, os:[process.platform], cpu:[process.arch],
-    ...(process.platform === "linux" ? {libc:["glibc"]} : {}), files:["bin","LICENSE"]});
-  manifest(wrapper, {...common, name:"@openclaw/autoreview", bin:{autoreview:"autoreview.cjs"},
-    files:["autoreview.cjs","LICENSE"], optionalDependencies:Object.fromEntries(platforms.map((p)=>[prefix+p,version]))});
+  const platformManifest={...common,name:prefix+platform,os:[process.platform],cpu:[process.arch],
+    ...(process.platform==="linux"?{libc:["glibc"]}:{}),files:["bin","LICENSE"]};
+  const wrapperManifest={...common,name:"@openclaw/autoreview",bin:{autoreview:"autoreview.cjs"},
+    files:["autoreview.cjs","LICENSE"],optionalDependencies:Object.fromEntries(platforms.map(p=>[prefix+p,version]))};
+  manifest(arch,platformManifest);
+  manifest(wrapper,wrapperManifest);
 
   const platformTar = packed(arch), wrapperTar = packed(wrapper);
+  const unpackedManifest=file=>JSON.parse(exec(tar,["-xzOf",file,"package/package.json"],work));
+  const packedHost=unpackedManifest(platformTar), packedWrapper=unpackedManifest(wrapperTar);
+  assert.equal(packedHost.name,prefix+platform);
+  assert.equal(packedHost.version,version);
+  assert.deepEqual(packedHost.os,[process.platform]);assert.deepEqual(packedHost.cpu,[process.arch]);
+  assert.deepEqual(packedHost.libc,process.platform==="linux"?["glibc"]:undefined);
+  assert.deepEqual(packedWrapper.optionalDependencies,wrapperManifest.optionalDependencies);
   const consumer = join(work, "consumer");
-  mkdirSync(consumer);
-  manifest(consumer, {name:"offline-consumer", version:"0.0.0", private:true});
-  npm(["install", "--offline", "--no-audit", "--no-fund", "--ignore-scripts", platformTar, wrapperTar], consumer);
-  assert.equal(npm(["exec", "--offline", "--", "autoreview", "--version"], consumer).trim(), expected);
-  // The launcher must preserve the native CLI's unsuccessful exit for unsupported invocations.
-  assert.throws(() => execFileSync(process.execPath, [join(consumer, "node_modules/@openclaw/autoreview/autoreview.cjs"), "--unsupported"],
-    { cwd: consumer, stdio: "ignore" }), error => error.status === 1);
+  const launcher = await installWrapper({consumer,cache:join(work,"install-cache"),wrapper:packedWrapper,platform:packedHost,
+    artifacts:{wrapper:wrapperTar,platform:platformTar,digest:info.executable_sha256},runDir:work});
+  assert.throws(() => execFileSync(process.execPath,[launcher,"--unsupported"],{cwd:consumer,stdio:"ignore"}),e=>e.status===1);
+  const installedPlatform=join(consumer,"node_modules","@openclaw","autoreview-"+platform,"package.json");
+  const original=readFileSync(installedPlatform);
+  writeFileSync(installedPlatform,JSON.stringify({...platformManifest,version:"0.0.0-mismatch"}));
+  assert.throws(()=>execFileSync(process.execPath,[launcher,"--version"],{cwd:consumer,stdio:"pipe"}),
+    e=>e.status===1 && e.stderr.toString().includes("matching "+prefix+platform));
+  writeFileSync(installedPlatform,original);
   const crate = `openclaw-autoreview-${version}`;
   const crateName = crate + ".crate";
   const cratePath = join(destination, crateName);
@@ -107,6 +136,16 @@ try {
   assert.equal(installedInfo.source_revision, commit);
   assert.equal(installedInfo.target, info.target);
   assert.equal(installedInfo.executable_sha256, sha(installedExe));
+  const cargoSkill=join(work,"cargo installed skill");
+  exec(installedExe,["skill","export","--dir",cargoSkill],work);
+  const cargoReceipt=JSON.parse(exec(installedExe,["skill","verify","--dir",cargoSkill],work));
+  assert.deepEqual(cargoReceipt.build,installedInfo);
+  if (vendor && git) {
+    const smoke=join(root,"scripts/check-native-review.mjs");
+    for (const entry of [installedExe,launcher,join(unpackedSkill,skill.entrypoint)]) {
+      console.log(basename(entry)+": "+exec(process.execPath,[smoke,"--installed-smoke",entry,vendor,git],work).trim());
+    }
+  }
   const captureArgs = ["capture", "--commit", commit, "--path", "LICENSE"];
   assert.deepEqual(JSON.parse(exec(installedExe, captureArgs, root)), JSON.parse(exec(native, captureArgs, root)));
   // A separate package on each runner can carry toolchain-specific Cargo metadata.

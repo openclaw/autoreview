@@ -13,6 +13,7 @@ mod private;
 mod result;
 mod review;
 mod reviewer;
+mod skill;
 mod spool;
 mod verdict;
 
@@ -22,7 +23,7 @@ use std::io;
 use std::io::Read;
 use std::process::ExitCode;
 
-const HELP: &str = "autoreview --mode commit|branch|local [--commit REV] [--base REV] [--engine codex|pi|claude] [--prompt TEXT] [--prompt-file PATH] [--dataset PATH] [--max-prompt-bytes N] [--max-review-passes N] [--dry-run] [--json-output PATH] [--status-output PATH]\nautoreview --version\nautoreview --build-info\nautoreview capture --commit <revision> --path <repository-relative path>\nautoreview --native-submit <handoff> <response>\nautoreview decode-result\nautoreview openclaw-completion [--model provider/model]\nautoreview openclaw-policy\nautoreview check-amp-stream --workspace <private-review-directory>\nautoreview amp-completion --runtime-dir <private-runtime> --exit-code <observed-exit>\n\nThe result commands read reviewer output from stdin. The review owner verifies execution success and finding scope.";
+const HELP: &str = "autoreview --mode commit|branch|local [--commit REV] [--base REV] [--engine codex|pi|claude|openclaw] [--prompt TEXT] [--prompt-file PATH] [--dataset PATH] [--max-prompt-bytes N] [--max-review-passes N] [--dry-run] [--json-output PATH] [--status-output PATH]\nautoreview --version\nautoreview --build-info\nautoreview skill export --dir <absolute-directory> [--symlink]\nautoreview skill verify --dir <installed-directory>\nautoreview capture --commit <revision> --path <repository-relative path>\nautoreview --native-submit <handoff> <response>\nautoreview decode-result\nautoreview openclaw-completion [--model provider/model]\nautoreview openclaw-policy\nautoreview check-amp-stream --workspace <private-review-directory>\nautoreview amp-completion --runtime-dir <private-runtime> --exit-code <observed-exit>\n\nThe result commands read reviewer output from stdin. The review owner verifies execution success and finding scope.";
 
 fn read_amp_stream() -> io::Result<String> {
     let mut input = String::new();
@@ -98,18 +99,21 @@ fn run(args: &[String]) -> io::Result<()> {
                 // The original Homebrew test and automation fingerprint the executing helper.
                 println!("autoreview source-sha256:{digest}");
             } else {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "name": "autoreview", "version": env!("CARGO_PKG_VERSION"),
-                        "source_revision": match env!("AUTOREVIEW_SOURCE_REVISION") {
-                            "" => None, revision => Some(revision),
-                        },
-                        "target": env!("AUTOREVIEW_TARGET"), "executable_sha256": digest,
-                        "os": env::consts::OS, "arch": env::consts::ARCH
-                    })
-                );
+                println!("{}", skill::build_info(&digest));
             }
+        }
+        [cmd, action, flag, dir, rest @ ..] if cmd == "skill" && flag == "--dir" => {
+            let info = match (action.as_str(), rest) {
+                ("export", []) => skill::export(dir.as_ref(), false)?,
+                ("export", [link]) if link == "--symlink" => skill::export(dir.as_ref(), true)?,
+                ("verify", []) => skill::verify(dir.as_ref())?,
+                _ => {
+                    return Err(io::Error::other(
+                        "expected skill export or verify --dir PATH",
+                    ));
+                }
+            };
+            println!("{info}");
         }
         [flag] if flag == "-h" || flag == "--help" => println!("{HELP}"),
         [cmd, first, a, second, b] if cmd == "capture" => {

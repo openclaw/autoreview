@@ -2,6 +2,17 @@
 
 This repository is building the native successor to the [Auto Review agent skill](https://github.com/openclaw/agent-skills/tree/main/skills/autoreview). For a review today, use the released agent skill. The development binary verifies committed file identities, decodes terminal reviewer responses, checks Amp execution streams and OpenClaw model identity, and submits responses to live POSIX guest exchanges. For Codex, Pi, Claude Code and direct OpenClaw on POSIX, the development binary owns capture, reviewer launch and verdict publication.
 
+## Install the matching development skill
+
+Select the native binary from your chosen installation and export into a fresh absolute directory outside the repository under review:
+
+```sh
+autoreview skill export --dir "$HOME/.agents/skills/autoreview-native"
+autoreview skill verify --dir "$HOME/.agents/skills/autoreview-native"
+```
+
+An export copies the executable, instructions, PowerShell entry point and build receipt together. Pass `--symlink` to register a directory link to a verified build under the sibling `.autoreview-versions` store. Keep that version while any selection points to it. Reinstalling Cargo or Brew leaves this skill bound to its original build. Verify using an independently selected binary from the same build. For an upgrade, export to a new versioned directory, verify it, then select it in the agent's skill configuration. Keep the prior directory selected until the new one verifies. Roll back by selecting the previous directory.
+
 ## Run a native Codex review
 
 From a working tree, run the development binary with an installed Codex CLI and an explicitly configured `CODEX_API_KEY`. To review the current commit and get machine-readable output, choose report paths outside the checkout.

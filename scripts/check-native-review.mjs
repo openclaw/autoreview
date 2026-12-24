@@ -10,7 +10,11 @@ import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { performance } from "node:perf_hooks";
 
-const [nativeArg, vendorArg, gitArg, ...oracles] = process.argv.slice(2);
+const input=process.argv.slice(2);
+const smoke=input[0]==="--installed-smoke";
+if (smoke) input.shift();
+const [nativeArg, vendorArg, gitArg, ...oracles] = input;
+const npmLauncher=nativeArg?.endsWith(".cjs");
 const releases = oracles.map(referenceRelease);
 assert.ok(nativeArg && vendorArg && gitArg, "expected native, Codex and Git binary paths");
 const gitPath=process.platform==="win32" && !existsSync(gitArg) ? gitArg+".exe" : gitArg;
@@ -116,13 +120,16 @@ try {
   execFileSync(git,["config","--file",join(home,".gitconfig"),"core.excludesFile",ignore.replaceAll("\\","/")]);
   execFileSync(git,["config","--file",join(home,".gitconfig"),"core.autocrlf","true"]);
   Object.assign(env,{HOME:home,USERPROFILE:home,PATH:bin,CODEX_API_KEY:"fixture",ANTHROPIC_API_KEY:"fixture",AUTOREVIEW_UNRELATED_SECRET:"synthetic"});
+  if (npmLauncher) {
+    if (win) copyFileSync(process.execPath,join(bin,"node.exe")); else symlinkSync(realpathSync(process.execPath),join(bin,"node"));
+  }
   const review=async(kind,extra=[],interrupt=false,target=["--mode","commit","--commit","HEAD"])=>{
     writeFileSync(behavior,kind);rmSync(ready,{force:true});
     const consoleInterrupt=interrupt && win;
-    const measured=["clean","findings"].includes(kind) && (win || existsSync("/usr/bin/time"));
-    const exe=consoleInterrupt || (win && measured)?shim:measured?"/usr/bin/time":native;
+    const measured=!smoke && ["clean","findings"].includes(kind) && (win || existsSync("/usr/bin/time"));
+    const exe=npmLauncher?process.execPath:consoleInterrupt || (win && measured)?shim:measured?"/usr/bin/time":native;
     const measureArgs=win?["measure-native",native]:process.platform==="darwin"?["-l",native]:["-f","native_maxrss_kib=%M",native];
-    const prefix=consoleInterrupt?["interrupt-console",native]:measured?measureArgs:[];
+    const prefix=npmLauncher?[native]:consoleInterrupt?["interrupt-console",native]:measured?measureArgs:[];
     const child=spawn(exe,[...prefix,...target,"--engine","codex","--codex-bin",shim,"--model","gpt-6.1-sol",
       "--max-priority","P3","--engine-timeout-seconds",kind==="timeout"?"2":"45","--json-output",jsonPath,"--status-output",statusPath,...extra],
       {cwd:repo,env,stdio:["ignore","pipe","pipe"]});
@@ -159,6 +166,11 @@ try {
   run=await review("findings",["--expect-findings"]);assert.equal(run.code,0,run.diagnostic);assert.equal(run.status.status,"findings");assert.ok(delivered>0);
   const findingsMs=Math.round(performance.now()-started), findingsRss=run.rss;
   const report=JSON.parse(readFileSync(jsonPath));assert.deepEqual(report.findings,[finding]);assert.ok(report.provider_report);
+  if (smoke) {
+    assert.equal(requests,2);
+    console.log(JSON.stringify({installed_entry:true,provider:"loopback",reviews:requests,
+      clean:true,findings:"discount.js:3",python_on_path:false}));
+  } else {
   run=await review("scope");assert.equal(run.code,2,run.diagnostic);assert.equal(run.status.status,"incomplete");
   writeFileSync(join(repo,"excluded.js"), "read-only dataset\n");
   writeFileSync(join(repo,"instructions.txt"), "file instruction\n");
@@ -310,6 +322,7 @@ with m['capture_storage'](Path.cwd()) if 'capture_storage' in m else nullcontext
   assert.equal(JSON.parse(readFileSync(jsonPath)).findings[0].code_location.line,253);
   console.log(JSON.stringify({large_commit_comparison:true,multi_pass_staged:true,final_pass_missing:true,foreign_record_rejected:true,branch_merge_base:true,mixed_index:true,mixed_rejection:true,local_timeout:true,local_mutation:true,oracle_releases:releases,os:process.platform,arch:process.arch,vendor:basename(vendor),requests,clean_ms:cleanMs,findings_ms:findingsMs,clean_cli_maxrss_bytes:cleanRss,findings_cli_maxrss_bytes:findingsRss,
     clean:true,findings:"discount.js:3",scope:"incomplete",mutation:true,timeout:true,interrupt:true,python_on_path:false}));
+  }
 }finally {
   if(active && active.exitCode===null){active.kill("SIGINT");await once(active,"close").catch(()=>{});}
   server.closeAllConnections();await new Promise(done=>server.close(done));rmSync(root,{recursive:true,force:true});

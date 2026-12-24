@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Native archives include the matching agent skill. A binary from Cargo, npm or a release archive can export a version-bound copy or linked installation and verify its receipt offline. Windows includes a PowerShell launcher. Package qualification installs the npm wrapper by name and exercises the published Python Homebrew formula upgrade and rollback on disposable runners.
+
 * Direct OpenClaw reviews on Linux and macOS supervise restricted agent execution with private stdin. The status records the effective model and publication rechecks the external config and included files. The engine timeout now accepts fractional seconds and honors `AUTOREVIEW_ENGINE_TIMEOUT_SECONDS`.
 
 * Native Pi and Claude Code reviews own capture, process supervision, result validation and publication. Pi requires 0.79.0 or later and disables tools. Claude supports read-only web tool rules, empty tool inventories, buffered JSON and streamed JSONL. Kimi reports the released private-input refusal.

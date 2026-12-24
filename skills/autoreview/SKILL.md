@@ -1,0 +1,22 @@
+---
+name: autoreview
+description: "Run an independent, structured review of a Git commit, branch or local changes when requested."
+---
+
+# Auto Review
+
+Run the executable from this installed skill's `scripts` directory with the working directory set to the repository under review. On Windows use `scripts/autoreview.exe` or `scripts/autoreview.ps1`. Use the absolute path from the selected skill installation. Keep the selection outside the candidate repository.
+
+Choose the scope the operator requested:
+
+- `--mode commit --commit HEAD` reviews the named commit against its parent, including an initial commit.
+- `--mode branch --base <ref>` reviews the change from the merge base to the current branch head.
+- `--mode local` reviews staged, unstaged and eligible untracked changes. A staged defect that is fixed only in the working tree still requires a finding.
+
+Select `--engine codex`, `pi` or `claude` for text reviews. Direct `--engine openclaw` requires a POSIX host and a CLI with restricted agent execution. Use a trusted installed CLI and its qualified authentication route. For native Codex, supply the operator's explicit `CODEX_API_KEY` through the environment. Keep credentials out of commands, output and source. Run `--dry-run` to check capture and reviewer prerequisites before inference.
+
+Supply `--prompt` or `--prompt-file` for additional instructions and `--dataset` for supplementary evidence. Select `--max-priority P0|P1|P2|P3` to set the widest accepted priority. The default is P0. Use `--json-output` and `--status-output` with distinct trusted output paths outside the candidate. The status distinguishes a scoped clean review, accepted findings, incomplete coverage, an unavailable reviewer and interruption. Check the status for the current invocation before interpreting a report left on disk.
+
+Verify each actionable finding against the frozen target, file and line. Keep index-only defects distinct from working-tree defects. Surface incomplete or failed reviews to the operator. Send a hosted PR review request only when the operator or owning workflow specifically requests one.
+
+This development skill covers the native routes above. The released Python skill remains available for Amp, OpenClaw guest preparation and the wider evidence contract.
