@@ -25,7 +25,19 @@ pub struct BranchCapture<'a> {
 pub struct Repository {
     pub root: PathBuf,
     git: PathBuf,
+    include_home: Option<PathBuf>,
     pub path: OsString,
+}
+
+fn bounded_metadata(input: std::process::ChildStdout, limit: usize) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    input.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(io::Error::other(
+            "Git output exceeds the native metadata limit",
+        ));
+    }
+    Ok(bytes)
 }
 
 fn read_command<T>(
@@ -263,7 +275,23 @@ impl Repository {
         let path = env::join_paths(dirs).map_err(io::Error::other)?;
         let requested = env::var_os("AUTOREVIEW_GIT").unwrap_or_else(|| "git".into());
         let git = executable(Path::new(&requested), &path, &root)?;
-        Ok(Self { root, git, path })
+        let mut repo = Self {
+            root,
+            git,
+            path,
+            include_home: None,
+        };
+        let home = env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(env::home_dir);
+        repo.include_home = home.filter(|p| repo.require_external(p).is_ok());
+        if let Some(home) = &repo.include_home {
+            for name in [".config/git/attributes", ".config/git/ignore"] {
+                repo.require_external(&home.join(name))?;
+            }
+        }
+        Ok(repo)
     }
 
     pub(crate) fn read(&self, args: &[&str], limit: usize) -> io::Result<Vec<u8>> {
@@ -276,16 +304,7 @@ impl Repository {
         limit: usize,
         home: Option<&Path>,
     ) -> io::Result<Vec<u8>> {
-        self.stream(args, home, |input| {
-            let mut bytes = Vec::new();
-            input.take(limit as u64 + 1).read_to_end(&mut bytes)?;
-            if bytes.len() > limit {
-                return Err(io::Error::other(
-                    "Git output exceeds the native metadata limit",
-                ));
-            }
-            Ok(bytes)
-        })
+        self.stream(args, home, |input| bounded_metadata(input, limit))
     }
 
     fn git_environment(&self, cmd: &mut Command) {
@@ -427,6 +446,11 @@ impl Repository {
     fn git_command(&self) -> Command {
         let mut cmd = Command::new(&self.git);
         self.git_environment(&mut cmd);
+        if let Some(home) = &self.include_home {
+            // Repository includes and Git's default attributes/ignore use HOME.
+            // The original global and system configs stay disabled for diffs.
+            cmd.env("HOME", home);
+        }
         cmd.current_dir(&self.root)
             .args([
                 "--no-pager",
@@ -485,12 +509,10 @@ impl Repository {
     }
 
     fn config_home(&self) -> io::Result<PathBuf> {
-        let home = env::var_os("HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .or_else(env::home_dir)
+        let home = self
+            .include_home
+            .clone()
             .ok_or_else(|| io::Error::other("cannot establish the operator's Git config home"))?;
-        self.require_external(&home)?;
         let xdg = env::var_os("XDG_CONFIG_HOME")
             .filter(|p| !p.is_empty())
             .map(PathBuf::from)
@@ -527,29 +549,33 @@ impl Repository {
     }
 
     pub(crate) fn files(&self, cached: bool, limit: usize) -> io::Result<crate::worktree::Files> {
-        let home = self.config_home()?;
-        let raw = String::from_utf8(self.read_with_home(
+        let home = self
+            .include_home
+            .as_ref()
+            .ok_or_else(|| io::Error::other("missing operator home for Git excludes"))?;
+        self.require_external(&home.join(".gitconfig"))?;
+        self.require_external(&home.join(".config/git/config"))?;
+        // Ignore discovery follows the released helper’s HOME-default config.
+        // Only core.autocrlf consults explicit caller XDG/GIT_CONFIG_GLOBAL overrides.
+        let mut config = self.git_command();
+        config.env_remove("GIT_CONFIG_GLOBAL");
+        let raw = String::from_utf8(read_command(
+            config,
             &[
                 "config",
                 "--global",
-                "--includes",
                 "--path",
                 "--default",
                 "",
                 "--get",
                 "core.excludesFile",
             ],
-            32768,
-            Some(&home),
+            |input| bounded_metadata(input, 32768),
         )?)
         .map_err(io::Error::other)?;
         let raw = raw.trim_end_matches(['\r', '\n']);
         let ignore = if raw.is_empty() {
-            env::var_os("XDG_CONFIG_HOME")
-                .filter(|p| !p.is_empty())
-                .map(PathBuf::from)
-                .unwrap_or_else(|| home.join(".config"))
-                .join("git/ignore")
+            home.join(".config/git/ignore")
         } else {
             home.join(raw)
         };
@@ -653,6 +679,7 @@ impl Repository {
         let nested = Self {
             root,
             git: self.git.clone(),
+            include_home: self.include_home.clone(),
             path: self.path.clone(),
         };
         let top = nested.read(&["rev-parse", "--show-toplevel"], 32768)?;

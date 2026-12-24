@@ -1,0 +1,119 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+export async function qualifyLocalFilters({
+  root,
+  home,
+  runGit,
+  review,
+  requests,
+  jsonPath,
+  oracles,
+  releases,
+}) {
+  const repo = join(root, "filter-project");
+  mkdirSync(repo);
+  const git = (...args) => runGit("-C", repo, ...args);
+  const settings = join(home, "filter-settings");
+  const homeGit = join(home, ".config", "git");
+  const callerGit = join(root, "caller-xdg", "git");
+  mkdirSync(homeGit, { recursive: true });
+  mkdirSync(callerGit, { recursive: true });
+  const overrides = { XDG_CONFIG_HOME: join(root, "caller-xdg"), GIT_CONFIG_GLOBAL: join(callerGit, "config") };
+  const oracle = realpathSync(oracles[releases.indexOf("v0.12.0")]);
+  const inspect = `import json,runpy,sys
+from pathlib import Path
+m=runpy.run_path(sys.argv[1])
+with m["capture_storage"](Path.cwd()):
+    try:
+        bundle=m["build_bundle"](Path.cwd(),"local",None,"HEAD")
+        print(json.dumps({"selected": "return total > 100;" in m["materialize"](bundle.text), "paths": sorted(bundle.paths)}))
+    except SystemExit:
+        print(json.dumps({"selected":False}))`;
+  const reference = () =>
+    JSON.parse(
+      execFileSync(
+        process.env.PYTHON || (process.platform === "win32" ? "python" : "python3"),
+        ["-I", "-B", "-c", inspect, oracle],
+        { cwd: repo, encoding: "utf8", env: { ...process.env, HOME: home, USERPROFILE: home, ...overrides } },
+      ),
+    );
+  const source =
+    "export function discounted(total) {\n  // Include exactly 100.\n  return total >= 100;\n}\n";
+  git("init", "--template=", "-b", "main");
+  writeFileSync(join(repo, "discount.js"), source);
+  writeFileSync(join(repo, ".gitattributes"), "*.dat filter=fixture=delta\n");
+  git("add", "--", "discount.js", ".gitattributes");
+  git("commit", "-qm", "establish unfiltered text");
+  writeFileSync(join(repo, "discount.js"), source.replace(">= 100", "> 100"));
+  const driver = "filter.fixture=delta";
+  git("config", "--file", settings, driver + ".clean", "autoreview-fixture-conversion-unavailable");
+  git("config", "--local", "include.path", "~/filter-settings");
+  writeFileSync(join(repo, "excluded.js"), "excluded-by-home-config\n");
+  writeFileSync(join(repo, "selected.txt"), "selected-by-home-config\n");
+  const callerIgnores = join(callerGit, "ignore");
+  writeFileSync(callerIgnores, "selected.txt\n");
+  git("config", "--file", overrides.GIT_CONFIG_GLOBAL, "core.excludesFile", callerIgnores.replaceAll("\\", "/"));
+  writeFileSync(join(callerGit, "attributes"), "*.js filter=fixture=delta\n");
+  assert.deepEqual(reference(), { selected: true, paths: ["discount.js", "selected.txt"] });
+  let calls = requests();
+  const live = await review(
+    "filter-unused",
+    ["--expect-findings"],
+    false,
+    ["--mode", "auto"],
+    repo,
+    overrides,
+  );
+  assert.equal(live.code, 0, live.diagnostic);
+  assert.equal(live.status.status, "findings");
+  assert.equal(requests(), calls + 1);
+  const prior = readFileSync(jsonPath);
+  assert.deepEqual(JSON.parse(prior).findings[0].code_location, {
+    file_path: "discount.js",
+    line: 3,
+  });
+  const check = async (expected) => {
+    assert.equal(reference().selected, expected, "unexpected result from v0.12.0");
+    calls = requests();
+    const run = await review("filter-dry", ["--dry-run"], false, ["--mode", "local"], repo, overrides);
+    assert.equal(run.code === 0, expected, run.diagnostic);
+    assert.equal(requests(), calls);
+    assert.deepEqual(readFileSync(jsonPath), prior);
+  };
+  const defaultAttributes = join(homeGit, "attributes");
+  writeFileSync(defaultAttributes, "*.js filter=fixture=delta\n", { flag: "wx" });
+  try { await check(false); } finally { unlinkSync(defaultAttributes); }
+  writeFileSync(join(repo, ".gitattributes"), "*.js filter=fixture=delta\n");
+  await check(false);
+  git("config", "--file", settings, "--add", driver + ".clean", "");
+  await check(true);
+  git(
+    "config",
+    "--file",
+    settings,
+    driver + ".process",
+    "autoreview-fixture-conversion-unavailable",
+  );
+  await check(false);
+  git("config", "--file", settings, "--add", driver + ".process", "");
+  git("config", "--file", settings, driver + ".required", "yes");
+  await check(false);
+  git("config", "--file", settings, "--add", driver + ".required", "off");
+  await check(true);
+  for (const field of ["clean", "process", "smudge"]) {
+    writeFileSync(settings, '[filter "unused"]\n' + field + "\n" + field + ' = ""\n');
+    await check(false);
+  }
+  console.log(
+    JSON.stringify({
+      local_filters: true,
+      oracle: "v0.12.0",
+      unused_driver: "findings",
+      active_conversion: "refused",
+      previous_report_preserved: true,
+    }),
+  );
+}

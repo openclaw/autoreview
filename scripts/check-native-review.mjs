@@ -1,3 +1,4 @@
+import { qualifyLocalFilters } from "./fixtures/local-filters.mjs";
 import { inspectGitlink, qualifyGitlinks } from "./fixtures/gitlink-review.mjs";
 import { inspectLocalBinary, qualifyLocalBinary } from "./fixtures/local-binary-deletion.mjs";
 import { allocationProvider, qualifyAllocation } from "./fixtures/branch-allocation.mjs";
@@ -34,13 +35,14 @@ let deletedBinaryIdentities = [];
 let allocatedState;
 let localBinaryState;
 let gitlinkState;
+const filterOnly=input[0]==="--filter-smoke";
 const gitlinkOnly=input[0]==="--gitlink-smoke";
 const localBinaryOnly=input[0]==="--local-binary-smoke";
 const allocationOnly=input[0]==="--allocation-smoke";
 const imageOnly=input[0]==="--image-smoke";
 const binaryDeletionOnly=input[0]==="--binary-deletion-smoke";
 const omissionOnly=input[0]==="--omission-smoke";
-if (smoke || compressedOnly || loginOnly || tabularOnly || streamOnly || unbornOnly || identityOnly || omissionOnly || binaryDeletionOnly || imageOnly || allocationOnly || localBinaryOnly || gitlinkOnly) input.shift();
+if (smoke || compressedOnly || loginOnly || tabularOnly || streamOnly || unbornOnly || identityOnly || omissionOnly || binaryDeletionOnly || imageOnly || allocationOnly || localBinaryOnly || gitlinkOnly || filterOnly) input.shift();
 const [nativeArg, vendorArg, gitArg, ...oracles] = input;
 const npmLauncher=nativeArg?.endsWith(".cjs");
 const releases = oracles.map(referenceRelease);
@@ -154,6 +156,10 @@ const server=createServer(async(req,res)=>{
       assert.ok(!input.includes("outside-hunk-sentinel"));
       report = {...bad, findings:[{...finding,code_location:{file_path:"large.js",line:253}}]};
     }
+    if (kind==="filter-unused") {
+      assert.ok(input.includes("selected-by-home-config"));
+      assert.ok(!input.includes("excluded-by-home-config"));
+    }
     if (kind==="branch") {
       assert.ok(!input.includes("base branch only") && !input.includes("dirty working copy"),"branch prompt included changes outside its merge-base delta");
     }
@@ -214,7 +220,7 @@ try {
   if (npmLauncher) {
     if (win) copyFileSync(process.execPath,join(bin,"node.exe")); else symlinkSync(realpathSync(process.execPath),join(bin,"node"));
   }
-  const review=async(kind,extra=[],interrupt=false,target=["--mode","commit","--commit","HEAD"],cwd=repo)=>{
+  const review=async(kind,extra=[],interrupt=false,target=["--mode","commit","--commit","HEAD"],cwd=repo,overrides={})=>{
     writeFileSync(behavior,kind);rmSync(ready,{force:true});
     const consoleInterrupt=interrupt && win;
     const measured=!smoke && ["clean","findings"].includes(kind) && (win || existsSync("/usr/bin/time"));
@@ -223,7 +229,7 @@ try {
     const prefix=npmLauncher?[native]:consoleInterrupt?["interrupt-console",native]:measured?measureArgs:[];
     const child=spawn(exe,[...prefix,...target,"--engine","codex","--codex-bin",shim,...(kind.startsWith("access-") ? [] : ["--model","gpt-6.1-sol"]),
       "--max-priority","P3","--engine-timeout-seconds",kind==="timeout"?"2":"45","--json-output",jsonPath,"--status-output",statusPath,...extra],
-      {cwd,env,stdio:["ignore","pipe","pipe"]});
+      {cwd,env:{...env,...overrides},stdio:["ignore","pipe","pipe"]});
     active=child;
     let diagnostic="", leakedTrace=false, visibleRedaction=false;
     for(const stream of [child.stdout,child.stderr]) {
@@ -276,6 +282,7 @@ try {
   const checkTabular = () => qualifyTabular({repo,runGit,review,jsonPath,oracles,releases,requests:()=>requests});
   const checkUnborn = () => qualifyUnborn({root,home,source,runGit,review,jsonPath,oracles,requests:()=>requests,bind:fn=>{changeUnborn=fn;}});
   const checkIdentity = () => qualifyBranchIdentity({root,home,runGit,review,oracles,releases,requests:()=>requests});
+  const checkFilters = () => qualifyLocalFilters({root,home,runGit,review,requests:()=>requests,jsonPath,oracles,releases});
   const checkGitlinks = () => qualifyGitlinks({root,runGit,review,requests:()=>requests,jsonPath,oracles,releases,bind:s=>{gitlinkState=s;}});
   const checkLocalBinary = () => qualifyLocalBinary({root,runGit,review,requests:()=>requests,jsonPath,oracles,releases,bind:s=>{localBinaryState=s;}});
   const checkAllocation = () => qualifyAllocation({root,runGit,review,requests:()=>requests,jsonPath,oracles,releases,setState:s=>{allocatedState=s;}});
@@ -342,7 +349,7 @@ try {
     assert.ok(performance.now()-started<11_000,"unread operator stdout blocked child cleanup");
     checkStage(args,"engine_timeout");
   }
-  if (gitlinkOnly) { await checkGitlinks(); } else if (localBinaryOnly) { await checkLocalBinary(); } else if (allocationOnly) { await checkAllocation(); } else if (imageOnly) { await checkImages(); } else if (binaryDeletionOnly) { await checkDeletedBinary(); } else if (omissionOnly) { await checkOmissions(); } else if (identityOnly) { await checkIdentity(); } else if (unbornOnly) { await checkUnborn(); } else if (streamOnly) {
+  if (filterOnly) { await checkFilters(); } else if (gitlinkOnly) { await checkGitlinks(); } else if (localBinaryOnly) { await checkLocalBinary(); } else if (allocationOnly) { await checkAllocation(); } else if (imageOnly) { await checkImages(); } else if (binaryDeletionOnly) { await checkDeletedBinary(); } else if (omissionOnly) { await checkOmissions(); } else if (identityOnly) { await checkIdentity(); } else if (unbornOnly) { await checkUnborn(); } else if (streamOnly) {
     writeFileSync(filename,source.replace(">= 100","> 100"));runGit("commit","-qam","streaming defect");
     await checkStream();
     await checkRetryStage();
@@ -557,7 +564,7 @@ with m['capture_storage'](Path.cwd()) if 'capture_storage' in m else nullcontext
   await checkCompressed();
   await checkTabular();
   await checkUnborn();
-  if (releases.includes("v0.12.0")) { await checkIdentity(); await checkOmissions(); await checkDeletedBinary(); await checkImages(); await checkAllocation(); await checkLocalBinary(); await checkGitlinks(); }
+  if (releases.includes("v0.12.0")) { await checkIdentity(); await checkOmissions(); await checkDeletedBinary(); await checkImages(); await checkAllocation(); await checkLocalBinary(); await checkGitlinks(); await checkFilters(); }
   console.log(JSON.stringify({large_commit_comparison:true,multi_pass_staged:true,final_pass_missing:true,foreign_record_rejected:true,branch_merge_base:true,mixed_index:true,mixed_rejection:true,local_timeout:true,local_mutation:true,oracle_releases:releases,os:process.platform,arch:process.arch,vendor:basename(vendor),requests,clean_ms:cleanMs,findings_ms:findingsMs,clean_cli_maxrss_bytes:cleanRss,findings_cli_maxrss_bytes:findingsRss,
     clean:true,findings:"discount.js:3",scope:"incomplete",mutation:true,timeout:true,interrupt:true,python_on_path:false}));
   }}

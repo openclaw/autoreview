@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Local and auto reviews accept repositories with unused Git filters. A working file that requires executable conversion stops the review before inference.
+
 * Codex can reuse the operator’s configured provider after confirmed logout or a qualifying subscription failure. A retry rechecks the source and preserves usage from both attempts. `--codex-no-fallback` disables the switch.
 
 * On POSIX, `--codex-route API_HOSTNAME` can select a unique configured endpoint with private bearer or command authentication. The host must match exactly and the configuration must be under trusted ownership.

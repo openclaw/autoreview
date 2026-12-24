@@ -320,6 +320,61 @@ fn path_from_git(repo: &Repository, name: &str) -> io::Result<PathBuf> {
     Ok(path.to_owned())
 }
 
+fn project_filter_requirements(repo: &Repository, private_git: &str) -> io::Result<()> {
+    let raw = repo.read(
+        &[
+            "config",
+            "--includes",
+            "--null",
+            "--get-regexp",
+            "^filter\\.",
+        ],
+        1_000_000,
+    )?;
+    let end = raw
+        .strip_suffix(&[0])
+        .ok_or_else(|| io::Error::other("incomplete Git filter configuration"))?;
+    let mut effective = BTreeMap::new();
+    for record in end.split(|&byte| byte == 0) {
+        let boundary = record
+            .iter()
+            .position(|&b| b == b'\n')
+            .unwrap_or(record.len());
+        let key = std::str::from_utf8(&record[..boundary]).map_err(io::Error::other)?;
+        let Some((driver, field)) = key.strip_prefix("filter.").and_then(|s| s.rsplit_once('.'))
+        else {
+            continue;
+        };
+        if matches!(field, "clean" | "process" | "smudge") && boundary == record.len() {
+            return Err(io::Error::other("Git filter command must have a value"));
+        }
+        if matches!(field, "clean" | "process" | "required") {
+            // Git gives the final value precedence, including a final empty override.
+            effective.insert((driver, field), record.len().saturating_sub(boundary) > 1);
+        }
+    }
+    let mut required = BTreeSet::new();
+    for ((driver, field), populated) in effective {
+        let active = if field == "required" {
+            let name = format!("filter.{driver}.required");
+            repo.read(&["config", "--includes", "--type=bool", "--get", &name], 16)? == b"true\n"
+        } else {
+            populated
+        };
+        if active {
+            required.insert(driver);
+        }
+    }
+    // An unused configured driver has no effect. If Git needs its conversion
+    // it must stop, even for an originally optional filter. Executable commands
+    // never enter the private Git directory or the diff process.
+    for driver in required {
+        let key = format!("filter.{driver}.required");
+        repo.read(&[private_git, "config", "--local", &key, "true"], 1024)?;
+    }
+    Ok(())
+}
+
 // Git may run repository-configured clean filters even for ordinary working-tree
 // diffs. Read the index through a private Git directory with no executable drivers.
 fn local_git(
@@ -334,15 +389,14 @@ fn local_git(
     )?;
     let keys = std::str::from_utf8(&keys).map_err(io::Error::other)?;
     if keys.split('\0').any(|k| {
-        k.starts_with("filter.")
-            || (for_capture && k.starts_with("diff."))
+        (for_capture && k.starts_with("diff."))
             || matches!(
                 k,
                 "core.attributesfile" | "core.sparsecheckout" | "index.sparse"
             )
     }) {
         return Err(io::Error::other(
-            "configured Git diff, filter, or sparse-index policy outside native local admission",
+            "configured Git diff, external attributes or sparse index outside native local admission",
         ));
     }
     if !repo
@@ -384,6 +438,9 @@ fn local_git(
     };
     repo.read(&["init", "-q", "--bare", "--template=", format, dir], 1024)?;
     let owned = format!("--git-dir={dir}");
+    if keys.split('\0').any(|k| k.starts_with("filter.")) {
+        project_filter_requirements(repo, &owned)?;
+    }
     repo.read(
         &[
             &owned,
