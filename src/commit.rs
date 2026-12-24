@@ -24,10 +24,17 @@ pub struct Repository {
     pub path: OsString,
 }
 
+enum WorkingSource {
+    File(std::fs::File, std::fs::Metadata),
+    Link(PathBuf),
+    Absent,
+}
+
 pub struct Candidate {
     pub commit: String,
     pub parent: Option<String>,
     pub paths: BTreeSet<String>,
+    pub omitted: (usize, usize),
     pub evidence: Spool,
     pub files: Vec<crate::plan::FileSpan>,
     pub mixed: BTreeMap<String, crate::local::Record>,
@@ -43,10 +50,11 @@ impl Candidate {
         base_label: &str,
         signal: &std::sync::atomic::AtomicUsize,
     ) -> io::Result<Option<serde_json::Value>> {
-        if self
-            .paths
-            .iter()
-            .any(|path| compressed::kind(path).is_some())
+        if self.omitted != (0, 0)
+            || self
+                .paths
+                .iter()
+                .any(|path| compressed::kind(path).is_some())
         {
             return Ok(None);
         }
@@ -99,10 +107,10 @@ impl Candidate {
         ))
     }
 
-    /// Keep the ordinary single-prompt input unchanged. For larger images,
-    /// Git's unified patch keeps both sides of a small change in the same hunk.
+    /// Modifications need only Git's hunks. Sending both complete file
+    /// versions would disclose unrelated unchanged text even in a small review.
     pub fn prepare_commit_diffs(&mut self, repo: &Repository, capacity: usize) -> io::Result<()> {
-        if self.evidence.len() <= capacity {
+        if self.evidence.len() <= capacity && !self.files.iter().any(|f| f.use_committed_patch) {
             return Ok(());
         }
         let original_len = self.evidence.len();
@@ -115,7 +123,8 @@ impl Candidate {
             let mut next = crate::plan::FileSpan::new(&capture.path, frozen.len());
             // Multi-pass framing also consumes prompt bytes.
             if capture.repeated_suffix.is_some()
-                || range.len() <= capacity.saturating_sub(crate::plan::PASS_HEADER_BYTES)
+                || !capture.use_committed_patch
+                    && range.len() <= capacity.saturating_sub(crate::plan::PASS_HEADER_BYTES)
             {
                 // A decoded projection must remain bound to its archive. Asking
                 // Git for a second, raw-text diff here would expose gzip bytes.
@@ -546,12 +555,31 @@ impl Repository {
         &self,
         rel: &str,
     ) -> io::Result<Option<(std::fs::File, std::fs::Metadata)>> {
+        match self.working_source(rel)? {
+            WorkingSource::File(handle, meta) => Ok(Some((handle, meta))),
+            WorkingSource::Absent => Ok(None),
+            WorkingSource::Link(_) => Err(io::Error::other(
+                "source requires a regular working-tree file",
+            )),
+        }
+    }
+
+    fn working_source(&self, rel: &str) -> io::Result<WorkingSource> {
         let file = self.root.join(rel);
         match file.symlink_metadata() {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Ok(None);
+                return Ok(WorkingSource::Absent);
             }
             Err(e) => return Err(e),
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let parent = file
+                    .parent()
+                    .ok_or_else(|| io::Error::other("missing source parent"))?;
+                if parent.canonicalize()? != parent {
+                    return Err(io::Error::other("linked source ancestor"));
+                }
+                return std::fs::read_link(file).map(WorkingSource::Link);
+            }
             Ok(meta) if !meta.file_type().is_file() => {
                 return Err(io::Error::other(
                     "source snapshot requires regular working-tree files",
@@ -578,7 +606,7 @@ impl Repository {
         if !meta.is_file() {
             return Err(io::Error::other("source changed during capture"));
         }
-        Ok(Some((handle, meta)))
+        Ok(WorkingSource::File(handle, meta))
     }
 
     pub fn snapshot(&self, signal: &std::sync::atomic::AtomicUsize) -> io::Result<Vec<u8>> {
@@ -608,9 +636,21 @@ impl Repository {
             }
             state.update((raw.len() as u64).to_le_bytes());
             state.update(raw);
-            let Some((handle, meta)) = self.open_working_file(rel)? else {
-                state.update(b"absent");
-                continue;
+            let (handle, meta) = match self.working_source(rel)? {
+                WorkingSource::Absent => {
+                    state.update(b"absent");
+                    continue;
+                }
+                WorkingSource::Link(target) => {
+                    // Preserve the link spelling. A target's contents may be
+                    // outside the checkout and never belong to this snapshot.
+                    let bytes = target.as_os_str().as_encoded_bytes();
+                    state.update(b"link");
+                    state.update((bytes.len() as u64).to_le_bytes());
+                    state.update(bytes);
+                    continue;
+                }
+                WorkingSource::File(handle, meta) => (handle, meta),
             };
             #[cfg(unix)]
             {
@@ -748,7 +788,11 @@ impl Repository {
         args.push(&commit);
         let raw = self.read(&args, limit)?;
         let mut projection = compressed::Budget::default();
-        let mut binary_paths = None;
+        let mut stat = args.clone();
+        stat.splice(1..1, ["--no-textconv", "--no-ext-diff"]);
+        *stat.iter_mut().find(|arg| **arg == "--raw").unwrap() = "--numstat";
+        let binary_paths = compressed::binary_paths(&self.read(&stat, limit)?)?;
+        let mut committed_binary_paths = None;
         let records = if raw.is_empty() {
             &[][..]
         } else {
@@ -757,6 +801,7 @@ impl Repository {
         };
         let mut entries = records.split(|b| *b == 0).filter(|_| !records.is_empty());
         let mut paths = BTreeSet::new();
+        let mut omitted = 0;
         let mut evidence = Spool::new(&self.root)?;
         let mut files = Vec::new();
         while let Some(header) = entries.next() {
@@ -775,22 +820,29 @@ impl Repository {
             let [old, new, before, after, kind] = fields.as_slice() else {
                 return Err(io::Error::other("invalid raw change"));
             };
-            if ![old, new]
+            let regular = [old, new]
                 .into_iter()
-                .all(|m| matches!(*m, "000000" | "100644" | "100755"))
-                || !matches!(*kind, "A" | "D" | "M")
-                || !oid_ok(before)
-                || !oid_ok(after)
-            {
+                .all(|m| matches!(*m, "000000" | "100644" | "100755"));
+            if !crate::path_policy::canonical(path) || !oid_ok(before) || !oid_ok(after) {
+                return Err(io::Error::other("invalid raw change path or object"));
+            }
+            if crate::path_policy::sensitive(path, true, regular) {
+                if binary_paths.contains(path) && *kind != "D" {
+                    return Err(io::Error::other("cannot review a changed sensitive binary"));
+                }
+                omitted += 1;
+                continue;
+            }
+            if !regular || !matches!(*kind, "A" | "D" | "M") {
                 return Err(io::Error::other(
                     "native commit review supports regular text files only",
                 ));
             }
             let archive_kind = branch.as_ref().and_then(|_| compressed::kind(path));
             let table = branch.is_some() && tabular::path(path);
-            if !(admitted_path(path) || (table || archive_kind.is_some()) && safe_path(path)) {
+            if !table && archive_kind.is_none() && binary_paths.contains(path) {
                 return Err(io::Error::other(
-                    "candidate includes a path outside native text admission",
+                    "candidate includes an unsupported binary change",
                 ));
             }
             if !paths.insert(path.to_owned()) {
@@ -806,18 +858,16 @@ impl Repository {
                     files.push(span);
                     continue;
                 }
-                if binary_paths.is_none() {
-                    let mut stat = args.clone();
-                    stat.splice(1..1, ["--no-textconv", "--no-ext-diff"]);
-                    let flag = stat.iter_mut().find(|v| **v == "--raw").unwrap();
-                    *flag = "--numstat";
+                if committed_binary_paths.is_none() {
                     // Admission and rendered hunks must use the same committed
                     // attributes, including when the checkout changes its policy.
                     let attrs = format!("--attr-source={commit}");
-                    stat.insert(0, &attrs);
-                    binary_paths = Some(compressed::binary_paths(&self.read(&stat, limit)?)?);
+                    let mut pinned = stat.clone();
+                    pinned.insert(0, &attrs);
+                    committed_binary_paths =
+                        Some(compressed::binary_paths(&self.read(&pinned, limit)?)?);
                 }
-                let binary = binary_paths.as_ref().unwrap().contains(path);
+                let binary = committed_binary_paths.as_ref().unwrap().contains(path);
                 if table {
                     tabular::append(
                         self,
@@ -857,6 +907,7 @@ impl Repository {
                     continue;
                 }
             }
+            span.use_committed_patch = *old != "000000" && *new != "000000";
             evidence.append(&format!(
                 "\nfile {} mode {old} -> {new}\n",
                 serde_json::to_string(path)?
@@ -877,6 +928,7 @@ impl Repository {
             commit,
             parent,
             paths,
+            omitted: (omitted, 0),
             evidence,
             files,
             mixed: BTreeMap::new(),
@@ -965,43 +1017,6 @@ pub(crate) fn verify_object(kind: &str, bytes: &[u8], oid: &str) -> io::Result<(
     } else {
         Err(io::Error::other("Git object identity mismatch"))
     }
-}
-
-pub(crate) fn admitted_path(path: &str) -> bool {
-    // This initial lane only sends ordinary source/document paths. Refuse the
-    // whole candidate before inference when broader tracked-path policy is needed.
-    let name = path.to_ascii_lowercase();
-    let suffix = name.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("");
-    matches!(
-        suffix,
-        "js" | "mjs"
-            | "cjs"
-            | "jsx"
-            | "ts"
-            | "tsx"
-            | "rs"
-            | "go"
-            | "py"
-            | "rb"
-            | "java"
-            | "c"
-            | "h"
-            | "cpp"
-            | "hpp"
-            | "css"
-            | "html"
-            | "md"
-            | "txt"
-    ) && safe_path(path)
-}
-
-fn safe_path(path: &str) -> bool {
-    path.split('/').all(|p| {
-        !p.is_empty()
-            && !p.starts_with('.')
-            && p.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b" _-.".contains(&b))
-    }) && !credential_name(path)
 }
 
 pub(crate) fn credential_name(path: &str) -> bool {

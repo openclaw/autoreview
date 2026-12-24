@@ -156,7 +156,7 @@ fn native_commit_refuses_unsupported_input_before_launch() {
     git(&repo, &["init", "--template="]);
     let status = directory.path().join("status.json");
     for (name, body) in [
-        ("settings.secret.txt", "SECRET_FIXTURE"),
+        ("settings.secret.txt", "SECRET_FIXTURE\0"),
         ("binary.js", "\0\u{0001}"),
     ] {
         fs::write(repo.join(name), body).unwrap();
@@ -176,7 +176,7 @@ fn native_commit_refuses_unsupported_input_before_launch() {
         );
         assert!(!out.status.success());
         let err = String::from_utf8(out.stderr).unwrap();
-        assert!(err.contains("admission"), "{err}");
+        assert!(err.contains("binary"), "{err}");
         assert!(!err.contains("SECRET_FIXTURE"));
         assert!(!status.exists());
     }

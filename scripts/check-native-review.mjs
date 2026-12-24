@@ -1,6 +1,7 @@
 import { qualifyTabular, tabularReport } from "./fixtures/tabular-branch.mjs";
 import { qualifyUnborn } from "./fixtures/unborn-local.mjs";
 import { qualifyBranchIdentity } from "./fixtures/branch-identity.mjs";
+import { inspectOmission, qualifyOmittedText } from "./fixtures/omitted-text.mjs";
 import { qualifyFileLogin, loginEndpoints } from "./fixtures/codex-file-login.mjs";
 import { qualifyCompressed } from "./fixtures/compressed-branch.mjs";
 import { referenceRelease } from "./reference-release.mjs";
@@ -24,7 +25,8 @@ const tabularOnly=input[0]==="--tabular-smoke";
 const streamOnly=input[0]==="--stream-smoke";
 const unbornOnly=input[0]==="--unborn-smoke";
 const identityOnly=input[0]==="--identity-smoke";
-if (smoke || compressedOnly || loginOnly || tabularOnly || streamOnly || unbornOnly || identityOnly) input.shift();
+const omissionOnly=input[0]==="--omission-smoke";
+if (smoke || compressedOnly || loginOnly || tabularOnly || streamOnly || unbornOnly || identityOnly || omissionOnly) input.shift();
 const [nativeArg, vendorArg, gitArg, ...oracles] = input;
 const npmLauncher=nativeArg?.endsWith(".cjs");
 const releases = oracles.map(referenceRelease);
@@ -87,13 +89,14 @@ const server=createServer(async(req,res)=>{
     const multi = kind.startsWith("multi-");
     const final = multi && input.includes("final-source-sentinel");
     if (multi) observedPasses.push(final ? "other.js" : "discount.js");
-    const emptyLocal=kind==="unborn-explicit-empty";
+    const emptyLocal=kind==="unborn-explicit-empty" || kind==="omission-only";
     if (!emptyLocal && !final && kind !== "large-commit" && kind !== "compressed" && !kind.startsWith("tabular")) assert.ok(input.includes("return total >= 100;"), "review prompt omitted committed source");
     if (!emptyLocal && !final && kind!=="clean" && kind!=="large-commit" && kind!=="compressed" && !kind.startsWith("login-") && !kind.startsWith("tabular")) {assert.ok(input.includes("return total > 100;"),"review prompt omitted new source");delivered++;}
     if (kind==="mutation") writeFileSync(filename,"changed during review\n");
     let report=kind==="clean"?good:kind==="scope"?{...bad,findings:[{...finding,code_location:{file_path:"unchanged.js",line:1}}]}:bad;
     if (kind.startsWith("login-")) report=good;
-    if(emptyLocal) { assert.ok(input.includes("Zero selected changes") && input.includes("index") && input.includes("working tree")); report=good; }
+    if (kind.startsWith("omission-")) report=inspectOmission(kind,input,good,bad);
+    if(kind==="unborn-explicit-empty") { assert.ok(input.includes("Zero selected changes") && input.includes("index") && input.includes("working tree")); report=good; }
     if(kind.startsWith("mixed-unborn-")) changeUnborn();
     if (kind==="stream") report={...bad,overall_explanation:"visible key-redaction-check=fixture-end"};
     if (kind.startsWith("tabular")) report=tabularReport(kind,input,good,bad,finding);
@@ -241,6 +244,7 @@ try {
   const checkTabular = () => qualifyTabular({repo,runGit,review,jsonPath,oracles,releases,requests:()=>requests});
   const checkUnborn = () => qualifyUnborn({root,home,source,runGit,review,jsonPath,oracles,requests:()=>requests,bind:fn=>{changeUnborn=fn;}});
   const checkIdentity = () => qualifyBranchIdentity({root,home,runGit,review,oracles,releases,requests:()=>requests});
+  const checkOmissions = () => qualifyOmittedText({root,home,runGit,review,oracles,releases,requests:()=>requests});
   const stageArgs = (name) => {
     // The released sidecar deliberately refuses a world-writable ancestor.
     stageRoot ??= mkdtempSync(join(realpathSync(homedir()), ".autoreview-stage-qualification-"));
@@ -301,7 +305,7 @@ try {
     assert.ok(performance.now()-started<11_000,"unread operator stdout blocked child cleanup");
     checkStage(args,"engine_timeout");
   }
-  if (identityOnly) { await checkIdentity(); } else if (unbornOnly) { await checkUnborn(); } else if (streamOnly) {
+  if (omissionOnly) { await checkOmissions(); } else if (identityOnly) { await checkIdentity(); } else if (unbornOnly) { await checkUnborn(); } else if (streamOnly) {
     writeFileSync(filename,source.replace(">= 100","> 100"));runGit("commit","-qam","streaming defect");
     await checkStream();
     await checkRetryStage();
@@ -516,7 +520,7 @@ with m['capture_storage'](Path.cwd()) if 'capture_storage' in m else nullcontext
   await checkCompressed();
   await checkTabular();
   await checkUnborn();
-  if (releases.includes("v0.12.0")) await checkIdentity();
+  if (releases.includes("v0.12.0")) { await checkIdentity(); await checkOmissions(); }
   console.log(JSON.stringify({large_commit_comparison:true,multi_pass_staged:true,final_pass_missing:true,foreign_record_rejected:true,branch_merge_base:true,mixed_index:true,mixed_rejection:true,local_timeout:true,local_mutation:true,oracle_releases:releases,os:process.platform,arch:process.arch,vendor:basename(vendor),requests,clean_ms:cleanMs,findings_ms:findingsMs,clean_cli_maxrss_bytes:cleanRss,findings_cli_maxrss_bytes:findingsRss,
     clean:true,findings:"discount.js:3",scope:"incomplete",mutation:true,timeout:true,interrupt:true,python_on_path:false}));
   }}

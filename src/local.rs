@@ -1,5 +1,5 @@
 //! Capture local Git transitions separately so an index-only change remains reviewable.
-use crate::commit::{Candidate, Repository, admitted_path, oid_ok, verify_object};
+use crate::commit::{Candidate, Repository, oid_ok, verify_object};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -133,7 +133,7 @@ struct Change {
     patch: String,
 }
 
-fn changes(raw: &[u8]) -> io::Result<BTreeMap<String, Change>> {
+fn changes(raw: &[u8], omitted: &mut BTreeSet<String>) -> io::Result<BTreeMap<String, Change>> {
     let mut result = BTreeMap::new();
     if raw.is_empty() {
         return Ok(result);
@@ -157,11 +157,12 @@ fn changes(raw: &[u8]) -> io::Result<BTreeMap<String, Change>> {
             return Err(bad());
         };
         let path = fields.next().ok_or_else(bad)?;
-        if !admitted_path(path)
-            || ![old, new]
-                .into_iter()
-                .all(|m| matches!(*m, "100644" | "100755" | "000000"))
-            || !matches!(*kind, "A" | "D" | "M")
+        let regular = [old, new]
+            .into_iter()
+            .all(|m| matches!(*m, "100644" | "100755" | "000000"));
+        let sensitive = crate::path_policy::sensitive(path, true, regular);
+        if !crate::path_policy::canonical(path)
+            || !sensitive && (!regular || !matches!(*kind, "A" | "D" | "M"))
             || !oid_ok(before)
             || !oid_ok(after)
         {
@@ -171,6 +172,8 @@ fn changes(raw: &[u8]) -> io::Result<BTreeMap<String, Change>> {
         }
         queue.push((
             path,
+            sensitive,
+            *kind == "T",
             Change {
                 old_mode: old.to_string(),
                 new_mode: new.to_string(),
@@ -181,25 +184,33 @@ fn changes(raw: &[u8]) -> io::Result<BTreeMap<String, Change>> {
         ));
     }
     let mut offset = 0;
-    for (path, mut change) in queue {
+    for (path, sensitive, type_change, mut change) in queue {
         let stats: Vec<_> = fields.next().ok_or_else(bad)?.splitn(3, '\t').collect();
         if stats.len() != 3
             || stats[2] != path
-            || !stats[..2].iter().all(|n| n.parse::<u64>().is_ok())
+            || !(stats[..2].iter().all(|n| n.parse::<u64>().is_ok())
+                || sensitive && change.new_mode == "000000" && stats[..2] == ["-", "-"])
         {
             return Err(bad());
         }
-        let rest = &patch[offset..];
-        // Git prefixes every hunk line, so source text cannot synthesize these headers.
-        if !rest.starts_with(&format!("diff --git a/{path} b/{path}\n")) {
-            return Err(bad());
+        let start = offset;
+        // Raw -z and numstat bind the name and order. A type change emits a
+        // deletion and addition. Git prefixes hunk content, keeping headers distinct.
+        for _ in 0..if type_change { 2 } else { 1 } {
+            let rest = &patch[offset..];
+            if !rest.starts_with("diff --git ") {
+                return Err(bad());
+            }
+            offset += rest.find("\ndiff --git ").map_or(rest.len(), |i| i + 1);
         }
-        let len = rest.find("\ndiff --git ").map_or(rest.len(), |i| i + 1);
-        change.patch = rest[..len].to_owned();
-        if result.insert(path.to_owned(), change).is_some() {
-            return Err(bad());
+        if sensitive {
+            omitted.insert(path.to_owned());
+        } else {
+            change.patch = patch[start..offset].to_owned();
+            if result.insert(path.to_owned(), change).is_some() {
+                return Err(bad());
+            }
         }
-        offset += len;
     }
     if offset != patch.len() || fields.next().is_some() {
         return Err(bad());
@@ -407,7 +418,8 @@ pub fn capture(
 ) -> io::Result<Candidate> {
     let tmp = local_git(repo, &base, true)?;
     let dir = format!("--git-dir={}", tmp.path().display());
-    let diff = |extra: &[&str]| {
+    let mut omitted_tracked = BTreeSet::new();
+    let mut diff = |extra: &[&str]| {
         let mut args = vec![
             &dir[..],
             "--work-tree=.",
@@ -427,7 +439,7 @@ pub fn capture(
             "-z",
         ];
         args.extend_from_slice(extra);
-        changes(&repo.read(&args, limit)?)
+        changes(&repo.read(&args, limit)?, &mut omitted_tracked)
     };
     let unborn = base.starts_with("unborn:");
     let staged = if unborn {
@@ -437,10 +449,15 @@ pub fn capture(
     };
     let unstaged = diff(&[])?;
     let extra = repo.files(false, limit)?.paths;
-    let untracked: BTreeSet<_> = std::str::from_utf8(&extra)
+    let mut untracked: BTreeSet<_> = std::str::from_utf8(&extra)
         .map_err(io::Error::other)?
         .split_terminator('\0')
         .collect();
+    let untracked_count = untracked.len();
+    untracked.retain(|path| {
+        !crate::path_policy::sensitive(path, false, true) && !repo.root.join(path).is_symlink()
+    });
+    let omitted = (omitted_tracked.len(), untracked_count - untracked.len());
     let paths: BTreeSet<_> = staged
         .keys()
         .chain(unstaged.keys())
@@ -448,11 +465,11 @@ pub fn capture(
         .chain(untracked.iter().copied())
         .map(str::to_owned)
         .collect();
-    if paths.is_empty() && !explicit {
+    if paths.is_empty() && omitted == (0, 0) && !explicit {
         return Err(io::Error::other("no local changes to review"));
     }
     let mut evidence = crate::spool::Spool::new(&repo.root)?;
-    if paths.is_empty() {
+    if paths.is_empty() && omitted == (0, 0) {
         evidence.append(&format!("# Selected Local Scope\nbase: {base}\nZero selected changes: base, index and working tree agree; no untracked inputs.\n"))?;
     }
     let mut files = Vec::new();
@@ -462,12 +479,7 @@ pub fn capture(
         let a = staged.get(path);
         let b = unstaged.get(path);
         let new = untracked.contains(path.as_str());
-        if !admitted_path(path)
-            || (new
-                && path
-                    .split('/')
-                    .any(|part| part.eq_ignore_ascii_case("private")))
-        {
+        if !crate::path_policy::canonical(path) {
             return Err(io::Error::other("local path outside native admission"));
         }
         let mut working = None;
@@ -615,6 +627,7 @@ pub fn capture(
         commit: base,
         parent: None,
         paths,
+        omitted,
         evidence,
         files,
         mixed,

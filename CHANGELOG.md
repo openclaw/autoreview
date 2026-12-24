@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Branch, commit and local reviews omit sensitive text before inference. Ordinary tracked configuration and documented examples remain reviewable. Modified committed files send only their Git hunks.
+
 * Plain-text branch dry-runs print the v0.12.0 bundle identity for assignment manifests. The digest includes the operator's original base label, Git's diffstat and the full patch.
 
 * Local and automatic reviews work before the first commit. A staged-only defect stays attributable to the index, and creating or changing the unborn branch during review preserves the previous report.

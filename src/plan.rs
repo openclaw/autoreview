@@ -47,6 +47,7 @@ fn pass_header(index: usize, total: usize) -> String {
 #[derive(Clone)]
 pub struct FileSpan {
     pub path: String,
+    pub use_committed_patch: bool,
     pub repeated_suffix: Option<usize>,
     sections: Vec<(usize, &'static str, bool)>,
 }
@@ -54,6 +55,7 @@ impl FileSpan {
     pub fn new(path: &str, start: usize) -> Self {
         Self {
             path: path.into(),
+            use_committed_patch: false,
             repeated_suffix: None,
             sections: vec![(start, "file metadata", false)],
         }
@@ -440,6 +442,7 @@ mod tests {
             commit: "test".into(),
             parent: None,
             paths: BTreeSet::from([file.path.clone()]),
+            omitted: (0, 0),
             files: vec![file],
             evidence,
             mixed: BTreeMap::new(),

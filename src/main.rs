@@ -12,6 +12,7 @@ mod guest;
 mod handoff;
 mod local;
 mod openclaw;
+mod path_policy;
 mod plan;
 mod preflight;
 #[cfg(unix)]

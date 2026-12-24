@@ -24,7 +24,7 @@ autoreview --mode commit --commit HEAD --engine codex --max-priority P2 \
   --json-output ../review.json --status-output ../review-status.json
 ```
 
-Commit review captures the complete parent and commit versions of admitted regular UTF-8 text files, including root commits. Merges, missing history, protected paths and binary content are refused. `--dry-run` checks capture and Codex startup. Add `--codex-bin` to select an installed executable.
+Commit review verifies the Git blobs for regular UTF-8 text, including root commits. Modified files send Git hunks. Sensitive tracked text and sensitive untracked files are omitted before inference. A changed sensitive binary stops the review. Merges and missing history also stop capture. `--dry-run` checks capture and Codex startup. Add `--codex-bin` to select an installed executable.
 
 For a committed branch, run `autoreview --mode branch --base origin/main --engine codex`. Without an explicit base, the runner reads the current PR base through the installed GitHub CLI and uses `origin/main` when no PR base is available. It compares the merge base with HEAD. Omit `--mode` to review local changes first, then a clean feature branch. A clean main checkout reports that it has no review target. To review the index and working tree, run `autoreview --mode local --engine codex` (`uncommitted` is an alias). An optional local `--base REV` replaces HEAD as the staged comparison. Untracked regular text files are included. On a path changed in both layers, each finding must identify the exact frozen source and excerpt. An index finding is labeled `INDEX-only` even when the working copy fixes it.
 

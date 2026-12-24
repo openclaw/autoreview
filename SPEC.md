@@ -14,6 +14,8 @@ The native development CLI reviews regular-text commits, branches and mixed loca
 
 Branch reviews support the v0.12.0 `--escape-non-utf8` projection for regular CSV and TSV. A macOS ARM64 fixture reviewed a frozen invalid TSV row alongside a valid CSV, caught the seeded line 3, reviewed its deletion and refused a late NUL before contacting the provider. The original v0.9.1 helper lacks this option.
 
+The v0.12.0 path-policy fixture compares tracked regular, tracked nonregular and untracked roles. On macOS ARM64, genuine Codex received the same visible paths as the tagged helper for commit, branch and local changes. It received the omission marker without the protected paths or distant unchanged text. A sensitive binary addition stopped before a provider request.
+
 Local capture now verifies unborn symbolic HEAD separately from the selected comparison base. The installed Codex fixture caught a staged defect fixed only in the working file, matched the mixed record identity in both release oracles, and preserved the report across a branch switch and a first commit. A matching explicit base still made one real review request.
 
 The macOS ARM64 streaming fixture holds the provider response until the operator sees the real Codex turn start. The first-attempt stage fixture distinguishes a denied primary from its successful fallback, checks timeout and interruption, and rejects an authentication error before display. The stage JSON records local observations only. Windows streams progress and omits the POSIX sidecar.
