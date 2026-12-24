@@ -427,7 +427,7 @@ fn open_git_metadata(source: &Path) -> io::Result<fs::File> {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     // Keep the real directory open without delete sharing until the child is bound.
     // BACKUP_SEMANTICS permits opening a directory. OPEN_REPARSE_POINT opens the link itself.
-    let open = |path: &Path, flags| {
+    let open = |path: &Path, flags: u32| {
         let file = fs::OpenOptions::new()
             .read(true)
             .share_mode(3)
