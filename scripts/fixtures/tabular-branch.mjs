@@ -68,14 +68,14 @@ from pathlib import Path
 m=runpy.run_path(sys.argv[1])
 with m['capture_storage'](Path.cwd()):
     captured=m['branch_bundle'](Path.cwd(),sys.argv[2],escape_non_utf8=True)
-    print(m['materialize'](captured.text))`;
+    sys.stdout.buffer.write(m['materialize'](captured.text).encode('utf-8'))`;
     const patch = execFileSync(
       process.env.PYTHON || (process.platform === "win32" ? "python" : "python3"),
       ["-I", "-B", "-c", code, realpathSync(oracle), base],
       { cwd: repo, encoding: "utf8" },
     );
     for (const line of ["-" + oldRow.replaceAll("\\", "\\\\"), "+" + newRow, "+" + normalRow])
-      assert.ok(patch.includes(line));
+      assert.ok(patch.includes(line), "released UTF-8 patch is missing " + JSON.stringify(line));
   }
   writeFileSync(join(repo, ".gitattributes"), "*.TsV -diff\n");
   const accepted = await review("tabular", [...escape, "--expect-findings"], false, branch);
