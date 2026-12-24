@@ -1,0 +1,73 @@
+name: Windows WSL2 Gateway qualification
+on:
+  workflow_dispatch:
+    inputs:
+      qualification_run:
+        description: Successful native qualification run on main supplying the Linux x64 archive
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+  attestations: read
+
+jobs:
+  gateway:
+    if: github.repository == 'openclaw/autoreview' && github.ref == 'refs/heads/main'
+    runs-on: windows-2025
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: openclaw/openclaw
+          ref: 1353680d7a6bea6f5aa40b98a9c4dcd5da9e98de
+          sparse-checkout: extensions/autoreview
+          path: plugin-source
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: packages-ubuntu-24.04
+          path: qualified
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.qualification_run }}
+      - name: Verify the archive from native CI
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.qualification_run }}
+        run: |
+          set -euo pipefail
+          [[ "$RUN_ID" =~ ^[1-9][0-9]*$ ]]
+          revision=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" | jq -er --arg repo "$GITHUB_REPOSITORY" '
+            select(.head_repository.full_name==$repo and .head_branch=="main" and .event=="push"
+              and .path==".github/workflows/ci.yml" and .conclusion=="success") | .head_sha')
+          archive=(qualified/autoreview-*-linux-x64.tar.gz)
+          [[ ${#archive[@]} == 1 && -f "${archive[0]}" ]]
+          gh attestation verify "${archive[0]}" --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/ci.yml" --source-digest "$revision"
+          echo "QUALIFIED_REVISION=$revision" >> "$GITHUB_ENV"
+      - name: Exercise the installed Gateway in disposable WSL2
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $distro = "autoreview-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $disk = Join-Path $env:RUNNER_TEMP $distro
+          $rootfs = "$disk.tar.gz"
+          $url = 'https://cloud-images.ubuntu.com/wsl/releases/24.04/20240423/ubuntu-noble-wsl-amd64-wsl.rootfs.tar.gz'
+          Invoke-WebRequest -Uri $url -OutFile $rootfs
+          if ((Get-FileHash -Algorithm SHA256 $rootfs).Hash -ne '8251e27ffff381a4af5f41dcb94d867de3e0d9774a9241908ab34555d99315ea') {
+            throw 'Ubuntu WSL2 rootfs digest mismatch'
+          }
+          New-Item -ItemType Directory -Path $disk | Out-Null
+          wsl.exe --import $distro $disk $rootfs --version 2
+          try {
+            wsl.exe -d $distro -u root --cd "$env:GITHUB_WORKSPACE" --exec /bin/bash scripts/check-wsl-gateway.sh "$env:QUALIFIED_REVISION"
+          } finally {
+            wsl.exe --unregister $distro
+            Remove-Item -LiteralPath $rootfs
+          }

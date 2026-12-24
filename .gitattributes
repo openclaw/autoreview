@@ -1,2 +1,3 @@
 skills/autoreview/** text eol=lf
 Cargo.lock text eol=lf
+scripts/check-wsl-gateway.sh text eol=lf
