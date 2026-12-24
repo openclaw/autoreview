@@ -100,13 +100,13 @@ impl Bundle {
             .plain_branch_identity(repo, base_label, signal)?
             .ok_or_else(|| io::Error::other("review-batches cannot allocate a projected change"))?;
         let frozen = FrozenDiff::new(repo, head)?;
-        let stats = frozen.branch_diff(base, head, &["--numstat", "-z"], None, metadata)?;
+        let stats = frozen.tree_diff(Some(base), head, &["--numstat", "-z"], None, metadata)?;
         if !crate::commit::binary_paths(&stats)?.is_empty() {
             return Err(io::Error::other(
                 "review-batches cannot allocate a binary change",
             ));
         }
-        let records = frozen.branch_diff(base, head, &["--raw", "-z"], None, metadata)?;
+        let records = frozen.tree_diff(Some(base), head, &["--raw", "-z"], None, metadata)?;
         let raw = std::str::from_utf8(&records)
             .map_err(io::Error::other)?
             .strip_suffix('\0')
@@ -114,7 +114,7 @@ impl Bundle {
         let mut entries = raw.split('\0');
         let mut spool = Spool::new(&repo.root)?;
         spool.append(&format!("# Branch Diff\n\nbase: {base_label}\n\n"))?;
-        frozen.branch_diff(base, head, &["--stat"], None, |input| {
+        frozen.tree_diff(Some(base), head, &["--stat"], None, |input| {
             spool.append_text(TextKind::Evidence, input, |_| {})
         })?;
         spool.append("\n\n")?;
@@ -147,7 +147,7 @@ impl Bundle {
             // that literal path alone, then prove the complete reconstruction.
             let byte_offset = spool.len();
             let mut hash = Sha256::new();
-            let bytes = frozen.branch_diff(base, head, &["--patch"], Some(path), |input| {
+            let bytes = frozen.tree_diff(Some(base), head, &["--patch"], Some(path), |input| {
                 spool.append_text(TextKind::Evidence, input, |part| hash.update(part))
             })?;
             if bytes == 0 {

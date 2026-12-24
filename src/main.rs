@@ -7,6 +7,7 @@ mod destination;
 mod display;
 mod engine;
 mod evidence;
+mod gitlink;
 #[cfg(unix)]
 mod guest;
 #[cfg(unix)]

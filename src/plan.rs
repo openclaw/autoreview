@@ -449,6 +449,8 @@ mod tests {
         let mut evidence = crate::spool::Spool::from_file(tempfile::tempfile().unwrap());
         evidence.append(&text).unwrap();
         Candidate {
+            gitlink_manifest: None,
+            single_line_paths: Default::default(),
             images: Default::default(),
             commit: "test".into(),
             parent: None,

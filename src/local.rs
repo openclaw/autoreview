@@ -135,6 +135,58 @@ struct Change {
 }
 
 impl Change {
+    fn link(&self) -> bool {
+        self.old_mode == "160000" || self.new_mode == "160000"
+    }
+    fn pin_only(&self) -> bool {
+        self.link()
+            && [&self.old_mode, &self.new_mode]
+                .into_iter()
+                .all(|m| matches!(m.as_str(), "000000" | "160000"))
+    }
+    fn bind_working_pin(&mut self) -> io::Result<()> {
+        if self.new_mode != "160000" {
+            return Ok(());
+        }
+        let mut pins = self
+            .patch
+            .lines()
+            .filter_map(|line| line.strip_prefix("+Subproject commit "))
+            .filter(|p| oid_ok(p));
+        let pin = pins
+            .next()
+            .filter(|p| p.len() == self.after.len() && !p.bytes().all(|b| b == b'0'))
+            .ok_or_else(|| io::Error::other("missing working gitlink pin in captured patch"))?;
+        if pins.next().is_some() || !(self.after.bytes().all(|b| b == b'0') || self.after == pin) {
+            return Err(io::Error::other(
+                "working gitlink differs from the captured change",
+            ));
+        }
+        self.after = pin.to_owned();
+        Ok(())
+    }
+    fn append_pin(
+        &self,
+        path: &str,
+        label: &str,
+        mapping: Option<&crate::gitlink::Mappings>,
+        spool: &mut crate::spool::Spool,
+    ) -> io::Result<()> {
+        if self.link() {
+            let row = mapping
+                .ok_or_else(|| io::Error::other("missing gitlink mapping"))?
+                .row(
+                    path,
+                    (&self.old_mode, &self.before),
+                    (&self.new_mode, &self.after),
+                );
+            spool.append(&crate::gitlink::header(label))?;
+            spool.append("\n")?;
+            spool.append(&row)?;
+            spool.append("\n")?;
+        }
+        Ok(())
+    }
     fn deletion_identity(&self, spool: &mut crate::spool::Spool) -> io::Result<()> {
         if self.binary_deletion {
             spool.append(&format!(
@@ -173,9 +225,15 @@ fn changes(raw: &[u8], omitted: &mut BTreeSet<String>) -> io::Result<BTreeMap<St
         let regular = [old, new]
             .into_iter()
             .all(|m| matches!(*m, "100644" | "100755" | "000000"));
+        let link = (*old == "160000" || *new == "160000")
+            && [old, new]
+                .iter()
+                .all(|m| matches!(**m, "160000" | "100644" | "100755" | "000000"));
+        let supported = regular && matches!(*kind, "A" | "M" | "D")
+            || link && matches!(*kind, "A" | "M" | "D" | "T");
         let sensitive = crate::path_policy::sensitive(path, true, regular);
         if !crate::path_policy::canonical(path)
-            || !sensitive && (!regular || !matches!(*kind, "A" | "D" | "M"))
+            || !sensitive && !supported
             || !oid_ok(before)
             || !oid_ok(after)
         {
@@ -264,7 +322,11 @@ fn path_from_git(repo: &Repository, name: &str) -> io::Result<PathBuf> {
 
 // Git may run repository-configured clean filters even for ordinary working-tree
 // diffs. Read the index through a private Git directory with no executable drivers.
-fn local_git(repo: &Repository, base: &str, for_capture: bool) -> io::Result<TempDir> {
+fn local_git(
+    repo: &Repository,
+    base: &str,
+    for_capture: bool,
+) -> io::Result<(TempDir, Vec<String>)> {
     let temp = crate::spool::temp_root(&repo.root)?;
     let keys = repo.read(
         &["config", "--includes", "--name-only", "--null", "--list"],
@@ -376,7 +438,8 @@ fn local_git(repo: &Repository, base: &str, for_capture: bool) -> io::Result<Tem
         format!("{}\n", objects.replace(std::path::MAIN_SEPARATOR, "/")),
     )?;
     // Check the same private index the diff will consume. Masked entries can
-    // hide working edits, and gitlinks could recurse into another repository.
+    // hide working edits. Inspect indexed gitlinks through the separate nested
+    // state check, using the same copied index as the parent diff.
     let tracked = repo.read(
         &[&owned, "--work-tree=.", "ls-files", "-v", "--stage", "-z"],
         16_000_000,
@@ -384,13 +447,40 @@ fn local_git(repo: &Repository, base: &str, for_capture: bool) -> io::Result<Tem
     if tracked
         .split(|&b| b == 0)
         .filter(|e| !e.is_empty())
-        .any(|e| !e.starts_with(b"H 100644 ") && !e.starts_with(b"H 100755 "))
+        .any(|e| {
+            !e.starts_with(b"H 100644 ")
+                && !e.starts_with(b"H 100755 ")
+                && !e.starts_with(b"H 160000 ")
+        })
     {
         return Err(io::Error::other(
             "masked, unmerged or nonregular entry outside native local admission",
         ));
     }
-    Ok(git)
+    let links = crate::gitlink::index_paths(&tracked)?
+        .into_iter()
+        .map(|p| {
+            std::str::from_utf8(p)
+                .map(str::to_owned)
+                .map_err(io::Error::other)
+        })
+        .collect::<io::Result<_>>()?;
+    Ok((git, links))
+}
+
+fn dirty_link(repo: &Repository, rel: &str) -> io::Result<bool> {
+    if !crate::path_policy::canonical(rel) {
+        return Err(io::Error::other("invalid tracked gitlink path"));
+    }
+    let path = repo.root.join(rel);
+    match path.symlink_metadata() {
+        Ok(meta) if meta.is_dir() => repo
+            .nested_link(rel)?
+            .map_or(Ok(false), |nested| dirty(&nested)),
+        Ok(_) => Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 pub fn dirty(repo: &Repository) -> io::Result<bool> {
@@ -398,7 +488,7 @@ pub fn dirty(repo: &Repository) -> io::Result<bool> {
         return Ok(true);
     }
     let head = repo.head_state()?;
-    let tmp = local_git(repo, &head, false)?;
+    let (tmp, links) = local_git(repo, &head, false)?;
     let dir = format!("--git-dir={}", tmp.path().display());
     // Examine names without rendering patches or invoking checkout-configured
     // clean filters. Branch selection does not need local diff formatting.
@@ -410,7 +500,7 @@ pub fn dirty(repo: &Repository) -> io::Result<bool> {
             "--no-ext-diff",
             "--no-textconv",
             "--no-renames",
-            "--ignore-submodules=all",
+            "--ignore-submodules=dirty",
             "--name-only",
             "-z",
         ];
@@ -422,7 +512,15 @@ pub fn dirty(repo: &Repository) -> io::Result<bool> {
         }
         repo.read(&args, 16_000_000).map(|bytes| !bytes.is_empty())
     };
-    Ok(changed(true)? || changed(false)?)
+    if changed(true)? || changed(false)? {
+        return Ok(true);
+    }
+    for rel in links {
+        if dirty_link(repo, &rel)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn ascii_json(s: &str) -> String {
@@ -447,9 +545,22 @@ pub fn capture(
     explicit: bool,
     limit: usize,
 ) -> io::Result<Candidate> {
-    let tmp = local_git(repo, &base, true)?;
+    let (tmp, links) = local_git(repo, &base, true)?;
     let dir = format!("--git-dir={}", tmp.path().display());
     let mut omitted_tracked = BTreeSet::new();
+    // Inspect nested contents through their own private indexes. Parent Git
+    // captures only pointer transitions, so its diff never runs nested filters.
+    for rel in links {
+        if dirty_link(repo, &rel)? {
+            if crate::path_policy::sensitive(&rel, true, false) {
+                omitted_tracked.insert(rel);
+            } else {
+                return Err(io::Error::other(
+                    "uncommitted submodule contents are not bundled; commit them or use branch mode",
+                ));
+            }
+        }
+    }
     let mut diff = |extra: &[&str]| {
         let mut args = vec![
             &dir[..],
@@ -463,7 +574,7 @@ pub fn capture(
             "--no-color",
             "--no-abbrev",
             "--submodule=short",
-            "--ignore-submodules=none",
+            "--ignore-submodules=dirty",
             "--raw",
             "--numstat",
             "--patch",
@@ -478,7 +589,32 @@ pub fn capture(
     } else {
         diff(&["--cached", &base])?
     };
-    let unstaged = diff(&[])?;
+    let mut unstaged = diff(&[])?;
+    for c in unstaged.values_mut() {
+        c.bind_working_pin()?;
+    }
+    use crate::gitlink::{Mappings, Source};
+    let staged_pins = staged
+        .values()
+        .any(Change::link)
+        .then(|| {
+            Mappings::read(
+                repo,
+                if unborn {
+                    Source::Absent
+                } else {
+                    Source::Commit(&base)
+                },
+                Source::Index(&dir),
+            )
+        })
+        .transpose()?;
+    let working_pins = unstaged
+        .values()
+        .any(Change::link)
+        .then(|| Mappings::read(repo, Source::Index(&dir), Source::Working))
+        .transpose()?;
+
     let extra = repo.files(false, limit)?.paths;
     let mut untracked: BTreeSet<_> = std::str::from_utf8(&extra)
         .map_err(io::Error::other)?
@@ -505,11 +641,22 @@ pub fn capture(
     }
     let mut files = Vec::new();
     let mut mixed = BTreeMap::new();
+    let mut single_line_paths = BTreeSet::new();
     for path in &paths {
         let mut span = crate::plan::FileSpan::new(path, evidence.len());
         let a = staged.get(path);
         let b = unstaged.get(path);
         let new = untracked.contains(path.as_str());
+        if a.is_some_and(Change::pin_only) || b.is_some_and(Change::pin_only) {
+            single_line_paths.insert(path.clone());
+        }
+        if a.is_some_and(Change::link) && (new || b.is_some())
+            || b.is_some_and(Change::link) && a.is_some()
+        {
+            return Err(io::Error::other(
+                "mixed gitlink transitions have no line-attributable source versions",
+            ));
+        }
         if !crate::path_policy::canonical(path) {
             return Err(io::Error::other("local path outside native admission"));
         }
@@ -533,6 +680,7 @@ pub fn capture(
             span.section(evidence.len(), "staged diff", true);
             evidence.append("\n# Staged Diff\n")?;
             c.deletion_identity(&mut evidence)?;
+            c.append_pin(path, "base -> index", staged_pins.as_ref(), &mut evidence)?;
             evidence.append(&c.patch)?;
         }
         let untracked_section;
@@ -572,6 +720,12 @@ pub fn capture(
             evidence.append("\n# Unstaged Diff\n")?;
             if let Some(change) = b {
                 change.deletion_identity(&mut evidence)?;
+                change.append_pin(
+                    path,
+                    "index -> working_tree",
+                    working_pins.as_ref(),
+                    &mut evidence,
+                )?;
             }
             evidence.append(patch)?;
         }
@@ -669,6 +823,8 @@ pub fn capture(
         files.push(span);
     }
     Ok(Candidate {
+        gitlink_manifest: None,
+        single_line_paths,
         images: Default::default(),
         commit: base,
         parent: None,

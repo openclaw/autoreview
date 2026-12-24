@@ -925,7 +925,7 @@ pub fn run(args: &[String], signal: &AtomicUsize, output: &mut dyn io::Write) ->
             &candidate.mixed,
             &opt.threshold,
             records,
-            &candidate.images,
+            &candidate.single_line_paths,
         ) {
             Ok(report) => reports.push(report),
             Err(_) => {

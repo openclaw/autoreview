@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::ffi::OsString;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -92,9 +92,9 @@ impl<'a> FrozenDiff<'a> {
         Ok(view)
     }
 
-    pub(crate) fn branch_diff<T>(
+    pub(crate) fn tree_diff<T>(
         &self,
-        base: &str,
+        base: Option<&str>,
         head: &str,
         format: &[&str],
         path: Option<&str>,
@@ -116,7 +116,9 @@ impl<'a> FrozenDiff<'a> {
             "-r",
         ];
         args.extend_from_slice(format);
-        args.extend(["--end-of-options", base, head]);
+        args.push("--end-of-options");
+        args.extend(base);
+        args.push(head);
         if let Some(path) = path {
             args.extend(["--", path]);
         }
@@ -152,6 +154,8 @@ pub struct Candidate {
     pub evidence: Spool,
     pub files: Vec<crate::plan::FileSpan>,
     pub images: crate::images::Images,
+    pub gitlink_manifest: Option<Spool>,
+    pub single_line_paths: BTreeSet<String>,
     pub mixed: BTreeMap<String, crate::local::Record>,
 }
 
@@ -175,24 +179,33 @@ impl Candidate {
         let frozen = FrozenDiff::new(repo, &self.commit)?;
         let mut digest = Sha256::new();
         digest.update(format!("# Branch Diff\n\nbase: {base_label}\n\n"));
+        let feed = |hash: &mut Sha256, input: &mut dyn Read| -> io::Result<()> {
+            let mut block = [0_u8; 64 * 1024];
+            loop {
+                if signal.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+                    return Err(io::Error::other("branch identity capture interrupted"));
+                }
+                let n = input.read(&mut block)?;
+                if n == 0 {
+                    return Ok(());
+                }
+                hash.update(&block[..n]);
+            }
+        };
         // Hash Git's byte stream directly so large diffs need no second spool.
         for format in ["--stat", "--patch"] {
-            frozen.branch_diff(base, &self.commit, &[format], None, |mut input| {
-                let mut block = [0_u8; 64 * 1024];
-                loop {
-                    if signal.load(std::sync::atomic::Ordering::Relaxed) != 0 {
-                        return Err(io::Error::other("branch identity capture interrupted"));
-                    }
-                    let n = input.read(&mut block)?;
-                    if n == 0 {
-                        return Ok(());
-                    }
-                    digest.update(&block[..n]);
-                }
+            frozen.tree_diff(Some(base), &self.commit, &[format], None, |mut input| {
+                feed(&mut digest, &mut input)
             })?;
             if format == "--stat" {
                 digest.update(b"\n\n");
             }
+        }
+        if let Some(manifest) = &self.gitlink_manifest {
+            digest.update(b"\n\n");
+            let mut source = manifest.reader()?;
+            source.rewind()?;
+            feed(&mut digest, &mut source)?;
         }
         Ok(Some(
             serde_json::json!({"base":base, "head":self.commit, "bundle_sha256":hex::encode(digest.finalize())}),
@@ -621,6 +634,39 @@ impl Repository {
         Ok(WorkingSource::File(handle, meta))
     }
 
+    pub(crate) fn nested_link(&self, rel: &str) -> io::Result<Option<Self>> {
+        let root = self.root.join(rel);
+        if root.canonicalize()? != root {
+            return Err(io::Error::other("linked submodule directory"));
+        }
+        let control = root.join(".git");
+        let meta = match control.symlink_metadata() {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if !(meta.is_dir() || meta.is_file()) || control.canonicalize()? != control {
+            return Err(io::Error::other("invalid submodule Git control path"));
+        }
+        // Reuse the superproject's trusted executable and PATH. A nested
+        // core.worktree setting must not redirect capture beyond this path.
+        let nested = Self {
+            root,
+            git: self.git.clone(),
+            path: self.path.clone(),
+        };
+        let top = nested.read(&["rev-parse", "--show-toplevel"], 32768)?;
+        let top = std::str::from_utf8(&top)
+            .map_err(io::Error::other)?
+            .trim_end_matches(['\r', '\n']);
+        if Path::new(top).canonicalize()? != nested.root {
+            return Err(io::Error::other(
+                "submodule working tree differs from its tracked path",
+            ));
+        }
+        Ok(Some(nested))
+    }
+
     pub fn snapshot(&self, signal: &std::sync::atomic::AtomicUsize) -> io::Result<Vec<u8>> {
         let cancelled = || {
             if signal.load(std::sync::atomic::Ordering::Acquire) != 0 {
@@ -635,6 +681,7 @@ impl Repository {
         let index = self.read(&["ls-files", "--stage", "-z"], 16_000_000)?;
         state.update((index.len() as u64).to_le_bytes());
         state.update(&index);
+        let links = crate::gitlink::index_paths(&index)?;
         let files = self.files(true, 16_000_000)?;
         state.update(files.boundaries);
         for raw in files.paths.split(|b| *b == 0).filter(|v| !v.is_empty()) {
@@ -648,6 +695,21 @@ impl Repository {
             }
             state.update((raw.len() as u64).to_le_bytes());
             state.update(raw);
+            if links.contains(raw) {
+                let path = self.root.join(rel);
+                if let Ok(meta) = path.symlink_metadata() {
+                    if meta.is_dir() {
+                        state.update(b"gitlink-directory");
+                        if let Some(nested) = self.nested_link(rel)? {
+                            state.update(nested.snapshot(signal)?);
+                        } else {
+                            state.update(b"uninitialized");
+                            state.update(meta.len().to_le_bytes());
+                        }
+                        continue;
+                    }
+                }
+            }
             let (handle, meta) = match self.working_source(rel)? {
                 WorkingSource::Absent => {
                     state.update(b"absent");
@@ -824,6 +886,9 @@ impl Repository {
         let mut evidence = Spool::new(&self.root)?;
         let mut files = Vec::new();
         let mut images = crate::images::Images::default();
+        let mut links = None;
+        let mut gitlink_manifest = None;
+        let mut single_line_paths = BTreeSet::new();
         while let Some(header) = entries.next() {
             let fields: Vec<_> = std::str::from_utf8(header)
                 .map_err(io::Error::other)?
@@ -853,9 +918,15 @@ impl Repository {
                 omitted += 1;
                 continue;
             }
-            if !regular || !matches!(*kind, "A" | "D" | "M") {
+            let link = (*old == "160000" || *new == "160000")
+                && [old, new]
+                    .iter()
+                    .all(|m| matches!(**m, "000000" | "100644" | "100755" | "160000"));
+            if !(regular && matches!(*kind, "A" | "D" | "M")
+                || link && matches!(*kind, "A" | "D" | "M" | "T"))
+            {
                 return Err(io::Error::other(
-                    "native commit review supports regular text files only",
+                    "unsupported file mode or status in native commit review",
                 ));
             }
             let archive_kind = branch.as_ref().and_then(|_| compressed::kind(path));
@@ -872,6 +943,89 @@ impl Repository {
                 return Err(io::Error::other("duplicate change path"));
             }
             let mut span = crate::plan::FileSpan::new(path, evidence.len());
+            let check = || {
+                if branch.as_ref().is_some_and(|scope| {
+                    scope.signal.load(std::sync::atomic::Ordering::Relaxed) != 0
+                }) {
+                    return Err(io::Error::other("committed source capture interrupted"));
+                }
+                Ok(())
+            };
+            let append_patch = |out: &mut Spool| -> io::Result<()> {
+                let count = frozen.tree_diff(
+                    parent.as_deref(),
+                    &commit,
+                    &["--patch", "--text", "--unified=3", "--diff-algorithm=myers"],
+                    Some(path),
+                    |input| {
+                        out.append_text(
+                            TextKind::Evidence,
+                            CancelReader {
+                                inner: input,
+                                check: &check,
+                            },
+                            |_| {},
+                        )
+                    },
+                )?;
+                if count == 0 {
+                    return Err(io::Error::other("missing unified diff for changed file"));
+                }
+                Ok(())
+            };
+            if link {
+                if [old, new]
+                    .iter()
+                    .all(|m| matches!(**m, "000000" | "160000"))
+                {
+                    single_line_paths.insert(path.to_owned());
+                }
+                if binary_paths.contains(path) {
+                    return Err(io::Error::other("unsupported binary gitlink type change"));
+                }
+                for (mode, oid) in [(*old, *before), (*new, *after)] {
+                    if matches!(mode, "100644" | "100755") {
+                        let text = text_blob::classify_blob(self, oid, &check)?;
+                        if text.binary() || text.invalid {
+                            return Err(io::Error::other(
+                                "gitlink type change requires regular UTF-8 text",
+                            ));
+                        }
+                    }
+                }
+                let transition = if branch.is_some() {
+                    "merge-base -> HEAD"
+                } else {
+                    "parent -> commit"
+                };
+                let header = crate::gitlink::header(transition);
+                if links.is_none() {
+                    use crate::gitlink::{Mappings, Source};
+                    links = Some(Mappings::read(
+                        self,
+                        parent.as_deref().map_or(Source::Absent, Source::Commit),
+                        Source::Commit(&commit),
+                    )?);
+                    let mut manifest = Spool::new(&self.root)?;
+                    manifest.append(&header)?;
+                    gitlink_manifest = Some(manifest);
+                }
+                let row = links
+                    .as_ref()
+                    .unwrap()
+                    .row(path, (*old, *before), (*new, *after));
+                let manifest = gitlink_manifest.as_mut().unwrap();
+                manifest.append("\n")?;
+                manifest.append(&row)?;
+                evidence.append(&header)?;
+                evidence.append("\n")?;
+                evidence.append(&row)?;
+                evidence.append("\n")?;
+                span.section(evidence.len(), "committed gitlink diff", true);
+                append_patch(&mut evidence)?;
+                files.push(span);
+                continue;
+            }
             if let Some(branch) = branch.as_ref().filter(|_| table || archive_kind.is_some()) {
                 if archive_kind.is_some() && before == after && old != new {
                     evidence.append(&format!(
@@ -921,14 +1075,6 @@ impl Repository {
                     continue;
                 }
             }
-            let check = || {
-                if branch.as_ref().is_some_and(|scope| {
-                    scope.signal.load(std::sync::atomic::Ordering::Relaxed) != 0
-                }) {
-                    return Err(io::Error::other("committed source capture interrupted"));
-                }
-                Ok(())
-            };
             let image = branch
                 .as_ref()
                 .filter(|scope| *kind != "D" || scope.review_deleted_images)
@@ -960,6 +1106,7 @@ impl Repository {
             if binary {
                 if let Some((format, sizes)) = attachment {
                     images.capture(self, path, format, kind, sides, sizes)?;
+                    single_line_paths.insert(path.to_owned());
                     evidence.append(&format!("Binary image {} changed ({kind}, {old} {before} -> {new} {after}). See the attached image versions.\n", serde_json::to_string(path)?))?;
                     span.projected_binary = !binary_paths.contains(path);
                     files.push(span);
@@ -979,38 +1126,7 @@ impl Repository {
                 // Validate both complete Git objects above. Only their change
                 // hunks belong in the spool, even if the prompt could fit more.
                 span.section(evidence.len(), "committed diff", true);
-                let mut patch = vec![
-                    "diff-tree",
-                    "-r",
-                    "--root",
-                    "--no-commit-id",
-                    "--patch",
-                    "--text",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "--no-renames",
-                    "--no-color",
-                    "--unified=3",
-                    "--diff-algorithm=myers",
-                    "--submodule=short",
-                ];
-                if let Some(parent) = &parent {
-                    patch.push(parent);
-                }
-                patch.extend([&commit, "--", path]);
-                let count = frozen.stream(&patch, |input| {
-                    evidence.append_text(
-                        TextKind::Evidence,
-                        CancelReader {
-                            inner: input,
-                            check: &check,
-                        },
-                        |_| {},
-                    )
-                })?;
-                if count == 0 {
-                    return Err(io::Error::other("missing unified diff for changed file"));
-                }
+                append_patch(&mut evidence)?;
             }
             files.push(span);
         }
@@ -1022,6 +1138,8 @@ impl Repository {
             evidence,
             files,
             images,
+            gitlink_manifest,
+            single_line_paths,
             mixed: BTreeMap::new(),
         })
     }

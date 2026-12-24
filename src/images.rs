@@ -156,10 +156,6 @@ pub struct Images {
 }
 
 impl Images {
-    pub fn contains(&self, path: &str) -> bool {
-        self.items.iter().any(|item| item.path == path)
-    }
-
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }

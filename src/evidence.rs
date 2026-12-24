@@ -674,6 +674,8 @@ mod tests {
             source.append(&byte.repeat(90)).unwrap();
         }
         let candidate = Candidate {
+            gitlink_manifest: None,
+            single_line_paths: Default::default(),
             images: Default::default(),
             commit: "test".into(),
             parent: None,
@@ -740,6 +742,8 @@ mod tests {
         let mut spool = Spool::new(&repo.root).unwrap();
         spool.append(&"x".repeat(76000)).unwrap();
         let candidate = Candidate {
+            gitlink_manifest: None,
+            single_line_paths: Default::default(),
             images: Default::default(),
             commit: "test".into(),
             parent: None,

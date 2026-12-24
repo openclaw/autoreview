@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Commit, branch and local reviews now capture changed submodule pins and their selected URLs. Auto mode recognizes pin-only changes. Dirty submodule contents stop a local review before inference.
+
 * Local reviews now accept staged and unstaged binary deletions. A text replacement after staging the removal retains its independent source identity.
 
 * Branch reviews accept v1 allocation manifests. Each assignment binds its original Git hunks and selected committed context. Reports preserve per-assignment coverage, prompt identity and completion.
