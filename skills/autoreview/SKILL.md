@@ -5,6 +5,10 @@ description: "Run an independent, structured review of a Git commit, branch or l
 
 # Auto Review
 
+In an OpenClaw sandbox, call the session's `autoreview` tool with the requested scope. For example, to review HEAD, pass `{"mode":"commit","commit":"HEAD"}`. Supply a model override only when the operator requests one. The Gateway admits the reviewer under the caller's identity. Read the returned report and status. If the tool is unavailable, report that to the operator so they can enable the plugin and its sandbox tool policy. End the sandbox workflow here.
+
+## Standalone CLI
+
 Run the executable from this installed skill's `scripts` directory with the working directory set to the repository under review. On Windows use `scripts/autoreview.exe` or `scripts/autoreview.ps1`. Use the absolute path from the selected skill installation. Keep the selection outside the candidate repository.
 
 Choose the scope the operator requested:

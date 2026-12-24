@@ -160,7 +160,12 @@ try {
   const gitBin = join(root, "bin");
   mkdirSync(gitBin);
   symlinkSync("/usr/bin/git", join(gitBin, "git"));
+  // The legacy helper contract needs Python and Git. Exercise an image
+  // without an executable /bin/dd for both the released and upgraded plugin.
+  const unavailableDd = join(root, "unavailable-dd");
+  writeFileSync(unavailableDd, "", { mode: 0o444 });
   const mounts = [
+    [unavailableDd, "/bin/dd"],
     [guest, "/skills/native"],
     [wrong, "/skills/wrong"],
     [legacy, "/skills/legacy"],
@@ -196,6 +201,7 @@ try {
     "infinity",
   ]);
   started = true;
+  docker(["exec", name, "/bin/sh", "-eu", "-c", "test ! -x /bin/dd"]);
   docker([
     "exec",
     "-i",

@@ -13,6 +13,8 @@ autoreview skill verify --dir "$HOME/.agents/skills/autoreview-native"
 
 An export copies the executable, instructions, PowerShell entry point and build receipt together. Pass `--symlink` to register a directory link to a verified build under the sibling `.autoreview-versions` store. Keep that version while any selection points to it. Reinstalling Cargo or Brew leaves this skill bound to its original build. Verify using an independently selected binary from the same build. For an upgrade, export to a new versioned directory, verify it, then select it in the agent's skill configuration. Keep the prior directory selected until the new one verifies. Roll back by selecting the previous directory.
 
+For the OpenClaw plugin, install the guest build under the managed skill name `autoreview`. On a host with a different architecture, unpack the archive built for the guest and install its complete `skills/autoreview` directory in a protected skill root. The agent uses the Gateway-bound `autoreview` tool. The sandbox needs Git and the native executable for its own platform. [OpenClaw plugin setup](https://docs.openclaw.ai/tools/autoreview)
+
 ## Run a native Codex review
 
 From a working tree, run the development binary with an installed Codex CLI and an explicitly configured `CODEX_API_KEY`. To review the current commit and get machine-readable output, choose report paths outside the checkout.
