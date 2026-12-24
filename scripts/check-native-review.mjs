@@ -1,3 +1,4 @@
+import { referenceRelease } from "./reference-release.mjs";
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
@@ -9,7 +10,8 @@ import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { performance } from "node:perf_hooks";
 
-const [nativeArg, vendorArg, gitArg, oracleArg] = process.argv.slice(2);
+const [nativeArg, vendorArg, gitArg, ...oracles] = process.argv.slice(2);
+const releases = oracles.map(referenceRelease);
 assert.ok(nativeArg && vendorArg && gitArg, "expected native, Codex and Git binary paths");
 const gitPath=process.platform==="win32" && !existsSync(gitArg) ? gitArg+".exe" : gitArg;
 const native = realpathSync(nativeArg), vendor = realpathSync(vendorArg), git = realpathSync(gitPath);
@@ -176,9 +178,16 @@ try {
   assert.equal(indexReport.findings.length,1);assert.equal(accepted.confidence,0.6);
   assert.equal(accepted.priority,"P2");assert.equal(accepted.claim_variants[0].observations.length,2);
   assert.equal(indexReport.pass_reports[0].report.findings.length,2);
-  if (oracleArg) {
+  for (const oracleArg of oracles) {
     const reference=execFileSync(process.env.PYTHON || (win?"python":"python3"),
-      ["-I","-B","-c","import runpy,sys; from pathlib import Path; b=runpy.run_path(sys.argv[1])['local_bundle'](Path.cwd()); assert b.paths=={'discount.js'},b.paths; print(b.mixed[0].identity)",realpathSync(oracleArg)],{cwd:repo,encoding:"utf8",env:{...process.env,HOME:home,XDG_CONFIG_HOME:join(home,".config"),GIT_CONFIG_GLOBAL:join(home,".gitconfig")}}).trim();
+      ["-I","-B","-c",`import runpy,sys
+from pathlib import Path
+from contextlib import nullcontext
+m=runpy.run_path(sys.argv[1])
+with m['capture_storage'](Path.cwd()) if 'capture_storage' in m else nullcontext():
+    b=m['local_bundle'](Path.cwd())
+    assert b.paths=={'discount.js'},b.paths
+    print(b.mixed[0].identity)`,realpathSync(oracleArg)],{cwd:repo,encoding:"utf8",env:{...process.env,HOME:home,XDG_CONFIG_HOME:join(home,".config"),GIT_CONFIG_GLOBAL:join(home,".gitconfig")}}).trim();
     assert.equal(accepted.source_attribution.record_id,reference,"native mixed record differs from the pinned Python oracle");
   }
   run=await review("mixed-wrong",[],false,local);
@@ -224,7 +233,7 @@ try {
     assert.equal(aggregate.pass_reports[0].report.provider_report.findings.length,1);
     assert.deepEqual(aggregate.pass_reports[1].report.available_source_records,[]);
     assert.equal(aggregate.usage.attempts,2);
-    if (oracleArg) {
+    for (const oracleArg of oracles) {
       // Run the released merge function outside the Python-free operator PATH.
       const oracleMerge = [
         "import json,runpy,sys",
@@ -260,7 +269,7 @@ try {
   run=await review("large-commit",["--expect-findings","--max-prompt-bytes","1600","--max-review-passes","1"]);
   assert.equal(run.code,0,run.diagnostic);
   assert.equal(JSON.parse(readFileSync(jsonPath)).findings[0].code_location.line,253);
-  console.log(JSON.stringify({large_commit_comparison:true,multi_pass_staged:true,final_pass_missing:true,foreign_record_rejected:true,branch_merge_base:true,mixed_index:true,mixed_rejection:true,local_timeout:true,local_mutation:true,mixed_oracle:!!oracleArg,os:process.platform,arch:process.arch,vendor:basename(vendor),requests,clean_ms:cleanMs,findings_ms:findingsMs,clean_cli_maxrss_bytes:cleanRss,findings_cli_maxrss_bytes:findingsRss,
+  console.log(JSON.stringify({large_commit_comparison:true,multi_pass_staged:true,final_pass_missing:true,foreign_record_rejected:true,branch_merge_base:true,mixed_index:true,mixed_rejection:true,local_timeout:true,local_mutation:true,oracle_releases:releases,os:process.platform,arch:process.arch,vendor:basename(vendor),requests,clean_ms:cleanMs,findings_ms:findingsMs,clean_cli_maxrss_bytes:cleanRss,findings_cli_maxrss_bytes:findingsRss,
     clean:true,findings:"discount.js:3",scope:"incomplete",mutation:true,timeout:true,interrupt:true,python_on_path:false}));
 }finally {
   if(active && active.exitCode===null){active.kill("SIGINT");await once(active,"close").catch(()=>{});}

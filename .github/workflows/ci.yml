@@ -38,7 +38,7 @@ jobs:
         run: |
           bash scripts/check-capture-memory.sh target/release/autoreview
           node scripts/measure-capture.mjs target/release/autoreview
-      - name: Fetch pinned reference
+      - name: Fetch v0.9.1 reference
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: openclaw/agent-skills
@@ -48,13 +48,25 @@ jobs:
             skills/autoreview/scripts
             skills/autoreview/tests
           persist-credentials: false
-      - name: Compare observed behavior to v0.9.1
+      - name: Fetch v0.12.0 reference
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: openclaw/agent-skills
+          ref: f81a09ec6fc064dbdd8e3fd0da4f95efd0578857
+          path: target/qualification-current
+          sparse-checkout: |
+            skills/autoreview/scripts
+            skills/autoreview/tests
+          persist-credentials: false
+      - name: Compare capture and terminal behavior to both pinned releases
         shell: bash
         run: |
           native=target/release/autoreview
           if [[ "$RUNNER_OS" == Windows ]]; then native+=.exe; fi
-          node scripts/check-reference.mjs target/qualification-reference/skills/autoreview/scripts/autoreview "$native"
-          node scripts/check-terminal-parity.mjs target/qualification-reference "$native"
+          for ref in target/qualification-reference target/qualification-current; do
+            node scripts/check-reference.mjs "$ref/skills/autoreview/scripts/autoreview" "$native"
+            node scripts/check-terminal-parity.mjs "$ref" "$native"
+          done
       - name: Exercise installed Pi and Claude Code with loopback providers
         shell: bash
         run: |
@@ -120,10 +132,13 @@ jobs:
           [[ ${#archives[@]} == 1 && -f "${archives[0]}" ]]
           mkdir "$install_root/autoreview"
           tar -xzf "${archives[0]}" -C "$install_root/autoreview"
-          node scripts/check-native-review.mjs "$install_root/autoreview/${native##*/}" "$codex_bin" "$(command -v git)" "$helper"
+          node scripts/check-native-review.mjs "$install_root/autoreview/${native##*/}" "$codex_bin" "$(command -v git)" "$helper" target/qualification-current/skills/autoreview/scripts/autoreview
       - name: Compare full review outcomes with native POSIX response submission
         if: runner.os != 'Windows'
-        run: node scripts/check-handoff.mjs target/qualification-reference/skills/autoreview/scripts/autoreview target/release/autoreview
+        run: |
+          for ref in target/qualification-reference target/qualification-current; do
+            node scripts/check-handoff.mjs "$ref/skills/autoreview/scripts/autoreview" target/release/autoreview
+          done
       - name: Measure near-limit handoff RSS and elapsed time
         if: matrix.os == 'ubuntu-24.04'
         run: node scripts/measure-handoff.mjs target/release/autoreview

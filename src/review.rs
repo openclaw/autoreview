@@ -56,11 +56,22 @@ impl Options {
                 args.next()
                     .ok_or_else(|| io::Error::other(format!("missing value for {flag}")))
             };
+            let mut nonblank = || {
+                let raw = value()?;
+                if raw.trim().is_empty() {
+                    Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("{flag} expects a nonblank value"),
+                    ))
+                } else {
+                    Ok(raw)
+                }
+            };
             match flag {
                 "--mode" => mode = value()?,
                 "--engine" => engine = value()?.to_owned(),
-                "--commit" => opt.revision = Some(value()?.to_owned()),
-                "--base" => opt.base = Some(value()?.to_owned()),
+                "--commit" => opt.revision = Some(nonblank()?.to_owned()),
+                "--base" => opt.base = Some(nonblank()?.to_owned()),
                 "--model" => opt.model = value()?.to_owned(),
                 "--max-priority" => opt.threshold = value()?.to_owned(),
                 "--codex-bin" => opt.bin = value()?.into(),
@@ -70,8 +81,8 @@ impl Options {
                 "--max-review-passes" => requested_passes = Some(value()?),
 
                 "--max-prompt-bytes" => opt.budget = value()?.parse().map_err(io::Error::other)?,
-                "--json-output" => opt.json = Some(value()?.into()),
-                "--status-output" => opt.status = Some(value()?.into()),
+                "--json-output" => opt.json = Some(nonblank()?.into()),
+                "--status-output" => opt.status = Some(nonblank()?.into()),
                 "--expect-findings" => opt.expect = true,
                 "--dry-run" => opt.dry = true,
                 "--codex-no-fallback" | "--no-web-search" => (),

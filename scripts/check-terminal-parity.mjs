@@ -1,9 +1,12 @@
+import { referenceRelease } from "./reference-release.mjs";
 // Run the released suite against the native decode boundary. The released
 // run_reviewer still owns schema validation, source attribution and status.
 import {execFileSync} from "node:child_process";
 import {resolve} from "node:path";
 
 const [checkout, binary] = process.argv.slice(2).map(p => resolve(p));
+const release = referenceRelease(resolve(checkout, "skills/autoreview/scripts/autoreview"));
+console.log("Terminal parsing and authority comparison with", release);
 const python = process.env.PYTHON || (process.platform === "win32" ? "python" : "python3");
 const script = String.raw`
 import hashlib, importlib.util, json, os, pathlib, subprocess, sys, tempfile, unittest
@@ -11,7 +14,6 @@ root, binary = sys.argv[1:]
 sys.path.insert(0, root)
 from skills.autoreview.tests import test_terminal_report_authority as suite
 pinned = pathlib.Path(root, "skills/autoreview/scripts/autoreview")
-assert hashlib.sha256(pinned.read_bytes()).hexdigest() == "ec12a9767b33f5f1cf9172879626d1399c4b0e41ea6177a15c60980ac385ba47"
 load = suite.load_helper
 def with_native_decoder():
     module = load()

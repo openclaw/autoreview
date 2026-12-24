@@ -1,3 +1,4 @@
+import { referenceRelease } from "./reference-release.mjs";
 // Compatibility oracle: the released helper owns preparation and publication.
 // Swap just the response submitter and compare the two operator-visible outcomes.
 import assert from "node:assert/strict";
@@ -12,7 +13,7 @@ const [helper, binary] = process.argv.slice(2).map((p) => resolve(p));
 const python = process.env.PYTHON || "python3";
 const oracle = [python, "-I", "-B", helper];
 const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
-assert.equal(digest(readFileSync(helper)), "ec12a9767b33f5f1cf9172879626d1399c4b0e41ea6177a15c60980ac385ba47");
+console.log("Guest exchange comparison with", referenceRelease(helper));
 const root = mkdtempSync(join(tmpdir(), "autoreview-handoff-"));
 const repo = join(root, "repo");
 const env = Object.fromEntries(Object.entries(process.env).filter(([k]) =>

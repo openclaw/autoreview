@@ -1,8 +1,8 @@
+import { referenceRelease } from "./reference-release.mjs";
 // End-to-end migration fixture. The tagged helper still owns admission,
 // process isolation and verdict publication. Rust selects the terminal object.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { createServer as createTlsServer } from "node:https";
@@ -14,7 +14,7 @@ const {positionals, values} = parseArgs({allowPositionals: true, options: {
   "fixture-provider": {type: "boolean"}, bin: {type: "string"}, model: {type: "string"},
   stream: {type: "boolean"}, timeout: {type: "string", default: "120"},
 }});
-assert.equal(positionals.length, 3, "usage: node scripts/check-engine.mjs <v0.9.1-helper> <native-binary> <engine> [--bin PATH] [--fixture-provider]");
+assert.equal(positionals.length, 3, "usage: node scripts/check-engine.mjs <pinned-release-helper> <native-binary> <engine> [--bin PATH] [--fixture-provider]");
 const [helper, native] = positionals.slice(0, 2).map(p => resolve(p));
 const engine = positionals[2];
 assert.ok(["codex","claude","pi","openclaw","amp"].includes(engine));
@@ -22,8 +22,7 @@ const fixture = values["fixture-provider"] === true;
 assert.ok(!fixture || ["codex","claude","pi","openclaw"].includes(engine));
 const timeout = Number(values.timeout);
 assert.ok(Number.isSafeInteger(timeout) && timeout > 0);
-assert.equal(createHash("sha256").update(readFileSync(helper)).digest("hex"),
-  "ec12a9767b33f5f1cf9172879626d1399c4b0e41ea6177a15c60980ac385ba47");
+console.log("Engine comparison with", referenceRelease(helper));
 
 const report = {findings: [{title: "Include the discount threshold", body: "An order of exactly 100 must qualify.",
   priority: "P2", confidence: 1, category: "regression", code_location: {file_path: "discount.js", line: 3},
@@ -253,7 +252,7 @@ if sys.argv[sys.argv.index("--engine")+1] == "amp":
         expected = original_attestation(raw, workspace)
         result = subprocess.run([binary,"check-amp-stream","--workspace",str(workspace)],input=raw.encode(),capture_output=True)
         if result.returncode or json.loads(result.stdout) is not expected:
-            raise SystemExit("native Amp attestation disagreed with v0.9.1")
+            raise SystemExit("native Amp attestation disagreed with pinned release")
         return expected
     owner["attest_amp_stream"] = attest
     original_result = owner["amp_review_result"]
@@ -274,7 +273,7 @@ def decode(raw):
     result = subprocess.run([binary, "decode-result"], input=raw.encode("utf-8"), capture_output=True)
     expected = legacy(raw)
     if result.returncode or json.loads(result.stdout) != expected:
-        raise SystemExit("native terminal decoder disagreed with v0.9.1")
+        raise SystemExit("native terminal decoder disagreed with pinned release")
     pathlib.Path(marker).touch()
     return json.loads(result.stdout)
 owner["extract_json"] = decode
