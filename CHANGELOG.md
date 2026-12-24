@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-* Filenames that match an OpenSSH private key are sensitive when they use hyphens or one extra suffix, such as id-rsa, id-ed25519.pub, and id-ecdsa.txt. Prompt files and datasets with those names are refused. Commit review omits the tracked file and continues with the other changes.
+* Filenames that match an OpenSSH private key are sensitive when they use hyphens or one text suffix, such as id-rsa, id-ed25519.pub, id-ecdsa.txt, and .github/workflows/id-rsa.yml. Prompt files and datasets with those names are refused. Commit review omits the tracked file and continues with the other changes. PNG, JPEG, and WebP files stay eligible for branch image review. An ordinary workflow such as .github/workflows/secret-scan.yml stays reviewable. A v1 assignment that includes the omitted file stops and names the omission.
 
 * On POSIX, `--codex-route API_HOSTNAME` can select a unique configured endpoint with private bearer or command authentication. The host must match exactly and the configuration must be under trusted ownership.
 

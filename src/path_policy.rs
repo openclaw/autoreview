@@ -64,10 +64,14 @@ fn env_name(name: &str, tracked: bool, last: bool) -> bool {
 
 fn openssh_private_key(name: &str) -> bool {
     let without_pub = name.strip_suffix(".pub").unwrap_or(name);
-    let stem = without_pub
-        .rsplit_once('.')
-        .map(|(stem, _)| stem)
-        .unwrap_or(without_pub);
+    let (stem, ext) = match without_pub.rsplit_once('.') {
+        Some((stem, ext)) => (stem, Some(ext)),
+        None => (without_pub, None),
+    };
+    // Branch review still attaches a single-frame PNG, JPEG, or WebP.
+    if ext.is_some_and(|ext| matches!(ext, "png" | "jpg" | "jpeg" | "webp")) {
+        return false;
+    }
     let folded = stem.replace('-', "_");
     matches!(
         folded.as_str(),
@@ -281,6 +285,7 @@ pub fn sensitive(path: &str, tracked: bool, regular: bool) -> bool {
     if parts.len() == 3
         && parts[..2] == [".github", "workflows"]
         && (parts[2].ends_with(".yml") || parts[2].ends_with(".yaml"))
+        && !openssh_private_key(name)
     {
         return false;
     }
@@ -353,5 +358,17 @@ mod tests {
         }
         assert!(!sensitive("readme.txt", true, true));
         assert!(!sensitive("tokenizer.py", true, true));
+        for image in [
+            "id-rsa.png",
+            "id-ed25519.jpg",
+            "id_dsa.jpeg",
+            "id-ecdsa.webp",
+        ] {
+            assert!(!sensitive(image, true, true), "image {image}");
+        }
+        assert!(sensitive(".github/workflows/id-rsa.yml", true, true));
+        assert!(sensitive(".github/workflows/id-ed25519.yaml", false, true));
+        assert!(!sensitive(".github/workflows/secret-scan.yml", true, true));
+        assert!(!sensitive(".github/workflows/ci.yml", true, true));
     }
 }
