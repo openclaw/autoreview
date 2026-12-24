@@ -223,9 +223,39 @@ fn bounded(value: String, max: usize) -> String {
     out
 }
 
-pub fn finish(mut passes: Vec<(Value, bool)>, expect: bool, usage: &Value) -> (Value, u8) {
+fn missing_required(passes: &[(Value, bool)], required: &[String]) -> Vec<String> {
+    let mut missing: Vec<_> = required.iter().map(|s| (s, s.to_lowercase())).collect();
+    let mut window = String::new();
+    for finding in passes
+        .iter()
+        .flat_map(|(p, _)| p["findings"].as_array().unwrap())
+    {
+        let Some(max) = missing.iter().map(|(_, s)| s.len()).max() else {
+            break;
+        };
+        // Retain only the suffix that could match across the JSON row
+        // separator. The serialized text is ASCII, including Unicode escapes.
+        window.drain(..window.len().saturating_sub(max.saturating_sub(1)));
+        if !window.is_empty() {
+            window.push('\n');
+        }
+        let mut row = crate::wire::encode(finding);
+        row.make_ascii_lowercase();
+        window.push_str(std::str::from_utf8(&row).expect("ASCII JSON"));
+        missing.retain(|(_, s)| !window.contains(s.as_str()));
+    }
+    missing.into_iter().map(|(s, _)| s.clone()).collect()
+}
+
+pub fn finish(
+    mut passes: Vec<(Value, bool)>,
+    expect: bool,
+    required: &[String],
+    usage: &Value,
+) -> (Value, u8) {
     let total = passes.len();
-    let incomplete = passes.iter().any(|p| !p.1);
+    let missing = missing_required(&passes, required);
+    let incomplete = !missing.is_empty() || passes.iter().any(|p| !p.1);
     let mut report = if total == 1 && passes[0].0.get("available_source_records").is_none() {
         passes.pop().unwrap().0
     } else {
@@ -334,6 +364,9 @@ pub fn finish(mut passes: Vec<(Value, bool)>, expect: bool, usage: &Value) -> (V
     } else {
         "scoped-clean"
     };
+    if !missing.is_empty() {
+        report["missing_required_findings"] = json!(missing);
+    }
     report["review_status"] = json!(status);
     if !usage.is_null() {
         report["usage"] = usage.clone();
@@ -364,7 +397,7 @@ mod tests {
         duplicate["title"] = json!(" threshold  CHANGED ");
         duplicate["body"] = json!("Second observation");
         let second = pass(duplicate, 0.6);
-        let (result, exit) = finish(vec![(first, true), (second, true)], true, &Value::Null);
+        let (result, exit) = finish(vec![(first, true), (second, true)], true, &[], &Value::Null);
         assert_eq!(exit, 0);
         assert_eq!(result["findings"].as_array().unwrap().len(), 1);
         assert_eq!(
@@ -395,7 +428,7 @@ mod tests {
                 p,
                 &BTreeSet::new(),
             )
-            .map(|pass| finish(vec![pass], expect, &Value::Null))
+            .map(|pass| finish(vec![pass], expect, &[], &Value::Null))
         };
         let (report, exit) = check(&input, "P0", false).unwrap();
         assert_eq!(report["review_status"], "filtered");

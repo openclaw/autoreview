@@ -18,6 +18,7 @@ const root = mkdtempSync(join(tmpdir(), "autoreview-handoff-"));
 const repo = join(root, "repo");
 const env = Object.fromEntries(Object.entries(process.env).filter(([k]) =>
   ["PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "SYSTEMROOT"].includes(k)));
+env.HTTPS_PROXY = "http://fixture:synthetic-pass@proxy.invalid";
 const clean = { findings: [], overall_correctness: "patch is correct",
   overall_explanation: "The supplied change was reviewed.", overall_confidence: 1, review_completion: "complete" };
 const finding = { title: "Include the threshold itself", body: "A total of 100 should qualify.",
@@ -26,8 +27,14 @@ const finding = { title: "Include the threshold itself", body: "A total of 100 s
 const incorrect = { ...clean, findings: [finding], overall_correctness: "patch is incorrect" };
 const cases = [
   { name: "complete", code: 0, status: "scoped-clean", report: clean },
+  { name: "render-and-redact", code: 1, status: "findings", options: ["--max-priority","P2"],
+    report: {...incorrect, overall_confidence: 1.2e-7, findings:[{...finding,title:"Threshold\u202e",body:"orders\nqualify\twith synthetic-pass"}]} },
   { name: "filtered", code: 1, status: "filtered", report: incorrect },
   { name: "findings", code: 1, status: "findings", report: incorrect, options: ["--max-priority", "P2"] },
+  { name: "required-present", code: 0, status: "findings", report: incorrect,
+    options: ["--max-priority","P2","--expect-findings","--require-finding","THE THRESHOLD","--require-finding",'"file_path": "shipping.js"'] },
+  { name: "required-filtered", code: 2, status: "incomplete", report: incorrect,
+    options: ["--expect-findings","--require-finding","the threshold","--require-finding","another"] },
   { name: "incomplete", code: 2, status: "incomplete", report: { ...clean, review_completion: "incomplete" } },
   { name: "committed-context", code: 0, status: "scoped-clean", report: clean,
     options: ["--source-context", "policy.md", "--source-context-file", "policy.md"] },
@@ -43,7 +50,7 @@ async function review(base, scenario, producer, submitter, label) {
   const scope=scenario.auto ? [] : ["--mode","branch","--base",base];
   const child = spawn(producer[0], [...producer.slice(1), ...scope,
     "--engine", "openclaw", "--model", "fixture/reviewer", "--native-handoff", handoff,
-    "--json-output", reportPath, "--status-output", statusPath, ...(scenario.options ?? [])],
+    "--output", join(parent,"review.txt"), "--json-output", reportPath, "--status-output", statusPath, ...(scenario.options ?? [])],
     { cwd: repo, env:producer[0]===binary ? {...env,PATH:join(root,"native-bin")} : env, stdio: ["ignore", "pipe", "pipe"], timeout: 30000 });
   let diagnostic = "";
   for (const stream of [child.stdout, child.stderr]) {
@@ -95,8 +102,13 @@ async function review(base, scenario, producer, submitter, label) {
     assert.equal(status.report_produced, existsSync(reportPath));
     assert.equal(status.report_produced, scenario.status !== "reviewer_unavailable");
     const report = existsSync(reportPath) ? JSON.parse(readFileSync(reportPath)) : null;
-    assert.deepEqual(readdirSync(parent).sort(), report ? ["report.json", "status.json"] : ["status.json"]);
-    return { code, prompts, status, report };
+    assert.deepEqual(readdirSync(parent).sort(), report ? ["report.json", "review.txt", "status.json"] : ["status.json"]);
+    const human = report ? readFileSync(join(parent,"review.txt"),"utf8") : null;
+    if (scenario.name === "render-and-redact") {
+      assert.ok(!JSON.stringify(report).includes("synthetic-pass"));
+      assert.match(human,/\\u202e/); assert.match(human,/\\x09with \[REDACTED\]/);
+    }
+    return { code, prompts, status, report, human };
   } finally {
     if (child.exitCode === null && child.signalCode === null) child.kill();
     await closed;
@@ -140,6 +152,7 @@ try {
     assert.deepEqual(both,guest,scenario.name);
     assert.deepEqual(guest.status,legacy.status,scenario.name);
     assert.deepEqual(guest.report,legacy.report,scenario.name);
+    assert.equal(guest.human,legacy.human,scenario.name);
     console.log(`${scenario.name}: ${native.prompts.length} passes, status ${native.status.status}, exit ${native.code}`);
   }
 } finally {

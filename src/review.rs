@@ -23,11 +23,13 @@ struct Options {
     max_passes: usize,
     dry: bool,
     expect: bool,
+    required: Vec<String>,
     prompt: Vec<String>,
     prompt_files: Vec<String>,
     datasets: Vec<String>,
     contexts: Vec<String>,
     context_files: Vec<String>,
+    human: Option<PathBuf>,
     json: Option<PathBuf>,
     status: Option<PathBuf>,
 }
@@ -67,11 +69,13 @@ impl Options {
             max_passes: PASS_LIMIT,
             dry: false,
             expect: false,
+            required: vec![],
             prompt: vec![],
             prompt_files: vec![],
             datasets: vec![],
             contexts: vec![],
             context_files: vec![],
+            human: None,
             json: None,
             status: None,
         };
@@ -120,8 +124,10 @@ impl Options {
                 "--max-review-passes" => requested_passes = Some(value()?),
 
                 "--max-prompt-bytes" => opt.budget = value()?.parse().map_err(io::Error::other)?,
+                "--output" => opt.human = Some(nonblank()?.into()),
                 "--json-output" => opt.json = Some(nonblank()?.into()),
                 "--status-output" => opt.status = Some(nonblank()?.into()),
+                "--require-finding" => opt.required.push(nonblank()?.into()),
                 "--expect-findings" => opt.expect = true,
                 "--dry-run" => opt.dry = true,
                 "--codex-no-fallback" => (),
@@ -445,7 +451,12 @@ pub fn run(args: &[String], signal: &AtomicUsize, output: &mut dyn io::Write) ->
         let name = root
             .file_name()
             .ok_or_else(|| io::Error::other("invalid handoff name"))?;
-        for output in opt.json.iter().chain(opt.status.iter()) {
+        for output in opt
+            .json
+            .iter()
+            .chain(opt.status.iter())
+            .chain(opt.human.iter())
+        {
             let dest = std::path::absolute(output)?;
             if dest.starts_with(&root)
                 || (dest
@@ -466,6 +477,7 @@ pub fn run(args: &[String], signal: &AtomicUsize, output: &mut dyn io::Write) ->
     }
     let outputs = Outputs::prepare(
         &repo.root,
+        opt.human.as_deref(),
         opt.json.as_deref(),
         opt.status.as_deref(),
         !opt.dry,
@@ -710,36 +722,21 @@ pub fn run(args: &[String], signal: &AtomicUsize, output: &mut dyn io::Write) ->
             }
         }
     }
-    let (report, exit) = verdict::finish(reports, opt.expect, &usage);
+    let (mut report, exit) = verdict::finish(reports, opt.expect, &opt.required, &usage);
     runner.retire()?;
     if let Err(f) = check(&runner, &plan.evidence_hash, true) {
         return status.failed(f, Some(&usage));
     }
+    crate::display::Redactor::from_env()?.redact_report(&mut report);
     destination::write(status.outputs.json.as_deref(), &report)?;
-    let label = report["review_status"].as_str().unwrap();
-    status.write(label, exit, None, Some(&usage))?;
-    writeln!(output, "autoreview {label}")?;
-    for f in report["findings"].as_array().unwrap() {
-        // JSON quoting keeps untrusted control characters out of the terminal.
-        writeln!(
-            output,
-            "{} {} {}:{}{}\n{}",
-            f["priority"],
-            f["title"],
-            f["code_location"]["file_path"],
-            f["code_location"]["line"],
-            match f["source_attribution"]["target"].as_str() {
-                Some("index") => " [INDEX-only]",
-                Some("working_tree") => " [WORKING_TREE]",
-                _ => "",
-            },
-            f["body"]
-        )?;
-    }
-    writeln!(
-        output,
-        "overall: {}\n{}",
-        report["overall_correctness"], report["overall_explanation"]
+    destination::render(status.outputs.human.as_deref(), output, |out| {
+        crate::display::report(out, &report)
+    })?;
+    status.write(
+        report["review_status"].as_str().unwrap(),
+        exit,
+        None,
+        Some(&usage),
     )?;
     Ok(exit)
 }

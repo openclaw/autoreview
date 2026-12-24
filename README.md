@@ -36,6 +36,8 @@ The native runner uses a private temporary workspace, the public Codex API route
 
 Use `--prompt` for additional instructions and `--prompt-file instructions.md` for instructions kept in the checkout. Repeat either option as needed. Use `--dataset metrics.csv` for supplementary UTF-8 evidence. The reviewer receives literal instructions first, followed by prompt files in argument order. Larger datasets split into labeled byte ranges. Every evidence batch covers the complete change. A dataset grants no additional finding locations. For branch or commit reviews, use `--source-context PATH` for partitionable committed evidence or `--source-context-file PATH` to keep it intact on every pass. Both forms send the reviewed Git blob even if the checkout contains different text. Each pass verifies the blob and checks the checkout for changes. Findings remain scoped to the changes under review. If an evidence file changes during review, the prior report is preserved.
 
+Use `--output ../review.txt` to archive the human-readable verdict printed to stdout. Use `--require-finding TEXT` more than once to require multiple accepted findings or phrases. A missing phrase makes the review incomplete and returns exit 2, including when `--expect-findings` is set.
+
 ## Run Pi or Claude Code
 
 Use `--engine pi` with Pi 0.79.0 or newer, or `--engine claude` with Claude Code 2.1.169 or newer. Claude Fable requires 2.1.170. Select the binary with `--pi-bin` or `--claude-bin`. Both use the same native commit, branch and local capture and report paths as Codex.

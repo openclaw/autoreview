@@ -1,10 +1,11 @@
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Seek, Write};
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 
 pub struct Outputs {
     _locks: Vec<OutputLock>,
+    pub human: Option<PathBuf>,
     pub json: Option<PathBuf>,
     pub status: Option<PathBuf>,
 }
@@ -38,6 +39,7 @@ impl Drop for OutputLock {
 impl Outputs {
     pub fn prepare(
         repo: &Path,
+        human: Option<&Path>,
         json: Option<&Path>,
         status: Option<&Path>,
         live: bool,
@@ -77,27 +79,31 @@ impl Outputs {
             NamedTempFile::new_in(&parent)?.close()?;
             Ok(path)
         }
+        let human = human.map(|p| checked(p, repo)).transpose()?;
         let json = json.map(|p| checked(p, repo)).transpose()?;
         let status = status.map(|p| checked(p, repo)).transpose()?;
-        if let (Some(a), Some(b)) = (&json, &status) {
-            // Resolve aliases under the actual destination filesystem's name
-            // rules, even when both requested entries are currently absent.
-            let same_dir = same_file::is_same_file(a.parent().unwrap(), b.parent().unwrap())?;
-            let names_alias = if same_dir {
-                let probe = tempfile::tempdir_in(a.parent().unwrap())?;
-                fs::File::create_new(probe.path().join(a.file_name().unwrap()))?;
-                probe.path().join(b.file_name().unwrap()).try_exists()?
-            } else {
-                false
-            };
-            if names_alias || (a.exists() && b.exists() && same_file::is_same_file(a, b)?) {
-                return Err(io::Error::other(
-                    "report and status destinations must be distinct",
-                ));
+        let destinations: Vec<_> = [&json, &status, &human].into_iter().flatten().collect();
+        for (i, a) in destinations.iter().enumerate() {
+            for b in &destinations[i + 1..] {
+                // Resolve aliases under the actual destination filesystem's name
+                // rules, even when both requested entries are currently absent.
+                let same_dir = same_file::is_same_file(a.parent().unwrap(), b.parent().unwrap())?;
+                let names_alias = if same_dir {
+                    let probe = tempfile::tempdir_in(a.parent().unwrap())?;
+                    fs::File::create_new(probe.path().join(a.file_name().unwrap()))?;
+                    probe.path().join(b.file_name().unwrap()).try_exists()?
+                } else {
+                    false
+                };
+                if names_alias || (a.exists() && b.exists() && same_file::is_same_file(a, b)?) {
+                    return Err(io::Error::other(
+                        "review output destinations must be distinct",
+                    ));
+                }
             }
         }
         let mut locks = Vec::new();
-        for p in [&json, &status].into_iter().flatten().filter(|_| live) {
+        for p in destinations.into_iter().filter(|_| live) {
             // An open descriptor can outlive its directory entry. Validate
             // the name after locking so a retired inode never grants ownership.
             let mut lock_name = std::ffi::OsString::from(".");
@@ -142,6 +148,7 @@ impl Outputs {
         Ok(Self {
             json,
             status,
+            human,
             _locks: locks,
         })
     }
@@ -163,5 +170,27 @@ pub fn write(path: Option<&Path>, value: &serde_json::Value) -> io::Result<()> {
         f.flush()?;
         f.persist(path).map_err(|e| e.error)?;
     }
+    Ok(())
+}
+
+pub fn render(
+    path: Option<&Path>,
+    out: &mut dyn Write,
+    report: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+) -> io::Result<()> {
+    let Some(path) = path else {
+        return report(out);
+    };
+    let mut file = NamedTempFile::new_in(path.parent().unwrap())?;
+    // Render once. The terminal and the archived operator report receive
+    // identical text, including audit sections and control-character escapes.
+    {
+        let mut writer = io::BufWriter::new(file.as_file_mut());
+        report(&mut writer)?;
+        writer.flush()?;
+    }
+    file.as_file_mut().rewind()?;
+    io::copy(file.as_file_mut(), out)?;
+    file.persist(path).map_err(|e| e.error)?;
     Ok(())
 }

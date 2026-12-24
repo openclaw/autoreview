@@ -3,7 +3,7 @@ use rustix::fd::OwnedFd;
 use rustix::fs::{
     AtFlags, FlockOperation, Mode, OFlags, Stat, flock, fstat, open, openat, statat, unlinkat,
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::fs::{File, canonicalize};
 use std::io::{self, Write};
@@ -177,50 +177,15 @@ struct Request<'a> {
     timeout: Option<f64>,
 }
 
-// Keep the v1 transport's ASCII escaping and separator bytes. Its limit is
-// applied to the serialized envelope, even when the prompt fits by itself.
-struct WireFormat;
-impl serde_json::ser::Formatter for WireFormat {
-    fn write_string_fragment<W: ?Sized + Write>(
-        &mut self,
-        writer: &mut W,
-        fragment: &str,
-    ) -> io::Result<()> {
-        let mut remaining = fragment;
-        while let Some(i) = remaining.find(|c: char| c >= '\u{7f}') {
-            writer.write_all(&remaining.as_bytes()[..i])?;
-            let c = remaining[i..].chars().next().unwrap();
-            for unit in c.encode_utf16(&mut [0; 2]) {
-                write!(writer, "\\u{unit:04x}")?;
-            }
-            remaining = &remaining[i + c.len_utf8()..];
-        }
-        writer.write_all(remaining.as_bytes())
-    }
-    fn begin_object_key<W: ?Sized + Write>(
-        &mut self,
-        writer: &mut W,
-        first: bool,
-    ) -> io::Result<()> {
-        if first {
-            Ok(())
-        } else {
-            writer.write_all(b", ")
-        }
-    }
-    fn begin_object_value<W: ?Sized + Write>(&mut self, writer: &mut W) -> io::Result<()> {
-        writer.write_all(b": ")
-    }
-}
 impl Request<'_> {
     fn encode(&self, number: usize, prompt: &str) -> io::Result<(Vec<u8>, String)> {
         let digest = hex::encode(Sha256::digest(prompt.as_bytes()));
-        let mut encoded = Vec::new();
-        json!({"protocol":"autoreview-exec-v1","admitted_model":true,
+        let encoded = crate::wire::encode(
+            &json!({"protocol":"autoreview-exec-v1","admitted_model":true,
             "run_id":self.run_id,"pass":number,"passes":self.count,"prompt":prompt,
             "prompt_bytes":prompt.len(),"prompt_sha256":digest,"model":self.model,"thinking":self.thinking,
-            "engine_timeout_seconds":self.timeout,"timeout_owner":"host","max_result_bytes":RESULT_LIMIT})
-            .serialize(&mut serde_json::Serializer::with_formatter(&mut encoded, WireFormat))?;
+            "engine_timeout_seconds":self.timeout,"timeout_owner":"host","max_result_bytes":RESULT_LIMIT}),
+        );
         if encoded.len() as u64 > REQUEST_LIMIT {
             return Err(io::Error::other(format!(
                 "native handoff request {number}/{} exceeds {REQUEST_LIMIT} bytes; reduce --max-prompt-bytes",

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* `--output` archives the operator report, including filtered findings and incomplete provider observations. Repeated `--require-finding` arguments check accepted findings before merge and can make a review incomplete. Proxy credentials are redacted from the published report.
+
 * Native Amp reviews on Linux and macOS verify the CLI, isolated plugin inventory and MCP denial before exposing review content. Execution checks the private result, outer stream and observed exit code before publishing.
 
 * Branch and commit reviews can supply supplementary source from the frozen Git revision with `--source-context` or `--source-context-file`. The intact form repeats on every pass. Both check the checkout and Git blob before accepting a result.
