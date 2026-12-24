@@ -62,12 +62,25 @@ fn env_name(name: &str, tracked: bool, last: bool) -> bool {
         || name.starts_with(".env_")
 }
 
+fn openssh_private_key(name: &str) -> bool {
+    let without_pub = name.strip_suffix(".pub").unwrap_or(name);
+    let stem = without_pub
+        .rsplit_once('.')
+        .map(|(stem, _)| stem)
+        .unwrap_or(without_pub);
+    let folded = stem.replace('-', "_");
+    matches!(
+        folded.as_str(),
+        "id_rsa" | "id_dsa" | "id_ecdsa" | "id_ed25519"
+    )
+}
+
 fn sensitive_name(name: &str, tracked: bool) -> bool {
     if env_name(name, tracked, true) || matches!(name, ".netrc" | ".git-credentials") {
         return true;
     }
-    let key = name.strip_suffix(".pub").unwrap_or(name);
-    if matches!(key, "id_rsa" | "id_dsa" | "id_ecdsa" | "id_ed25519")
+    // OpenSSH uses id_rsa and id-ed25519, including a text suffix or .pub.
+    if openssh_private_key(name)
         || name
             .rsplit_once('.')
             .is_some_and(|(_, s)| matches!(s, "pem" | "p12" | "pfx" | "key"))
@@ -321,5 +334,24 @@ mod tests {
             );
             assert_eq!(sensitive(&path, false, true), untracked, "untracked {path}");
         }
+    }
+
+    #[test]
+    fn hyphenated_openssh_private_key_names_are_sensitive() {
+        for name in [
+            "id_rsa",
+            "id-rsa",
+            "id-rsa.pub",
+            "id_rsa.txt",
+            "ID-ECDSA.txt",
+            "notes/id-dsa.txt",
+            "keys/id-ed25519.md",
+            "id_ed25519.pub",
+        ] {
+            assert!(sensitive(name, true, true), "tracked {name}");
+            assert!(sensitive(name, false, true), "untracked {name}");
+        }
+        assert!(!sensitive("readme.txt", true, true));
+        assert!(!sensitive("tokenizer.py", true, true));
     }
 }

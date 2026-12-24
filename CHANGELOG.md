@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Filenames that match an OpenSSH private key are sensitive when they use hyphens or one extra suffix, such as id-rsa, id-ed25519.pub, and id-ecdsa.txt. Prompt files and datasets with those names are refused. Commit review omits the tracked file and continues with the other changes.
+
 * On POSIX, `--codex-route API_HOSTNAME` can select a unique configured endpoint with private bearer or command authentication. The host must match exactly and the configuration must be under trusted ownership.
 
 * Codex reviews can select a configured Responses provider with command authentication and a frozen model catalogue. The provider’s SSE idle interval and the absolute review timeout are enforced independently. Codex credential-store selection preserves the namespace of external keyring, auto and ephemeral logins.
