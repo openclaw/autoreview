@@ -114,6 +114,12 @@ The fixture tests all four combinations of request producer and response submitt
 
 To measure submitter RSS and elapsed time on Linux or macOS, run `node scripts/measure-handoff.mjs target/release/autoreview`. Pass two binaries to compare them on alternating runs. The benchmark submits a 3.9 MB request's 1.97 MB response and verifies every published byte.
 
+### Qualify the installed plugin with a Linux guest
+
+Run `node scripts/check-plugin-guest.mjs <npm-install> <OpenClaw tool.ts> <Linux-x64-skill> <incompatible-skill> <released-Python-skill> <local-Debian-SCM-image>` on a Docker host. The npm installation supplies the OpenClaw CLI and SDK. Use the plugin source under `extensions/autoreview/src` in its owning checkout, a verified Linux x64 skill archive, and a read-only incompatible skill such as a macOS binary. The local amd64 image needs Git, POSIX utilities and system Python for the legacy check. The native guest PATH contains only Git.
+
+The fixture commits the regression inside the disposable guest, exercises both skill transports through the plugin, and requires the installed host CLI to deliver the changed line to an isolated loopback provider. It also checks incompatible binaries, model denial, revocation before stdin delivery and guest cleanup. Model admission is supplied by the fixture. A running Gateway has its own admission and discovery checks.
+
 ## Qualify distribution packages
 
 On a development machine with Rust, Git, Node, npm and tar:
