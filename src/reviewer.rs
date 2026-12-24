@@ -163,6 +163,7 @@ pub struct Settings {
     pub thinking: String,
     pub fallback: String,
     pub codex_config: Vec<String>,
+    pub codex_route: Option<String>,
     pub stream: bool,
     pub stage_dir: Option<PathBuf>,
     pub claude_rules: Vec<String>,
@@ -293,18 +294,34 @@ impl<'a> Runner<'a> {
             Engine::Codex => external_profile(repo, "CODEX_HOME", ".codex", &["config.toml"])?,
             Engine::OpenClaw | Engine::Amp => None,
         };
-        let codex_provider = crate::codex_provider::selector(&settings.codex_config)?
-            .map(|id| {
-                let source = profile.as_deref().ok_or_else(|| {
-                    io::Error::other("selected Codex provider requires an external configuration")
-                })?;
-                let config = codex_login::read_config(repo, source)?;
-                let mut route =
-                    crate::codex_provider::Route::stage(repo, source, runtime.path(), id, &config)?;
+        let named = crate::codex_provider::selector(&settings.codex_config)?;
+        let codex_provider = if named.is_some() || settings.codex_route.is_some() {
+            let source = profile.as_deref().ok_or_else(|| {
+                io::Error::other("selected Codex provider requires an external configuration")
+            })?;
+            if settings.codex_route.is_some() {
+                crate::codex_hostname::trusted_config(repo, source)?;
+            }
+            let config = codex_login::read_config(repo, source)?;
+            let id = match &settings.codex_route {
+                Some(host) => crate::codex_hostname::provider(&config, host)?,
+                None => named.unwrap(),
+            };
+            let mut route = crate::codex_provider::Route::stage(
+                repo,
+                source,
+                runtime.path(),
+                id,
+                &config,
+                settings.codex_route.is_some(),
+            )?;
+            if settings.codex_route.is_none() {
                 route.flags.extend(codex_login::constraints(&config)?);
-                Ok::<_, io::Error>(route)
-            })
-            .transpose()?;
+            }
+            Some(route)
+        } else {
+            None
+        };
         let codex_login = if settings.engine == Engine::Codex && codex_provider.is_none() {
             profile
                 .as_deref()

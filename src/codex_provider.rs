@@ -49,6 +49,20 @@ pub fn selector(settings: &[String]) -> io::Result<Option<&str>> {
     Ok(selected)
 }
 
+pub fn check_hostname_overrides(settings: &[String]) -> io::Result<()> {
+    if selector(settings)?.is_some()
+        || settings.iter().any(|s| {
+            s.split_once('=')
+                .is_some_and(|(key, _)| CONTEXT.contains(&key))
+        })
+    {
+        return Err(invalid(
+            "hostname selection cannot be combined with provider or context overrides",
+        ));
+    }
+    Ok(())
+}
+
 fn endpoint(value: &str) -> io::Result<url::Url> {
     let bad =
         || invalid("provider base URL requires absolute HTTPS without userinfo, query or fragment");
@@ -80,7 +94,11 @@ fn endpoint(value: &str) -> io::Result<url::Url> {
 
 // Resolve every link in the external path, including intermediate spellings.
 // The final target alone cannot establish whether the candidate controls a hop.
-fn external(repo: &Repository, path: &Path, directory: bool) -> io::Result<PathBuf> {
+pub(crate) fn check_ancestry(
+    repo: &Repository,
+    path: &Path,
+    check: impl Fn(&fs::Metadata) -> io::Result<()>,
+) -> io::Result<PathBuf> {
     if !path.is_absolute() {
         return Err(invalid("route paths must resolve outside the candidate"));
     }
@@ -98,12 +116,19 @@ fn external(repo: &Repository, path: &Path, directory: bool) -> io::Result<PathB
             {
                 return Err(invalid("route path crosses the reviewed repository"));
             }
-            if ancestor.symlink_metadata()?.is_symlink() {
+            let info = ancestor.symlink_metadata()?;
+            check(&info)?;
+            if info.is_symlink() {
                 let target = ancestor.read_link()?;
                 pending.push(ancestor.parent().unwrap_or(ancestor).join(target));
             }
         }
     }
+    Ok(resolved)
+}
+
+fn external(repo: &Repository, path: &Path, directory: bool) -> io::Result<PathBuf> {
+    let resolved = check_ancestry(repo, path, |_| Ok(()))?;
     if if directory {
         !resolved.is_dir()
     } else {
@@ -176,8 +201,10 @@ impl Route {
         runtime: &Path,
         id: &str,
         config: &toml::Table,
+        by_host: bool,
     ) -> io::Result<Self> {
-        if config.get("model_provider").and_then(toml::Value::as_str) != Some(id)
+        if !identifier(id)
+            || (!by_host && config.get("model_provider").and_then(toml::Value::as_str) != Some(id))
             || matches!(
                 id,
                 "openai" | "ollama" | "lmstudio" | "amazon-bedrock" | "amazon-bedrock-runtime"
@@ -214,6 +241,11 @@ impl Route {
                 "supports_websockets" => v.is_bool(),
                 "stream_idle_timeout_ms" => v.as_integer().is_some_and(|n| n >= 0),
                 "auth" => continue,
+                "experimental_bearer_token" if by_host => continue,
+                "supports_standalone_web_search" if by_host => v.is_bool(),
+                "stream_max_retries" | "request_max_retries" if by_host => {
+                    v.as_integer().is_some_and(|n| n >= 0)
+                }
                 _ => false,
             };
             if !accepted {
@@ -221,68 +253,38 @@ impl Route {
             }
             flags.push(format!("{prefix}{key}={}", literal(v)?));
         }
-        let auth = p
-            .get("auth")
-            .and_then(toml::Value::as_table)
-            .ok_or_else(|| invalid("selected route requires command authentication"))?;
-        for (key, value) in auth {
-            match key.as_str() {
-                "command" | "cwd" if value.is_str() => (),
-                "args" if value.as_array().is_some_and(Vec::is_empty) => (),
-                "timeout_ms" | "refresh_interval_ms"
-                    if value
-                        .as_integer()
-                        .is_some_and(|n| n >= i64::from(key == "timeout_ms")) =>
-                {
-                    flags.push(format!("{prefix}auth.{key}={}", literal(value)?))
-                }
-                _ => return Err(invalid("unsupported provider authentication fields")),
+        if let Some(token) = p.get("experimental_bearer_token") {
+            let token = token
+                .as_str()
+                .ok_or_else(|| invalid("invalid provider bearer credential"))?;
+            let bare = token.trim_end_matches('=');
+            if !by_host
+                || p.contains_key("auth")
+                || bare.is_empty()
+                || !bare
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._~+/-".contains(&b))
+            {
+                return Err(invalid(
+                    "hostname route requires exactly one valid bearer or command authentication",
+                ));
             }
-        }
-        let command = auth
-            .get("command")
-            .and_then(toml::Value::as_str)
-            .ok_or_else(|| invalid("external authentication command is required"))?;
-        let command = external(repo, Path::new(command), false)?;
-        let cwd = match auth.get("cwd").and_then(toml::Value::as_str) {
-            Some(v) => path_setting(repo, source, v, true)?,
-            None => external(repo, source, true)?,
-        };
-        #[cfg(unix)]
-        let command = {
-            use std::os::unix::fs::PermissionsExt;
-            if command.metadata()?.permissions().mode() & 0o111 == 0 {
-                return Err(invalid("authentication command is not executable"));
-            }
-            let home = env::var_os("HOME")
-                .ok_or_else(|| invalid("missing external authentication home"))?;
-            let home = external(repo, Path::new(&home), true)?;
-            let quote = |p: &Path| -> io::Result<String> {
-                Ok(format!(
-                    "'{}'",
-                    p.to_str()
-                        .ok_or_else(|| invalid("non-UTF-8 auth path"))?
-                        .replace('\'', "'\\''")
-                ))
-            };
-            let wrapper = runtime.join("provider-auth");
-            private_file(
-                &wrapper,
-                format!(
-                    "#!/bin/sh\nexport HOME={}\nexec {}\n",
-                    quote(&home)?,
-                    quote(&command)?
-                )
-                .as_bytes(),
-                true,
-            )?;
-            wrapper
-        };
-        for (k, path) in [("command", &command), ("cwd", &cwd)] {
-            let path = path
-                .to_str()
-                .ok_or_else(|| invalid("non-UTF-8 auth path"))?;
-            flags.push(format!("{prefix}auth.{k}={}", serde_json::to_string(path)?));
+            // The model's read scope excludes the runtime directory. Only the
+            // provider auth process can read this private file. Keep the bearer
+            // out of configuration overrides, command arguments and child env.
+            let token_path = runtime.join("route-token");
+            private_file(&token_path, token.as_bytes(), false)?;
+            flags.push(format!("{prefix}auth.command=\"/bin/cat\""));
+            flags.push(format!(
+                "{prefix}auth.args={}",
+                serde_json::to_string(&[token_path])?
+            ));
+            flags.push(format!(
+                "{prefix}auth.cwd={}",
+                serde_json::to_string(runtime)?
+            ));
+        } else {
+            command_auth(repo, source, runtime, p, &prefix, &mut flags)?;
         }
         if let Some(catalogue) = config.get("model_catalog_json") {
             let value = catalogue
@@ -304,6 +306,88 @@ impl Route {
                 serde_json::to_string(&snapshot)?
             ));
         }
+        if p.get("experimental_bearer_token")
+            .and_then(toml::Value::as_str)
+            .is_some_and(|t| flags.iter().any(|s| s.contains(t)))
+        {
+            return Err(invalid("bearer overlaps public route settings"));
+        }
         Ok(Self { flags })
     }
+}
+
+fn command_auth(
+    repo: &Repository,
+    source: &Path,
+    runtime: &Path,
+    p: &toml::Table,
+    prefix: &str,
+    flags: &mut Vec<String>,
+) -> io::Result<()> {
+    #[cfg(windows)]
+    let _ = runtime;
+    let auth = p
+        .get("auth")
+        .and_then(toml::Value::as_table)
+        .ok_or_else(|| invalid("selected route requires command authentication"))?;
+    for (key, value) in auth {
+        match key.as_str() {
+            "command" | "cwd" if value.is_str() => (),
+            "args" if value.as_array().is_some_and(Vec::is_empty) => (),
+            "timeout_ms" | "refresh_interval_ms"
+                if value
+                    .as_integer()
+                    .is_some_and(|n| n >= i64::from(key == "timeout_ms")) =>
+            {
+                flags.push(format!("{prefix}auth.{key}={}", literal(value)?))
+            }
+            _ => return Err(invalid("unsupported provider authentication fields")),
+        }
+    }
+    let command = auth
+        .get("command")
+        .and_then(toml::Value::as_str)
+        .ok_or_else(|| invalid("external authentication command is required"))?;
+    let command = external(repo, Path::new(command), false)?;
+    let cwd = match auth.get("cwd").and_then(toml::Value::as_str) {
+        Some(v) => path_setting(repo, source, v, true)?,
+        None => external(repo, source, true)?,
+    };
+    #[cfg(unix)]
+    let command = {
+        use std::os::unix::fs::PermissionsExt;
+        if command.metadata()?.permissions().mode() & 0o111 == 0 {
+            return Err(invalid("authentication command is not executable"));
+        }
+        let home =
+            env::var_os("HOME").ok_or_else(|| invalid("missing external authentication home"))?;
+        let home = external(repo, Path::new(&home), true)?;
+        let quote = |p: &Path| -> io::Result<String> {
+            Ok(format!(
+                "'{}'",
+                p.to_str()
+                    .ok_or_else(|| invalid("non-UTF-8 auth path"))?
+                    .replace('\'', "'\\''")
+            ))
+        };
+        let wrapper = runtime.join("provider-auth");
+        private_file(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nexport HOME={}\nexec {}\n",
+                quote(&home)?,
+                quote(&command)?
+            )
+            .as_bytes(),
+            true,
+        )?;
+        wrapper
+    };
+    for (k, path) in [("command", &command), ("cwd", &cwd)] {
+        let path = path
+            .to_str()
+            .ok_or_else(|| invalid("non-UTF-8 auth path"))?;
+        flags.push(format!("{prefix}auth.{k}={}", serde_json::to_string(path)?));
+    }
+    Ok(())
 }

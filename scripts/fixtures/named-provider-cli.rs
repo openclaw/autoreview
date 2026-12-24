@@ -16,6 +16,69 @@ fn record(name: &str) {
     .unwrap();
 }
 
+#[cfg(unix)]
+fn verify_private_bearer(args: &[String], root: &Path) {
+    use std::os::unix::fs::MetadataExt;
+    let workspace = fs::canonicalize(env::current_dir().unwrap()).unwrap();
+    let runtime = workspace.parent().unwrap();
+    assert!(runtime.starts_with(root.join("temp")));
+    assert_eq!(fs::metadata(runtime).unwrap().mode() & 0o077, 0);
+    assert_eq!(workspace.read_dir().unwrap().count(), 0);
+    let token = env!("ROUTE_TEST_BEARER");
+    let files: Vec<_> = runtime
+        .read_dir()
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            p.symlink_metadata()
+                .is_ok_and(|s| s.is_file() && s.len() <= 128)
+        })
+        .filter(|p| fs::read_to_string(p).is_ok_and(|s| s.trim_end() == token))
+        .collect();
+    assert_eq!(
+        files.len(),
+        1,
+        "expected one private bearer file in the fixture runtime"
+    );
+    let private = &files[0];
+    let stat = private.metadata().unwrap();
+    assert_eq!(stat.mode() & 0o077, 0);
+    assert_eq!(stat.nlink(), 1);
+    assert_eq!(stat.uid(), workspace.metadata().unwrap().uid());
+    let public = workspace.join("public-probe");
+    fs::write(&public, "fixture\n").unwrap();
+    let mut sandbox = Command::new(env!("ROUTE_TEST_CODEX"));
+    sandbox
+        .args([
+            "sandbox",
+            "--include-managed-config",
+            "--permission-profile",
+            "autoreview",
+            "-C",
+        ])
+        .arg(&workspace);
+    for pair in args.windows(2) {
+        if pair[0] == "-c"
+            && (pair[1].starts_with("permissions.autoreview.")
+                || pair[1].starts_with("default_permissions="))
+        {
+            sandbox.args(pair);
+        }
+    }
+    // The first open proves this is a functioning read-capable model sandbox.
+    // The private fixture must fail to open there, even with its exact path.
+    let observed = sandbox.args(["--","/bin/sh","-c",
+        "IFS= read -r value < \"$1\" && [ \"$value\" = fixture ] || exit 2; if ( : < \"$2\" ) 2>/dev/null; then exit 3; fi",
+        "autoreview-probe"]).arg(&public).arg(private).output().unwrap();
+    fs::remove_file(public).unwrap();
+    assert!(
+        observed.status.success(),
+        "sandbox bearer-read check exited {:?}",
+        observed.status.code()
+    );
+    record("private-bearer");
+}
+
 fn main() {
     let root = Path::new(env!("ROUTE_TEST_ROOT"));
     let home = root.join("operator");
@@ -66,13 +129,24 @@ fn main() {
         let staged = fs::read_to_string(profile.join("config.toml")).unwrap_or_default();
         let projection = format!("{}\n{staged}", args.join("\n"));
         assert!(projection.contains(env!("ROUTE_TEST_URL")));
-        assert!(projection.contains("fixture_route"));
+        let hostname = env!("ROUTE_TEST_MODE") == "--hostname-only";
+        assert!(projection.contains(if hostname {
+            "hostname_target"
+        } else {
+            "fixture_route"
+        }));
         for secret in [
             "unselected-provider-marker",
             "unselected-auth-marker",
             "fixture-command-token",
+            env!("ROUTE_TEST_BEARER"),
         ] {
             assert!(!projection.contains(secret));
+            assert!(!env::vars_os().any(|(_, v)| v.to_string_lossy().contains(secret)));
+        }
+        #[cfg(unix)]
+        if hostname {
+            verify_private_bearer(&args, root);
         }
         // Change the operator's route after AutoReview starts Codex. Only the
         // frozen projection should determine where this turn sends its source.

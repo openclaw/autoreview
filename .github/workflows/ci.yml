@@ -195,6 +195,7 @@ jobs:
           mkdir "$install_root/autoreview"
           tar -xzf "${archives[0]}" -C "$install_root/autoreview"
           node scripts/check-codex-provider.mjs "$install_root/autoreview/${native##*/}" "$codex_bin" "$(command -v git)"
+          node scripts/check-codex-provider.mjs "$install_root/autoreview/${native##*/}" "$codex_bin" "$(command -v git)" --hostname-only
           node scripts/check-native-review.mjs "$install_root/autoreview/${native##*/}" "$codex_bin" "$(command -v git)" "$helper" target/qualification-current/skills/autoreview/scripts/autoreview
       - name: Compare native and released POSIX guest review outcomes
         if: runner.os != 'Windows'

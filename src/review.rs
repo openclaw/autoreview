@@ -68,6 +68,7 @@ impl Options {
                 thinking: String::new(),
                 fallback: String::new(),
                 codex_config: Vec::new(),
+                codex_route: None,
                 stream: false,
                 stage_dir: None,
                 claude_rules: vec![],
@@ -154,6 +155,12 @@ impl Options {
                 "--escape-non-utf8" => opt.escape_non_utf8 = true,
                 "--codex-no-fallback" => no_codex_fallback = true,
                 "--codex-speed" => speed = Some(nonblank()?.to_owned()),
+                "--codex-route" => {
+                    let host = crate::codex_hostname::normalize(value()?)?;
+                    if opt.settings.codex_route.replace(host).is_some() {
+                        return Err(io::Error::other("select exactly one Codex API hostname"));
+                    }
+                }
                 "--codex-config" => codex_config.push(nonblank()?.to_owned()),
                 _ => {
                     return Err(io::Error::other(format!(
@@ -282,7 +289,14 @@ impl Options {
             });
             opt.settings.codex_config =
                 crate::codex::tuning(&codex_config, speed.as_deref(), &opt.settings.model)?;
-        } else if speed.is_some() || no_codex_fallback || !codex_config.is_empty() {
+            if opt.settings.codex_route.is_some() {
+                crate::codex_provider::check_hostname_overrides(&opt.settings.codex_config)?;
+            }
+        } else if speed.is_some()
+            || no_codex_fallback
+            || !codex_config.is_empty()
+            || opt.settings.codex_route.is_some()
+        {
             return Err(io::Error::other(
                 "Codex speed and fallback controls require --engine codex",
             ));

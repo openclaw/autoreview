@@ -3,6 +3,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import {
   copyFileSync,
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -18,15 +19,17 @@ import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const args = process.argv.slice(2);
-assert.equal(
-  args.length,
-  3,
-  "usage: node scripts/check-codex-provider.mjs <native> <installed Codex 0.179.0> <git>",
+assert.ok(
+  args.length === 3 || args.length === 4,
+  "usage: node scripts/check-codex-provider.mjs <native> <installed Codex 0.179.0> <git> [--named-only|--hostname-only]",
 );
+const mode = args[3] ?? "--named-only";
+assert.ok(["--named-only", "--hostname-only"].includes(mode));
+const hostnameOnly = mode === "--hostname-only";
 const windows = process.platform === "win32";
-const [native, vendor, git] = args.map((p) =>
-  realpathSync(windows && !existsSync(p) ? p + ".exe" : p),
-);
+const [native, vendor, git] = args
+  .slice(0, 3)
+  .map((p) => realpathSync(windows && !existsSync(p) ? p + ".exe" : p));
 const root = realpathSync(mkdtempSync(join(tmpdir(), "autoreview-named-provider-")));
 const home = join(root, "operator"),
   profile = join(home, ".codex"),
@@ -43,6 +46,7 @@ const content = Array.from(
   (_, i) => "named-route-source-" + String(i).padStart(2, "0"),
 );
 const secret = "fixture-command-token";
+const hostnameToken = "hostFixture123";
 const finding = {
   title: "Restore inclusive discount",
   body: "A total of 100 qualifies.",
@@ -137,8 +141,8 @@ async function startProvider() {
           return;
         }
         assert.ok(
-          req.headers.authorization === "Bearer " + secret,
-          "provider did not receive the command's synthetic token",
+          req.headers.authorization === "Bearer " + (hostnameOnly ? hostnameToken : secret),
+          "provider did not receive the selected synthetic token",
         );
         let bytes = 0;
         const chunks = [];
@@ -156,6 +160,7 @@ async function startProvider() {
         }
         for (const forbidden of [
           secret,
+          hostnameToken,
           "unselected-auth-marker",
           "unselected-provider-marker",
           "dirty-tree-marker",
@@ -170,7 +175,7 @@ async function startProvider() {
         event({ type: "response.created", response });
         // Leave the first socket open and idle. The installed CLI must retry
         // using the projected idle interval before the outer review deadline.
-        if (reviews === 1) return;
+        if (!hostnameOnly && reviews === 1) return;
         // Codex measures idle time between SSE events. The outer review deadline
         // must still terminate a stream that keeps producing activity.
         const heartbeat = setInterval(() => event({ type: "response.in_progress", response }), 200);
@@ -192,7 +197,7 @@ async function startProvider() {
             });
             res.end();
           },
-          behavior === "deadline" ? 45_000 : 2_600,
+          hostnameOnly ? 0 : behavior === "deadline" ? 45_000 : 2_600,
         );
         res.once("close", () => {
           clearInterval(heartbeat);
@@ -227,6 +232,27 @@ function routeConfig(url) {
       'wire_api = "responses"',
       'base_url = "https://127.0.0.1:1/unselected"',
       'experimental_bearer_token = "unselected-auth-marker"',
+    ].join("\n") + "\n"
+  );
+}
+
+function hostnameConfig(url, ambiguous = false) {
+  return (
+    [
+      'model_provider = "unselected"',
+      "[model_providers.hostname_target]",
+      'name = "Inactive HTTPS route"',
+      "base_url = " + JSON.stringify(url),
+      'wire_api = "responses"',
+      "supports_websockets = false",
+      "experimental_bearer_token = " + JSON.stringify(hostnameToken),
+      "[model_providers.unselected]",
+      'name = "unselected-provider-marker"',
+      "base_url = " +
+        JSON.stringify("https://" + (ambiguous ? "127.0.0.1" : "127.0.0.2") + ":1/other"),
+      'wire_api = "responses"',
+      "[model_providers.unselected.auth]",
+      "command = " + JSON.stringify(auth),
     ].join("\n") + "\n"
   );
 }
@@ -276,6 +302,8 @@ try {
         ROUTE_TEST_CODEX: vendor,
         ROUTE_TEST_GIT: git,
         ROUTE_TEST_URL: url,
+        ROUTE_TEST_MODE: mode,
+        ROUTE_TEST_BEARER: hostnameToken,
       },
       stdio: "pipe",
     },
@@ -316,8 +344,9 @@ try {
   runGit("add", ".");
   runGit("commit", "-qm", "Change threshold");
   writeFileSync(filename, "dirty-tree-marker\n");
-  async function run(route, seconds) {
-    writeFileSync(config, routeConfig(url), { mode: 0o600 });
+  async function run(selectors, seconds, data = routeConfig(url), permission = 0o600) {
+    writeFileSync(config, data, { mode: 0o600 });
+    if (!windows) chmodSync(config, permission);
     const child = spawn(
       native,
       [
@@ -329,8 +358,7 @@ try {
         "codex",
         "--codex-bin",
         selected,
-        "--codex-config",
-        "model_provider=" + route,
+        ...selectors,
         "--model",
         "gpt-6.1-sol",
         "--codex-no-fallback",
@@ -354,42 +382,88 @@ try {
     const [code, signal] = await once(child, "close");
     if (providerError) throw providerError;
     assert.equal(signal, null, "fixture watchdog interrupted the review");
-    for (const marker of [secret, "unselected-auth-marker", "synthetic-sentinel"]) {
+    for (const marker of [secret, hostnameToken, "unselected-auth-marker", "synthetic-sentinel"]) {
       assert.ok(!diagnostics.includes(marker), "review diagnostics exposed a synthetic credential");
     }
     return { code, diagnostics };
   }
-  const wrong = await run("different_route", 45);
-  assert.notEqual(wrong.code, 0);
-  assert.equal(contacts, 0, "an unselected route reached the provider");
-  assert.ok(
-    !existsSync(events),
-    "an unselected route reached reviewer execution or command authentication",
-  );
-  const result = await run("fixture_route", 45);
-  assert.equal(result.code, 0, result.diagnostics);
-  assert.equal(reviews, 2, "the installed provider did not retry the idle response");
-  assert.equal(JSON.parse(readFileSync(status)).status, "findings");
-  const previous = readFileSync(report);
-  assert.deepEqual(JSON.parse(previous).findings, [finding]);
-  for (const file of [previous, readFileSync(status)]) {
-    for (const marker of [secret, "unselected-auth-marker", "synthetic-sentinel"]) {
-      assert.ok(!file.includes(marker), "published review exposed a synthetic credential");
-    }
+  function refused(result, reason) {
+    assert.notEqual(result.code, 0, reason + " was admitted");
+    assert.equal(contacts, 0, reason + " reached the provider");
+    assert.ok(
+      !existsSync(events),
+      reason + " reached reviewer execution or command authentication",
+    );
   }
-  assert.ok(readFileSync(events, "utf8").includes("auth\n"));
-  assert.match(readFileSync(config, "utf8"), /discarded/);
-  behavior = "deadline";
-  const deadline = await run("fixture_route", 10);
-  assert.notEqual(deadline.code, 0);
-  assert.equal(reviews, 3, "deadline expired before provider execution");
-  const failed = JSON.parse(readFileSync(status));
-  assert.equal(failed.timed_out, true);
-  assert.equal(failed.report_produced, false);
-  assert.deepEqual(readFileSync(report), previous);
-  console.log(
-    "Named Codex HTTPS route delivered every source line, kept command auth isolated, refused the wrong selector and preserved the prior report at the absolute deadline.",
-  );
+  function completed(result) {
+    assert.equal(result.code, 0, result.diagnostics);
+    assert.equal(JSON.parse(readFileSync(status)).status, "findings");
+    const bytes = readFileSync(report);
+    assert.deepEqual(JSON.parse(bytes).findings, [finding]);
+    for (const file of [bytes, readFileSync(status)]) {
+      for (const marker of [
+        secret,
+        hostnameToken,
+        "unselected-auth-marker",
+        "synthetic-sentinel",
+      ]) {
+        assert.ok(!file.includes(marker), "published review exposed a synthetic credential");
+      }
+    }
+    assert.match(readFileSync(config, "utf8"), /discarded/);
+    return bytes;
+  }
+
+  if (hostnameOnly) {
+    const route = ["--codex-route", "127.0.0.1"];
+    if (windows) {
+      refused(await run(route, 45, hostnameConfig(url)), "Windows hostname selection");
+      console.log(
+        "Windows refused hostname selection before reviewer execution or provider contact.",
+      );
+    } else {
+      refused(await run(route, 45, hostnameConfig(url, true)), "ambiguous provider hostname");
+      refused(await run(route, 45, hostnameConfig(url), 0o666), "writable provider configuration");
+      refused(
+        await run(
+          [...route, "--codex-config", "model_provider=unselected"],
+          45,
+          hostnameConfig(url),
+        ),
+        "combined provider selectors",
+      );
+      completed(await run(route, 45, hostnameConfig(url)));
+      assert.equal(
+        reviews,
+        1,
+        "hostname review must reach the uniquely selected provider exactly once",
+      );
+      assert.deepEqual(readFileSync(events, "utf8").trim().split("\n"), ["private-bearer", "exec"]);
+      console.log(
+        "Hostname-selected HTTPS review delivered the complete change through the inactive provider and kept its bearer outside the model sandbox.",
+      );
+    }
+  } else {
+    const selector = ["--codex-config", "model_provider=fixture_route"];
+    refused(
+      await run(["--codex-config", "model_provider=different_route"], 45),
+      "unselected named route",
+    );
+    const previous = completed(await run(selector, 45));
+    assert.equal(reviews, 2, "the installed provider did not retry the idle response");
+    assert.ok(readFileSync(events, "utf8").includes("auth\n"));
+    behavior = "deadline";
+    const deadline = await run(selector, 10);
+    assert.notEqual(deadline.code, 0);
+    assert.equal(reviews, 3, "deadline expired before provider execution");
+    const failed = JSON.parse(readFileSync(status));
+    assert.equal(failed.timed_out, true);
+    assert.equal(failed.report_produced, false);
+    assert.deepEqual(readFileSync(report), previous);
+    console.log(
+      "Named Codex HTTPS route delivered every source line, kept command auth isolated, refused the wrong selector and preserved the prior report at the absolute deadline.",
+    );
+  }
 } finally {
   if (server) {
     server.closeAllConnections();
