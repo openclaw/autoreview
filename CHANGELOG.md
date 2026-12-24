@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Local and automatic review can capture split indexes in primary and linked Git worktrees. A staged defect remains reviewable after the working copy fixes it.
+
 * Local and auto reviews accept repositories with unused Git filters. A working file that requires executable conversion stops the review before inference.
 
 * Codex can reuse the operator’s configured provider after confirmed logout or a qualifying subscription failure. A retry rechecks the source and preserves usage from both attempts. `--codex-no-fallback` disables the switch.

@@ -1,3 +1,4 @@
+import { qualifySplitIndex } from "./fixtures/split-index.mjs";
 import { qualifyLocalFilters } from "./fixtures/local-filters.mjs";
 import { inspectGitlink, qualifyGitlinks } from "./fixtures/gitlink-review.mjs";
 import { inspectLocalBinary, qualifyLocalBinary } from "./fixtures/local-binary-deletion.mjs";
@@ -35,6 +36,7 @@ let deletedBinaryIdentities = [];
 let allocatedState;
 let localBinaryState;
 let gitlinkState;
+const splitOnly=input[0]==="--split-smoke";
 const filterOnly=input[0]==="--filter-smoke";
 const gitlinkOnly=input[0]==="--gitlink-smoke";
 const localBinaryOnly=input[0]==="--local-binary-smoke";
@@ -42,7 +44,7 @@ const allocationOnly=input[0]==="--allocation-smoke";
 const imageOnly=input[0]==="--image-smoke";
 const binaryDeletionOnly=input[0]==="--binary-deletion-smoke";
 const omissionOnly=input[0]==="--omission-smoke";
-if (smoke || compressedOnly || loginOnly || tabularOnly || streamOnly || unbornOnly || identityOnly || omissionOnly || binaryDeletionOnly || imageOnly || allocationOnly || localBinaryOnly || gitlinkOnly || filterOnly) input.shift();
+if (smoke || compressedOnly || loginOnly || tabularOnly || streamOnly || unbornOnly || identityOnly || omissionOnly || binaryDeletionOnly || imageOnly || allocationOnly || localBinaryOnly || gitlinkOnly || filterOnly || splitOnly) input.shift();
 const [nativeArg, vendorArg, gitArg, ...oracles] = input;
 const npmLauncher=nativeArg?.endsWith(".cjs");
 const releases = oracles.map(referenceRelease);
@@ -282,6 +284,7 @@ try {
   const checkTabular = () => qualifyTabular({repo,runGit,review,jsonPath,oracles,releases,requests:()=>requests});
   const checkUnborn = () => qualifyUnborn({root,home,source,runGit,review,jsonPath,oracles,requests:()=>requests,bind:fn=>{changeUnborn=fn;}});
   const checkIdentity = () => qualifyBranchIdentity({root,home,runGit,review,oracles,releases,requests:()=>requests});
+  const checkSplit = () => qualifySplitIndex({root,home,runGit,review,requests:()=>requests,jsonPath,oracles,releases});
   const checkFilters = () => qualifyLocalFilters({root,home,runGit,review,requests:()=>requests,jsonPath,oracles,releases});
   const checkGitlinks = () => qualifyGitlinks({root,runGit,review,requests:()=>requests,jsonPath,oracles,releases,bind:s=>{gitlinkState=s;}});
   const checkLocalBinary = () => qualifyLocalBinary({root,runGit,review,requests:()=>requests,jsonPath,oracles,releases,bind:s=>{localBinaryState=s;}});
@@ -349,7 +352,7 @@ try {
     assert.ok(performance.now()-started<11_000,"unread operator stdout blocked child cleanup");
     checkStage(args,"engine_timeout");
   }
-  if (filterOnly) { await checkFilters(); } else if (gitlinkOnly) { await checkGitlinks(); } else if (localBinaryOnly) { await checkLocalBinary(); } else if (allocationOnly) { await checkAllocation(); } else if (imageOnly) { await checkImages(); } else if (binaryDeletionOnly) { await checkDeletedBinary(); } else if (omissionOnly) { await checkOmissions(); } else if (identityOnly) { await checkIdentity(); } else if (unbornOnly) { await checkUnborn(); } else if (streamOnly) {
+  if (splitOnly) { await checkSplit(); } else if (filterOnly) { await checkFilters(); } else if (gitlinkOnly) { await checkGitlinks(); } else if (localBinaryOnly) { await checkLocalBinary(); } else if (allocationOnly) { await checkAllocation(); } else if (imageOnly) { await checkImages(); } else if (binaryDeletionOnly) { await checkDeletedBinary(); } else if (omissionOnly) { await checkOmissions(); } else if (identityOnly) { await checkIdentity(); } else if (unbornOnly) { await checkUnborn(); } else if (streamOnly) {
     writeFileSync(filename,source.replace(">= 100","> 100"));runGit("commit","-qam","streaming defect");
     await checkStream();
     await checkRetryStage();
@@ -564,7 +567,7 @@ with m['capture_storage'](Path.cwd()) if 'capture_storage' in m else nullcontext
   await checkCompressed();
   await checkTabular();
   await checkUnborn();
-  if (releases.includes("v0.12.0")) { await checkIdentity(); await checkOmissions(); await checkDeletedBinary(); await checkImages(); await checkAllocation(); await checkLocalBinary(); await checkGitlinks(); await checkFilters(); }
+  if (releases.includes("v0.12.0")) { await checkIdentity(); await checkOmissions(); await checkDeletedBinary(); await checkImages(); await checkAllocation(); await checkLocalBinary(); await checkGitlinks(); await checkFilters(); await checkSplit(); }
   console.log(JSON.stringify({large_commit_comparison:true,multi_pass_staged:true,final_pass_missing:true,foreign_record_rejected:true,branch_merge_base:true,mixed_index:true,mixed_rejection:true,local_timeout:true,local_mutation:true,oracle_releases:releases,os:process.platform,arch:process.arch,vendor:basename(vendor),requests,clean_ms:cleanMs,findings_ms:findingsMs,clean_cli_maxrss_bytes:cleanRss,findings_cli_maxrss_bytes:findingsRss,
     clean:true,findings:"discount.js:3",scope:"incomplete",mutation:true,timeout:true,interrupt:true,python_on_path:false}));
   }}

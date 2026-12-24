@@ -1,4 +1,6 @@
 //! Capture local Git transitions separately so an index-only change remains reviewable.
+mod index;
+
 use crate::commit::{Candidate, Repository, oid_ok, verify_object};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -375,38 +377,102 @@ fn project_filter_requirements(repo: &Repository, private_git: &str) -> io::Resu
     Ok(())
 }
 
-// Git may run repository-configured clean filters even for ordinary working-tree
-// diffs. Read the index through a private Git directory with no executable drivers.
-fn local_git(
-    repo: &Repository,
-    base: &str,
-    for_capture: bool,
-) -> io::Result<(TempDir, Vec<String>)> {
-    let temp = crate::spool::temp_root(&repo.root)?;
-    let keys = repo.read(
-        &["config", "--includes", "--name-only", "--null", "--list"],
-        1_000_000,
-    )?;
-    let keys = std::str::from_utf8(&keys).map_err(io::Error::other)?;
-    if keys.split('\0').any(|k| {
-        (for_capture && k.starts_with("diff."))
-            || matches!(
-                k,
-                "core.attributesfile" | "core.sparsecheckout" | "index.sparse"
-            )
-    }) {
-        return Err(io::Error::other(
-            "configured Git diff, external attributes or sparse index outside native local admission",
-        ));
+// A split overlay names a base in its own worktree's Git directory. Git merges
+// both files in the private index, so staged changes remain independent of HEAD.
+fn copy_indexes(repo: &Repository, destination: &Path, sha256: bool) -> io::Result<bool> {
+    let index = path_from_git(repo, "index")?;
+    if !index.try_exists()? {
+        return Ok(false);
     }
-    if !repo
-        .read(&["rev-parse", "--shared-index-path"], 32768)?
-        .is_empty()
+    let mut remaining = 32_000_000;
+    copy_index_file(&index, &destination.join("index"), &mut remaining)?;
+    let overlay = fs::read(destination.join("index"))?;
+    let Some(oid) = index::shared_base(&overlay, if sha256 { 32 } else { 20 })? else {
+        return Ok(false);
+    };
+    drop(overlay);
+    let filename = format!("sharedindex.{oid}");
+    let base = index.with_file_name(&filename);
+    let copy = destination.join(&filename);
+    copy_index_file(&base, &copy, &mut remaining)?;
+    let mut file = fs::File::open(copy)?;
+    if sha256 {
+        verify_index_base::<Sha256>(&mut file, &oid)
+    } else {
+        verify_index_base::<sha1::Sha1>(&mut file, &oid)
+    }?;
+    Ok(true)
+}
+
+fn copy_index_file(source: &Path, destination: &Path, remaining: &mut u64) -> io::Result<()> {
+    if !source.symlink_metadata()?.is_file() {
+        return Err(io::Error::other("Git index requires a regular file"));
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
     {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(
+            (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
+        );
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
+    }
+    let input = options.open(source)?;
+    let metadata = input.metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if metadata.file_attributes() & 0x400 != 0 {
+            return Err(io::Error::other("reparse point in Git index"));
+        }
+    }
+    if !metadata.is_file() || metadata.len() > *remaining {
+        return Err(io::Error::other("unsafe or oversized Git index"));
+    }
+    let mut output = fs::File::create_new(destination)?;
+    let bytes = io::copy(&mut input.take(metadata.len() + 1), &mut output)?;
+    if bytes != metadata.len() {
+        return Err(io::Error::other("Git index changed during capture"));
+    }
+    *remaining -= bytes;
+    // Git uses the overlay mtime when deciding whether to reread same-size files.
+    output.set_modified(metadata.modified()?)
+}
+
+fn verify_index_base<D: Digest>(file: &mut fs::File, oid: &str) -> io::Result<()> {
+    let expected = hex::decode(oid).map_err(io::Error::other)?;
+    let len = file
+        .metadata()?
+        .len()
+        .checked_sub(expected.len() as u64)
+        .ok_or_else(|| io::Error::other("truncated shared Git index"))?;
+    let mut digest = D::new();
+    let mut trailer = vec![0; expected.len()];
+    let mut body = file.by_ref().take(len);
+    let mut buf = [0; 64 * 1024];
+    loop {
+        let count = body.read(&mut buf)?;
+        if count == 0 {
+            break;
+        }
+        digest.update(&buf[..count]);
+    }
+    file.read_exact(&mut trailer)?;
+    if digest.finalize().as_slice() != expected || trailer != expected {
         return Err(io::Error::other(
-            "split index outside native local admission",
+            "shared Git index differs from its object ID",
         ));
     }
+    Ok(())
+}
+
+fn prepare_index(repo: &Repository, base: &str, for_diff: bool) -> io::Result<(TempDir, String)> {
+    let temp = crate::spool::temp_root(&repo.root)?;
     let mut builder = tempfile::Builder::new();
     builder.prefix("autoreview-index-");
     #[cfg(unix)]
@@ -436,8 +502,66 @@ fn local_git(
     } else {
         "--object-format=sha1"
     };
-    repo.read(&["init", "-q", "--bare", "--template=", format, dir], 1024)?;
+    let split = copy_indexes(repo, git.path(), sha256)?;
     let owned = format!("--git-dir={dir}");
+    if for_diff || split {
+        repo.read(&["init", "-q", "--bare", "--template=", format, dir], 1024)?;
+        let objects = path_from_git(repo, "objects")?;
+        let objects = objects
+            .to_str()
+            .filter(|p| !p.contains(['\r', '\n']))
+            .ok_or_else(|| io::Error::other("invalid Git object store path"))?;
+        // Alternates are read-only for this queue. Only the private index may be refreshed.
+        fs::write(
+            git.path().join("objects/info/alternates"),
+            format!("{}\n", objects.replace(std::path::MAIN_SEPARATOR, "/")),
+        )?;
+        // Check the same private index the diff will consume. Masked entries can
+        // hide working edits. Inspect indexed gitlinks through the separate nested
+        // state check, using the same copied index as the parent diff.
+    }
+    if split {
+        // A GIT_INDEX_FILE still prefers a shared base from the source Git
+        // directory. Flatten the private pair before handing it to ls-files,
+        // which must use the original repository’s exclude rules.
+        let index = git.path().join("index");
+        let modified = index.metadata()?.modified()?;
+        repo.read(
+            &[&owned, "--work-tree=.", "update-index", "--no-split-index"],
+            1024,
+        )?;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(index)?
+            .set_modified(modified)?;
+    }
+    Ok((git, owned))
+}
+
+// Git may run repository-configured clean filters even for ordinary working-tree
+// diffs. Read the index through a private Git directory with no executable drivers.
+fn local_git(
+    repo: &Repository,
+    base: &str,
+    for_capture: bool,
+) -> io::Result<(TempDir, Vec<String>)> {
+    let keys = repo.read(
+        &["config", "--includes", "--name-only", "--null", "--list"],
+        1_000_000,
+    )?;
+    let keys = std::str::from_utf8(&keys).map_err(io::Error::other)?;
+    if keys.split('\0').any(|k| {
+        (for_capture && k.starts_with("diff."))
+            || matches!(
+                k,
+                "core.attributesfile" | "core.sparsecheckout" | "index.sparse"
+            )
+    }) {
+        return Err(io::Error::other(
+            "configured Git diff, external attributes or sparse index outside native local admission",
+        ));
+    }
+    let (git, owned) = prepare_index(repo, base, true)?;
     if keys.split('\0').any(|k| k.starts_with("filter.")) {
         project_filter_requirements(repo, &owned)?;
     }
@@ -463,40 +587,12 @@ fn local_git(
             repo.read(&[&owned, "config", "--local", key, value.trim_end()], 1024)?;
         }
     }
-    let index = path_from_git(repo, "index")?;
-    if index.try_exists()? {
-        if !index.symlink_metadata()?.is_file() || index.metadata()?.len() > 32_000_000 {
-            return Err(io::Error::other("unsafe or oversized Git index"));
-        }
-        let modified = index.metadata()?.modified()?;
-        let copy = git.path().join("index");
-        fs::copy(index, &copy)?;
-        // Git uses the index mtime to identify racily clean entries. A fresh
-        // timestamp could hide same-size content changes in an otherwise identical copy.
-        fs::OpenOptions::new()
-            .write(true)
-            .open(copy)?
-            .set_modified(modified)?;
-    }
     let attrs = path_from_git(repo, "info/attributes")?;
     if attrs.try_exists()? {
         return Err(io::Error::other(
             "repository-local info/attributes outside native local admission",
         ));
     }
-    let objects = path_from_git(repo, "objects")?;
-    let objects = objects
-        .to_str()
-        .filter(|p| !p.contains(['\r', '\n']))
-        .ok_or_else(|| io::Error::other("invalid Git object store path"))?;
-    // Alternates are read-only for this queue. Only the private index may be refreshed.
-    fs::write(
-        git.path().join("objects/info/alternates"),
-        format!("{}\n", objects.replace(std::path::MAIN_SEPARATOR, "/")),
-    )?;
-    // Check the same private index the diff will consume. Masked entries can
-    // hide working edits. Inspect indexed gitlinks through the separate nested
-    // state check, using the same copied index as the parent diff.
     let tracked = repo.read(
         &[&owned, "--work-tree=.", "ls-files", "-v", "--stage", "-z"],
         16_000_000,
@@ -525,6 +621,10 @@ fn local_git(
     Ok((git, links))
 }
 
+pub(crate) fn snapshot_index(repo: &Repository, head: &str) -> io::Result<TempDir> {
+    Ok(prepare_index(repo, head, false)?.0)
+}
+
 fn dirty_link(repo: &Repository, rel: &str) -> io::Result<bool> {
     if !crate::path_policy::canonical(rel) {
         return Err(io::Error::other("invalid tracked gitlink path"));
@@ -541,11 +641,15 @@ fn dirty_link(repo: &Repository, rel: &str) -> io::Result<bool> {
 }
 
 pub fn dirty(repo: &Repository) -> io::Result<bool> {
-    if !repo.files(false, 16_000_000)?.paths.is_empty() {
-        return Ok(true);
-    }
     let head = repo.head_state()?;
     let (tmp, links) = local_git(repo, &head, false)?;
+    if !repo
+        .files(false, 16_000_000, Some(&tmp.path().join("index")))?
+        .paths
+        .is_empty()
+    {
+        return Ok(true);
+    }
     let dir = format!("--git-dir={}", tmp.path().display());
     // Examine names without rendering patches or invoking checkout-configured
     // clean filters. Branch selection does not need local diff formatting.
@@ -672,7 +776,9 @@ pub fn capture(
         .then(|| Mappings::read(repo, Source::Index(&dir), Source::Working))
         .transpose()?;
 
-    let extra = repo.files(false, limit)?.paths;
+    let extra = repo
+        .files(false, limit, Some(&tmp.path().join("index")))?
+        .paths;
     let mut untracked: BTreeSet<_> = std::str::from_utf8(&extra)
         .map_err(io::Error::other)?
         .split_terminator('\0')

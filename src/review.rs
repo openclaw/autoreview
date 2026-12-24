@@ -470,7 +470,9 @@ fn check_source(
                     && now.omitted == candidate.omitted
                     && now.mixed == candidate.mixed
             }))
-        || initial.is_some_and(|snapshot| repo.snapshot(signal).ok().as_deref() != Some(snapshot))
+        || initial.is_some_and(|snapshot| {
+            repo.snapshot(signal, opt.mode == "local").ok().as_deref() != Some(snapshot)
+        })
     {
         reviewer::interrupted(signal)?;
         return Err(reviewer::Failure::new("source_changed"));
@@ -604,7 +606,7 @@ pub fn run(args: &[String], signal: &AtomicUsize, output: &mut dyn io::Write) ->
     if !opt.dry {
         status.outputs.clear_status()?;
     }
-    let initial = match repo.snapshot(signal) {
+    let initial = match repo.snapshot(signal, matches!(opt.mode.as_str(), "local" | "auto")) {
         Err(_) if !opt.dry && reviewer::interrupted(signal).is_err() => {
             return status.failed(reviewer::interrupted(signal).unwrap_err(), None);
         }

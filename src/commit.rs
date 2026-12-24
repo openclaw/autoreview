@@ -548,7 +548,25 @@ impl Repository {
         Ok(value.to_owned())
     }
 
-    pub(crate) fn files(&self, cached: bool, limit: usize) -> io::Result<crate::worktree::Files> {
+    fn index_metadata(
+        &self,
+        args: &[&str],
+        limit: usize,
+        index: Option<&Path>,
+    ) -> io::Result<Vec<u8>> {
+        let mut cmd = self.git_command();
+        if let Some(path) = index {
+            cmd.env("GIT_INDEX_FILE", path);
+        }
+        read_command(cmd, args, |input| bounded_metadata(input, limit))
+    }
+
+    pub(crate) fn files(
+        &self,
+        cached: bool,
+        limit: usize,
+        index: Option<&Path>,
+    ) -> io::Result<crate::worktree::Files> {
         let home = self
             .include_home
             .as_ref()
@@ -599,7 +617,7 @@ impl Repository {
             args.push("--cached");
         }
         args.extend(["--others", "--exclude-standard", "-z"]);
-        crate::worktree::Files::from_git(self, self.read(&args, limit)?)
+        crate::worktree::Files::from_git(self, self.index_metadata(&args, limit, index)?)
     }
 
     pub(crate) fn open_working_file(
@@ -694,7 +712,11 @@ impl Repository {
         Ok(Some(nested))
     }
 
-    pub fn snapshot(&self, signal: &std::sync::atomic::AtomicUsize) -> io::Result<Vec<u8>> {
+    pub fn snapshot(
+        &self,
+        signal: &std::sync::atomic::AtomicUsize,
+        local: bool,
+    ) -> io::Result<Vec<u8>> {
         let cancelled = || {
             if signal.load(std::sync::atomic::Ordering::Acquire) != 0 {
                 Err(io::Error::other("interrupted"))
@@ -704,12 +726,18 @@ impl Repository {
         };
         cancelled()?;
         let mut state = Sha256::new();
-        state.update(self.head_state()?);
-        let index = self.read(&["ls-files", "--stage", "-z"], 16_000_000)?;
+        let head = self.head_state()?;
+        state.update(&head);
+        let view = local
+            .then(|| crate::local::snapshot_index(self, &head))
+            .transpose()?;
+        let path = view.as_ref().map(|dir| dir.path().join("index"));
+        let index =
+            self.index_metadata(&["ls-files", "--stage", "-z"], 16_000_000, path.as_deref())?;
         state.update((index.len() as u64).to_le_bytes());
         state.update(&index);
         let links = crate::gitlink::index_paths(&index)?;
-        let files = self.files(true, 16_000_000)?;
+        let files = self.files(true, 16_000_000, path.as_deref())?;
         state.update(files.boundaries);
         for raw in files.paths.split(|b| *b == 0).filter(|v| !v.is_empty()) {
             cancelled()?;
@@ -728,7 +756,7 @@ impl Repository {
                     if meta.is_dir() {
                         state.update(b"gitlink-directory");
                         if let Some(nested) = self.nested_link(rel)? {
-                            state.update(nested.snapshot(signal)?);
+                            state.update(nested.snapshot(signal, local)?);
                         } else {
                             state.update(b"uninitialized");
                             state.update(meta.len().to_le_bytes());
