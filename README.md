@@ -1,6 +1,6 @@
 # Auto Review
 
-This repository is building the native successor to the [Auto Review agent skill](https://github.com/openclaw/agent-skills/tree/main/skills/autoreview). For a review today, use the released agent skill. The development binary verifies committed file identities, decodes terminal reviewer responses, checks Amp execution streams and OpenClaw model identity, and submits responses to live POSIX guest exchanges. For Codex, Pi and Claude Code, the development binary owns capture, reviewer launch and verdict publication.
+This repository is building the native successor to the [Auto Review agent skill](https://github.com/openclaw/agent-skills/tree/main/skills/autoreview). For a review today, use the released agent skill. The development binary verifies committed file identities, decodes terminal reviewer responses, checks Amp execution streams and OpenClaw model identity, and submits responses to live POSIX guest exchanges. For Codex, Pi, Claude Code and direct OpenClaw on POSIX, the development binary owns capture, reviewer launch and verdict publication.
 
 ## Run a native Codex review
 
@@ -30,6 +30,16 @@ Use `--prompt` for additional instructions and `--prompt-file instructions.md` f
 Use `--engine pi` with Pi 0.79.0 or newer, or `--engine claude` with Claude Code 2.1.169 or newer. Claude Fable requires 2.1.170. Select the binary with `--pi-bin` or `--claude-bin`. Both use the same native commit, branch and local capture and report paths as Codex.
 
 Pi reads the selected external profile, receives the prompt on stdin and runs with tools and project customization disabled. Claude runs in safe mode, uses its selected external profile and accepts `--no-tools`, `--no-web-search`, `--claude-allowed-tools` and `--stream-engine-output`. WebFetch requires a named domain. Streaming prints event progress while the CLI runs. Use `--model` and `--thinking` to override the selected reviewer defaults.
+
+## Run a direct OpenClaw review
+
+Use an installed OpenClaw CLI with restricted `agent exec` support on Linux or macOS. From the repository under review, run:
+
+```sh
+autoreview --engine openclaw --mode commit --commit HEAD --model openai/gpt-6.1-sol
+```
+
+OpenClaw selects the active external config. Supply an absolute `--openclaw-config` to select another one. The reviewer receives evidence on stdin in an empty working directory. Auto Review reads the vendor's effective tool and agent sections, disables tool grants, skills and injected context, and checks the terminal provider and model. The status records the models that actually responded. Changes to the selected config file or its JSON5 includes invalidate the review. Use `--dry-run` to check the config and installed CLI without contacting the provider. Windows retains the released POSIX-only refusal for this route.
 
 ## Try the native capture
 

@@ -81,6 +81,9 @@ jobs:
           helper=target/qualification-current/skills/autoreview/scripts/autoreview
           node scripts/check-engine-package.mjs pi "$helper" "$native"
           node scripts/check-engine-package.mjs claude "$helper" "$native"
+      - name: Exercise native OpenClaw configuration and failure contracts
+        if: runner.os != 'Windows'
+        run: node scripts/check-openclaw-contract.mjs target/release/autoreview
       - name: Select the OpenClaw package runtime
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
@@ -112,7 +115,7 @@ jobs:
           codex_name=codex
           if [[ "$RUNNER_OS" == Windows ]]; then cli+=.cmd; native+=.exe; codex_name+=.exe; fi
           helper=target/qualification-reference/skills/autoreview/scripts/autoreview
-          node scripts/check-engine.mjs "$helper" "$native" openclaw --bin "$cli" --fixture-provider
+          node scripts/check-engine.mjs target/qualification-current/skills/autoreview/scripts/autoreview "$native" openclaw --bin "$cli" --fixture-provider
           engine_bins=("$install_root"/node_modules/@openai/codex-*/vendor/*/bin/"$codex_name")
           [[ ${#engine_bins[@]} == 1 && -x "${engine_bins[0]}" ]]
           codex_bin=${engine_bins[0]}

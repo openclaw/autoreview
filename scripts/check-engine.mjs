@@ -1,8 +1,8 @@
 import { referenceRelease } from "./reference-release.mjs";
-// First collect the tagged helper's result with the native decoder. The Pi
-// and Claude loopback fixtures then repeat it with the native review owner.
+// Qualify the tagged helper's decoder bridge and the native review command
+// independently against each installed reviewer and its loopback provider.
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { createServer as createTlsServer } from "node:https";
@@ -358,6 +358,10 @@ try {
     assert.equal(code,2);
     assert.match(diagnostic,/requires a POSIX host with private directory permissions/);
     assert.ok(!existsSync(statusPath) && !existsSync(reportPath) && requests === 0);
+    const refusal = spawnSync(native,args.slice(args.indexOf("--mode")),{cwd:repo,env,encoding:"utf8"});
+    assert.equal(refusal.status,2);
+    assert.match(refusal.stderr,/requires a POSIX host with private directory permissions/);
+    assert.ok(!existsSync(statusPath) && !existsSync(reportPath) && requests === 0);
     const diff = git("diff","--no-ext-diff","HEAD^","HEAD","--","discount.js").toString();
     console.log(JSON.stringify(await windowsOpenClawTransport(extra[1],diff)));
   } else if (code !== 0) {
@@ -377,7 +381,7 @@ try {
     const actual = JSON.parse(readFileSync(reportPath));
     assert.ok(actual.findings.some(f => f.code_location.file_path === "discount.js" && f.code_location.line === 3));
     if (fixture) assert.ok(delivered && requests > 0, "provider never received the committed change");
-    if (fixture && ["claude","pi"].includes(engine)) {
+    if (fixture && ["claude","pi","openclaw"].includes(engine)) {
       const win = process.platform === "win32", gitName = win ? "git.exe" : "git";
       const execPath = execFileSync("git",["--exec-path"],{encoding:"utf8"}).trim();
       const git = [execPath,...(process.env.PATH || "").split(delimiter)].map(dir => join(dir,gitName)).find(existsSync);
@@ -387,6 +391,7 @@ try {
         path = join(root,"native-bin");
         mkdirSync(path);
         symlinkSync(realpathSync(git),join(path,"git"));
+        if (engine === "openclaw") symlinkSync(realpathSync(process.execPath),join(path,"node"));
       }
       for (const name of ["python","python3","python.exe","python3.exe"]) {
         assert.ok(!existsSync(join(path,name)), "native operator PATH must be Python-free");

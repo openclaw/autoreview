@@ -6,6 +6,7 @@ mod evidence;
 #[cfg(unix)]
 mod handoff;
 mod local;
+mod openclaw;
 mod plan;
 #[cfg(unix)]
 mod private;

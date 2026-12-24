@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Direct OpenClaw reviews on Linux and macOS supervise restricted agent execution with private stdin. The status records the effective model and publication rechecks the external config and included files. The engine timeout now accepts fractional seconds and honors `AUTOREVIEW_ENGINE_TIMEOUT_SECONDS`.
+
 * Native Pi and Claude Code reviews own capture, process supervision, result validation and publication. Pi requires 0.79.0 or later and disables tools. Claude supports read-only web tool rules, empty tool inventories, buffered JSON and streamed JSONL. Kimi reports the released private-input refusal.
 
 * Native Codex reviews accept repeated `--prompt`, `--prompt-file` and `--dataset`. Instructions stay intact on every pass. Dataset fragments carry byte offsets and are checked against every assigned change. Replacing a selected evidence file invalidates the review before publication.

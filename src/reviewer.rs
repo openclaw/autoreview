@@ -115,6 +115,7 @@ pub enum Engine {
     Codex,
     Pi,
     Claude,
+    OpenClaw,
 }
 impl Engine {
     pub fn name(self) -> &'static str {
@@ -122,6 +123,7 @@ impl Engine {
             Self::Codex => "codex",
             Self::Pi => "pi",
             Self::Claude => "claude",
+            Self::OpenClaw => "openclaw",
         }
     }
     pub fn parse(value: &str) -> io::Result<Self> {
@@ -129,11 +131,16 @@ impl Engine {
             "codex" => Ok(Self::Codex),
             "pi" => Ok(Self::Pi),
             "claude" => Ok(Self::Claude),
+            "openclaw" if cfg!(unix) => Ok(Self::OpenClaw),
+            "openclaw" => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "native handoff currently requires a POSIX host with private directory permissions",
+            )),
             "kimi" => Err(io::Error::other(
                 "kimi review is unavailable: its supported CLI prompt mode has no private input channel; refusing to place review content in process arguments",
             )),
             _ => Err(io::Error::other(
-                "native review supports codex, pi and claude",
+                "native review supports codex, pi, claude and POSIX openclaw",
             )),
         }
     }
@@ -146,6 +153,7 @@ pub struct Settings {
     pub fallback: String,
     pub stream: bool,
     pub claude_rules: Vec<String>,
+    pub openclaw_config: Option<PathBuf>,
 }
 
 pub struct Runner<'a> {
@@ -155,6 +163,8 @@ pub struct Runner<'a> {
     path: std::ffi::OsString,
     settings: &'a Settings,
     profile: Option<PathBuf>,
+    openclaw: Option<crate::openclaw::Context>,
+    openclaw_policy: Option<Value>,
     provider_keys: Vec<String>,
 }
 pub const SCHEMA: &str = include_str!("provider-schema.json");
@@ -248,7 +258,7 @@ impl<'a> Runner<'a> {
                 ".claude",
                 &["settings.json", ".credentials.json"],
             )?,
-            Engine::Codex => None,
+            Engine::Codex | Engine::OpenClaw => None,
         };
         let mut provider_keys = vec![];
         if settings.engine == Engine::Pi {
@@ -281,7 +291,12 @@ impl<'a> Runner<'a> {
                 provider_keys.push(k.to_owned());
             }
         }
+        let openclaw = (settings.engine == Engine::OpenClaw)
+            .then(|| crate::openclaw::Context::new(repo, settings.openclaw_config.as_deref()))
+            .transpose()?;
         Ok(Self {
+            openclaw,
+            openclaw_policy: None,
             runtime,
             workspace,
             binary,
@@ -319,6 +334,7 @@ impl<'a> Runner<'a> {
         }
         match self.settings.engine {
             Engine::Codex => (),
+            Engine::OpenClaw => self.openclaw.as_ref().unwrap().configure(&mut cmd),
             Engine::Pi => {
                 cmd.env("PI_OFFLINE", "1").env("PI_SKIP_VERSION_CHECK", "1");
                 if let Some(profile) = &self.profile {
@@ -383,7 +399,37 @@ impl<'a> Runner<'a> {
         }
     }
 
-    pub fn preflight(&self, signal: &AtomicUsize) -> Result<(), Failure> {
+    pub fn verify_config(&self, repo: &Repository) -> io::Result<()> {
+        if let Some(context) = &self.openclaw {
+            context.verify(repo)?;
+        }
+        Ok(())
+    }
+
+    fn policy(&self, timeout: Duration, signal: &AtomicUsize) -> Result<Value, Failure> {
+        let mut sections = json!({});
+        for name in ["agents", "tools"] {
+            let mut cmd = self.command();
+            cmd.args(["config", "get", name, "--json"]);
+            let bytes = supervise(
+                cmd,
+                self.runtime.path(),
+                timeout,
+                signal,
+                Output::Config(name),
+            )?;
+            sections[name] = serde_json::from_slice(&bytes)
+                .map_err(|_| Failure::new("invalid_configuration"))?;
+        }
+        crate::engine::openclaw_policy(sections).map_err(|_| Failure::new("invalid_configuration"))
+    }
+
+    pub fn preflight(
+        &mut self,
+        repo: &Repository,
+        signal: &AtomicUsize,
+        timeout: Duration,
+    ) -> Result<(), Failure> {
         let mut cmd = self.command();
         cmd.arg("--version");
         let version = supervise(
@@ -391,9 +437,53 @@ impl<'a> Runner<'a> {
             self.runtime.path(),
             Duration::from_secs(15),
             signal,
-            None,
-            false,
+            Output::Plain,
         )?;
+        if self.settings.engine == Engine::OpenClaw {
+            let mut cmd = self.command();
+            cmd.args(["agent", "exec", "--help"]);
+            let bytes = supervise(
+                cmd,
+                self.runtime.path(),
+                Duration::from_secs(30),
+                signal,
+                Output::Plain,
+            )?;
+            let help = String::from_utf8_lossy(&bytes);
+            if [
+                "--message-file",
+                "--config-override",
+                "--cwd",
+                "--model",
+                "--thinking",
+                "--json",
+                "--code-mode",
+            ]
+            .iter()
+            .any(|flag| !help.contains(flag))
+            {
+                return Err(Failure::new("unsupported_cli"));
+            }
+            if !self.openclaw.as_ref().unwrap().bound() {
+                let mut cmd = self.command();
+                cmd.args(["config", "file", "--json"]);
+                let bytes = supervise(cmd, self.runtime.path(), timeout, signal, Output::Plain)?;
+                let value: Value = serde_json::from_slice(&bytes)
+                    .map_err(|_| Failure::new("invalid_configuration"))?;
+                let path = value["path"]
+                    .as_str()
+                    .ok_or_else(|| Failure::new("invalid_configuration"))?;
+                self.openclaw
+                    .as_mut()
+                    .unwrap()
+                    .bind(repo, Path::new(path), false)
+                    .map_err(|_| Failure::new("invalid_configuration"))?;
+            }
+            self.openclaw_policy = Some(self.policy(timeout, signal)?);
+            self.verify_config(repo)
+                .map_err(|_| Failure::new("configuration_changed"))?;
+            return Ok(());
+        }
         if self.settings.engine != Engine::Codex {
             return self.check_print_cli(&version, signal);
         }
@@ -416,8 +506,7 @@ impl<'a> Runner<'a> {
                 self.runtime.path(),
                 Duration::from_secs(20),
                 signal,
-                None,
-                false,
+                Output::Plain,
             )?;
         }
         Ok(())
@@ -471,8 +560,7 @@ impl<'a> Runner<'a> {
             self.runtime.path(),
             Duration::from_secs(20),
             signal,
-            None,
-            false,
+            Output::Plain,
         )?;
         let help = String::from_utf8_lossy(&output);
         if required.iter().any(|flag| !help.contains(flag))
@@ -488,6 +576,7 @@ impl<'a> Runner<'a> {
         prompt: &str,
         timeout: Duration,
         signal: &AtomicUsize,
+        models: &mut Vec<String>,
     ) -> Result<Vec<u8>, Failure> {
         let mut cmd = self.command();
         let settings = self.settings;
@@ -573,6 +662,21 @@ impl<'a> Runner<'a> {
                     "ANTHROPIC_BASE_URL",
                 ]
             }
+            Engine::OpenClaw => {
+                let policy = self
+                    .openclaw_policy
+                    .as_ref()
+                    .ok_or_else(|| Failure::new("invalid_configuration"))?;
+                self.openclaw.as_ref().unwrap().arguments(
+                    &mut cmd,
+                    policy,
+                    &self.workspace,
+                    &settings.model,
+                    &settings.thinking,
+                    timeout,
+                );
+                &[]
+            }
             Engine::Codex => unreachable!(),
         };
         for key in creds
@@ -596,8 +700,11 @@ impl<'a> Runner<'a> {
             self.runtime.path(),
             timeout,
             signal,
-            None,
-            settings.stream,
+            if settings.stream {
+                Output::ClaudeStream
+            } else {
+                Output::Plain
+            },
         )
         .map_err(|mut failure| {
             // A reviewer can itself exit 124. Only the supervisor's timeout
@@ -610,6 +717,10 @@ impl<'a> Runner<'a> {
             }
             failure
         })?;
+        if settings.engine == Engine::OpenClaw {
+            return crate::openclaw::completion(&output, &settings.model, models)
+                .map_err(|_| Failure::new("invalid_report"));
+        }
         let text = std::str::from_utf8(&output).map_err(|_| Failure::new("invalid_report"))?;
         let report = crate::result::decode(text).map_err(|_| Failure::new("invalid_report"))?;
         serde_json::to_vec(&report).map_err(|_| Failure::new("invalid_report"))
@@ -621,9 +732,10 @@ impl<'a> Runner<'a> {
         timeout: Duration,
         signal: &AtomicUsize,
         observed_usage: &mut Option<Value>,
+        models: &mut Vec<String>,
     ) -> Result<Vec<u8>, Failure> {
         if self.settings.engine != Engine::Codex {
-            return self.run_print_cli(prompt, timeout, signal);
+            return self.run_print_cli(prompt, timeout, signal, models);
         }
         let model = &self.settings.model;
         let key = env::var_os("CODEX_API_KEY")
@@ -674,8 +786,7 @@ impl<'a> Runner<'a> {
             self.runtime.path(),
             timeout,
             signal,
-            Some(observed_usage),
-            false,
+            Output::Codex(observed_usage),
         )?;
         let mut terminal = None;
         for line in events.split(|b| *b == b'\n').filter(|v| !v.is_empty()) {
@@ -747,13 +858,19 @@ fn only_exited_leader(id: u32) -> bool {
     count == 1 && members[0] == id as i32
 }
 
+enum Output<'a> {
+    Plain,
+    ClaudeStream,
+    Codex(&'a mut Option<Value>),
+    Config(&'a str),
+}
+
 fn supervise(
     mut cmd: Command,
     runtime: &Path,
     timeout: Duration,
     signal: &AtomicUsize,
-    mut observed_usage: Option<&mut Option<Value>>,
-    stream_claude: bool,
+    mode: Output<'_>,
 ) -> Result<Vec<u8>, Failure> {
     interrupted(signal)?;
     let problem = |error: io::Error| {
@@ -762,7 +879,7 @@ fn supervise(
     };
     // File-backed stdout cannot keep the caller waiting for EOF if a vendor
     // helper retains a duplicated descriptor after its launcher exits.
-    let mut stream = stream_claude
+    let mut stream = matches!(mode, Output::ClaudeStream)
         .then(|| tempfile::NamedTempFile::new_in(runtime))
         .transpose()
         .map_err(problem)?;
@@ -779,8 +896,9 @@ fn supervise(
     #[cfg(windows)]
     wrapped.wrap(JobObject);
     let mut child = wrapped.spawn().map_err(problem)?;
-    if let Some(out) = observed_usage.as_deref_mut() {
-        *out = Some(usage(None, false));
+    let mut mode = mode;
+    if let Output::Codex(out) = &mut mode {
+        **out = Some(usage(None, false));
     }
     let start = Instant::now();
     let observed = loop {
@@ -862,7 +980,17 @@ fn supervise(
             eprintln!("reviewer process exited with {status}");
             Err(Failure {
                 reason: "engine_error",
-                code: status.code(),
+                code: {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::process::ExitStatusExt;
+                        status.code().or_else(|| status.signal().map(|s| -s))
+                    }
+                    #[cfg(windows)]
+                    {
+                        status.code()
+                    }
+                },
                 signal: 0,
                 timed_out: false,
             })
@@ -875,7 +1003,16 @@ fn supervise(
     if let Err(failure) = outcome {
         // A CLI can emit billable usage before failing or being interrupted.
         // Keep the last valid sample without authorizing its terminal result.
-        if let Some(out) = observed_usage {
+        if let Output::Config(section) = mode {
+            if read.is_ok()
+                && failure.reason == "engine_error"
+                && failure.code.is_some()
+                && crate::openclaw::unset_section(&bytes, section)
+            {
+                return Ok(b"{}".to_vec());
+            }
+        }
+        if let Output::Codex(out) = mode {
             if read.is_ok() && bytes.len() <= 8_000_000 {
                 for line in bytes.split(|&b| b == b'\n').rev().filter(|l| !l.is_empty()) {
                     if let Ok(event) = serde_json::from_slice::<Value>(line) {

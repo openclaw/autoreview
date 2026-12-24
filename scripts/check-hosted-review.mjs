@@ -5,7 +5,7 @@ import {tmpdir} from "node:os";
 import {join} from "node:path";
 
 const [nativeArg, engine, reviewerArg, model] = process.argv.slice(2);
-assert.ok(nativeArg && ["codex","claude","pi"].includes(engine) && reviewerArg && model,
+assert.ok(nativeArg && ["codex","claude","pi","openclaw"].includes(engine) && reviewerArg && model,
   "expected native binary, engine, installed reviewer binary and hosted model");
 const binary = realpathSync(nativeArg), cli = realpathSync(reviewerArg);
 const root = mkdtempSync(join(tmpdir(),"autoreview-hosted-"));
@@ -25,13 +25,20 @@ try {
   writeFileSync(join(repo,"discount.js"),source.replace(">= 100","> 100"));
   git("commit","-qam","change discount calculation");
   const env = {...baseEnv};
-  const key = engine === "claude" ? "ANTHROPIC_API_KEY" : engine === "pi" ? "OPENAI_API_KEY" : "CODEX_API_KEY";
+  const key = engine === "claude" ? "ANTHROPIC_API_KEY" : engine === "pi" || engine === "openclaw" ? "OPENAI_API_KEY" : "CODEX_API_KEY";
   env[key] = process.env[key] || (engine === "codex" ? process.env.OPENAI_API_KEY : "");
   assert.ok(env[key],"selected engine needs an explicit API identity for this hosted fixture");
   const report = join(root,"report.json"), status = join(root,"status.json");
   const args = ["--mode","commit","--commit","HEAD","--engine",engine,"--"+engine+"-bin",cli,
     "--model",model,"--max-prompt-bytes","12000","--max-review-passes","1","--engine-timeout-seconds","90",
     "--max-priority","P3","--expect-findings","--json-output",report,"--status-output",status];
+  if (engine === "openclaw") {
+    assert.ok(model.startsWith("openai/"),"hosted OpenClaw fixture uses the selected OpenAI identity");
+    const config = join(home,"openclaw.json");
+    writeFileSync(config,JSON.stringify({agents:{defaults:{model:{primary:model}}},tools:{allow:["read"]}}));
+    Object.assign(env,{OPENCLAW_HOME:home, OPENCLAW_STATE_DIR:join(home,"state")});
+    args.push("--openclaw-config",config);
+  }
   if (engine === "codex") args.push("--codex-no-fallback");
   if (engine === "claude") args.push("--no-tools","--no-web-search");
   const start = performance.now();
@@ -43,6 +50,7 @@ try {
   try {terminal = JSON.parse(readFileSync(status));} catch {throw Error("hosted native review did not publish a status, exit " + run.status);}
   if (run.status !== 0) throw Error(`hosted ${engine}: exit ${run.status}, status ${terminal.status}, reason ${terminal.reason}`);
   assert.equal(terminal.status,"findings"); assert.equal(terminal.report_produced,true);
+  if (engine === "openclaw") assert.deepEqual(terminal.effective_models,[model]);
   const result = JSON.parse(readFileSync(report));
   assert.ok(result.findings.some(f => f.code_location.file_path === "discount.js" && f.code_location.line === 3),
     "the hosted reviewer missed the seeded regression at discount.js:3");
