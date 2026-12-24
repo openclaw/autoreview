@@ -107,6 +107,7 @@ pub fn classify(
     mixed: &BTreeMap<String, Record>,
     threshold: &str,
     records: &BTreeSet<String>,
+    images: &crate::images::Images,
 ) -> io::Result<(Value, bool)> {
     let provider: Provider = serde_json::from_slice(payload)?;
     let mut report: Value = serde_json::from_slice(payload)?;
@@ -170,7 +171,10 @@ pub fn classify(
             return Err(invalid());
         }
         value["code_location"]["file_path"] = json!(path);
-        if !paths.contains(&path) {
+        if !paths.contains(&path)
+            || (images.contains(&path)
+                && (f.code_location.line != 1 || !value["source_attribution"].is_null()))
+        {
             rejected.push(value);
             continue;
         }
@@ -427,6 +431,7 @@ mod tests {
                 &BTreeMap::new(),
                 p,
                 &BTreeSet::new(),
+                &Default::default(),
             )
             .map(|pass| finish(vec![pass], expect, &[], &Value::Null))
         };

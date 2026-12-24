@@ -624,6 +624,7 @@ pub fn capture(
         files.push(span);
     }
     Ok(Candidate {
+        images: Default::default(),
         commit: base,
         parent: None,
         paths,

@@ -649,6 +649,7 @@ mod tests {
             source.append(&byte.repeat(90)).unwrap();
         }
         let candidate = Candidate {
+            images: Default::default(),
             commit: "test".into(),
             parent: None,
             paths: Default::default(),
@@ -714,6 +715,7 @@ mod tests {
         let mut spool = Spool::new(&repo.root).unwrap();
         spool.append(&"x".repeat(76000)).unwrap();
         let candidate = Candidate {
+            images: Default::default(),
             commit: "test".into(),
             parent: None,
             paths: Default::default(),

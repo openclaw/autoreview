@@ -10,6 +10,7 @@ mod evidence;
 mod guest;
 #[cfg(unix)]
 mod handoff;
+mod images;
 mod local;
 mod openclaw;
 mod path_policy;
@@ -32,7 +33,7 @@ use std::io;
 use std::io::Read;
 use std::process::ExitCode;
 
-const HELP: &str = "autoreview [--mode auto|commit|branch|local] [--commit REV] [--base REV] [--engine codex|pi|claude|amp|openclaw] [--codex-speed fast|ultrafast|flex|default] [--codex-no-fallback] [--codex-config KEY=VALUE] [--stream-engine-output] [--engine-stage-dir DIR] [--escape-non-utf8] [--prompt TEXT] [--prompt-file PATH] [--dataset PATH] [--source-context PATH] [--source-context-file PATH] [--max-prompt-bytes N] [--max-review-passes N] [--dry-run] [--expect-findings] [--require-finding TEXT] [--preflight-output PATH --preflight-repo OWNER/REPO] [--output PATH] [--json-output PATH] [--status-output PATH]\nautoreview --version\nautoreview --build-info\nautoreview skill export --dir <absolute-directory> [--symlink]\nautoreview skill verify --dir <installed-directory>\nautoreview capture --commit <revision> --path <repository-relative path>\nautoreview --native-submit <handoff> <response>\nautoreview guest verify <installed-skill-directory>\nautoreview guest run <fresh-directory> [review-options]\nautoreview guest request|respond <directory> <pass>\nautoreview decode-result\nautoreview openclaw-completion [--model provider/model]\nautoreview openclaw-policy\nautoreview check-amp-stream --workspace <private-review-directory>\nautoreview amp-completion --runtime-dir <private-runtime> --exit-code <observed-exit>\n\nThe result commands read reviewer output from stdin. The review owner verifies execution success and finding scope.";
+const HELP: &str = "autoreview [--mode auto|commit|branch|local] [--commit REV] [--base REV] [--engine codex|pi|claude|amp|openclaw] [--codex-speed fast|ultrafast|flex|default] [--codex-no-fallback] [--codex-config KEY=VALUE] [--stream-engine-output] [--engine-stage-dir DIR] [--escape-non-utf8] [--review-deleted-images] [--prompt TEXT] [--prompt-file PATH] [--dataset PATH] [--source-context PATH] [--source-context-file PATH] [--max-prompt-bytes N] [--max-review-passes N] [--dry-run] [--expect-findings] [--require-finding TEXT] [--preflight-output PATH --preflight-repo OWNER/REPO] [--output PATH] [--json-output PATH] [--status-output PATH]\nautoreview --version\nautoreview --build-info\nautoreview skill export --dir <absolute-directory> [--symlink]\nautoreview skill verify --dir <installed-directory>\nautoreview capture --commit <revision> --path <repository-relative path>\nautoreview --native-submit <handoff> <response>\nautoreview guest verify <installed-skill-directory>\nautoreview guest run <fresh-directory> [review-options]\nautoreview guest request|respond <directory> <pass>\nautoreview decode-result\nautoreview openclaw-completion [--model provider/model]\nautoreview openclaw-policy\nautoreview check-amp-stream --workspace <private-review-directory>\nautoreview amp-completion --runtime-dir <private-runtime> --exit-code <observed-exit>\n\nThe result commands read reviewer output from stdin. The review owner verifies execution success and finding scope.";
 
 fn read_amp_stream() -> io::Result<String> {
     let mut input = String::new();

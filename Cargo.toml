@@ -30,6 +30,11 @@ regex = "1.13.2"
 base64 = "0.22.1"
 percent-encoding = "2.3.2"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+png = "0.18"
+image-webp = "0.2.4"
+kamadak-exif = "0.6"
+zune-core = "0.5"
+zune-jpeg = "0.5.5"
 toml = { version = "1", default-features = false, features = ["parse", "serde"] }
 
 [build-dependencies]

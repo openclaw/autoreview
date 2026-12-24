@@ -429,6 +429,7 @@ mod tests {
         let mut evidence = crate::spool::Spool::from_file(tempfile::tempfile().unwrap());
         evidence.append(&text).unwrap();
         Candidate {
+            images: Default::default(),
             commit: "test".into(),
             parent: None,
             paths: BTreeSet::from([file.path.clone()]),

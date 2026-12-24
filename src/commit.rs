@@ -18,6 +18,7 @@ mod text_blob;
 pub struct BranchCapture<'a> {
     pub signal: &'a std::sync::atomic::AtomicUsize,
     pub escape_non_utf8: bool,
+    pub review_deleted_images: bool,
 }
 
 pub struct Repository {
@@ -118,6 +119,7 @@ pub struct Candidate {
     pub omitted: (usize, usize),
     pub evidence: Spool,
     pub files: Vec<crate::plan::FileSpan>,
+    pub images: crate::images::Images,
     pub mixed: BTreeMap<String, crate::local::Record>,
 }
 
@@ -814,6 +816,7 @@ impl Repository {
         let mut omitted = 0;
         let mut evidence = Spool::new(&self.root)?;
         let mut files = Vec::new();
+        let mut images = crate::images::Images::default();
         while let Some(header) = entries.next() {
             let fields: Vec<_> = std::str::from_utf8(header)
                 .map_err(io::Error::other)?
@@ -919,7 +922,19 @@ impl Repository {
                 }
                 Ok(())
             };
+            let image = branch
+                .as_ref()
+                .filter(|scope| *kind != "D" || scope.review_deleted_images)
+                .and_then(|_| crate::images::Format::from_path(path));
+            let sides = [(*old, *before), (*new, *after)];
             let mut binary = binary_paths.contains(path);
+            let attachment = image
+                .map(|format| {
+                    images
+                        .checked_sizes(self, sides)
+                        .map(|sizes| (format, sizes))
+                })
+                .transpose()?;
             if !binary {
                 for (mode, oid) in [(*old, *before), (*new, *after)] {
                     if mode == "000000" {
@@ -936,6 +951,13 @@ impl Repository {
                 }
             }
             if binary {
+                if let Some((format, sizes)) = attachment {
+                    images.capture(self, path, format, kind, sides, sizes)?;
+                    evidence.append(&format!("Binary image {} changed ({kind}, {old} {before} -> {new} {after}). See the attached image versions.\n", serde_json::to_string(path)?))?;
+                    span.projected_binary = !binary_paths.contains(path);
+                    files.push(span);
+                    continue;
+                }
                 if *kind != "D" {
                     return Err(io::Error::other(
                         "candidate includes an unsupported binary change",
@@ -992,6 +1014,7 @@ impl Repository {
             omitted: (omitted, 0),
             evidence,
             files,
+            images,
             mixed: BTreeMap::new(),
         })
     }

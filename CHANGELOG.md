@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Codex branch reviews attach the committed PNG, JPEG and WebP versions on every pass. Add `--review-deleted-images` to include former pixels.
+
 * Committed binary deletions can be reviewed using their path, mode and object ID. Ordinary text capture verifies both blobs and spools the Git hunks directly.
 
 * Branch, commit and local reviews omit sensitive text before inference. Ordinary tracked configuration and documented examples remain reviewable. Modified committed files send only their Git hunks.

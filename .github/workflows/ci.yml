@@ -150,6 +150,12 @@ jobs:
             if [[ -n "$system_install" ]]; then sudo rm -r -- "$system_install"; fi
           }
           trap cleanup EXIT
+          if [[ "$RUNNER_OS" == Linux && "$RUNNER_ARCH" == X64 ]]; then
+            python3 -m venv "$install_root/image-oracle"
+            export AUTOREVIEW_IMAGE_ORACLE_PYTHON="$install_root/image-oracle/bin/python"
+            "$AUTOREVIEW_IMAGE_ORACLE_PYTHON" -m pip install --only-binary :all: --no-deps \
+              --require-hashes -r scripts/qualification-packages/image-oracle.txt
+          fi
           cp scripts/qualification-packages/package{,-lock}.json "$install_root/"
           (cd "$install_root" && npm ci --no-audit --no-fund --ignore-scripts)
           cli="$install_root/node_modules/.bin/openclaw"

@@ -175,6 +175,7 @@ pub struct Runner<'a> {
     binary: PathBuf,
     path: std::ffi::OsString,
     settings: &'a Settings,
+    images: &'a crate::images::Images,
     profile: Option<PathBuf>,
     codex_login: Option<codex_login::FileLogin>,
     first_stage: Option<Box<Value>>,
@@ -244,7 +245,12 @@ fn external_profile(
 }
 
 impl<'a> Runner<'a> {
-    pub fn new(repo: &Repository, bin: &Path, settings: &'a Settings) -> io::Result<Self> {
+    pub fn new(
+        repo: &Repository,
+        bin: &Path,
+        settings: &'a Settings,
+        images: &'a crate::images::Images,
+    ) -> io::Result<Self> {
         let temp = crate::spool::temp_root(&repo.root)?;
         let mut builder = tempfile::Builder::new();
         builder.prefix("autoreview-engine-");
@@ -338,6 +344,7 @@ impl<'a> Runner<'a> {
             binary,
             path: repo.path.clone(),
             settings,
+            images,
             first_stage: None,
             profile,
             codex_login,
@@ -846,9 +853,18 @@ impl<'a> Runner<'a> {
         .arg("--output-schema")
         .arg(r.join("schema.json"))
         .arg("--output-last-message")
-        .arg(&out)
-        .arg("-")
-        .stdin(stdin);
+        .arg(&out);
+        for path in self
+            .images
+            .stage(result_dir.path())
+            .map_err(|_| Failure::new("source_changed"))?
+        {
+            cmd.arg("--image").arg(path);
+        }
+        if !self.images.is_empty() {
+            cmd.arg("--");
+        }
+        cmd.arg("-").stdin(stdin);
         let mut display = self
             .settings
             .stream
