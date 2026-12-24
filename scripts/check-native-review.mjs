@@ -1,5 +1,6 @@
 import { qualifyTabular, tabularReport } from "./fixtures/tabular-branch.mjs";
 import { qualifyUnborn } from "./fixtures/unborn-local.mjs";
+import { qualifyBranchIdentity } from "./fixtures/branch-identity.mjs";
 import { qualifyFileLogin, loginEndpoints } from "./fixtures/codex-file-login.mjs";
 import { qualifyCompressed } from "./fixtures/compressed-branch.mjs";
 import { referenceRelease } from "./reference-release.mjs";
@@ -22,7 +23,8 @@ const loginOnly=input[0]==="--login-smoke";
 const tabularOnly=input[0]==="--tabular-smoke";
 const streamOnly=input[0]==="--stream-smoke";
 const unbornOnly=input[0]==="--unborn-smoke";
-if (smoke || compressedOnly || loginOnly || tabularOnly || streamOnly || unbornOnly) input.shift();
+const identityOnly=input[0]==="--identity-smoke";
+if (smoke || compressedOnly || loginOnly || tabularOnly || streamOnly || unbornOnly || identityOnly) input.shift();
 const [nativeArg, vendorArg, gitArg, ...oracles] = input;
 const npmLauncher=nativeArg?.endsWith(".cjs");
 const releases = oracles.map(referenceRelease);
@@ -238,6 +240,7 @@ try {
   const checkLogin = () => qualifyFileLogin({env,home,repo,review,jsonPath,state:loginState,requests:()=>requests});
   const checkTabular = () => qualifyTabular({repo,runGit,review,jsonPath,oracles,releases,requests:()=>requests});
   const checkUnborn = () => qualifyUnborn({root,home,source,runGit,review,jsonPath,oracles,requests:()=>requests,bind:fn=>{changeUnborn=fn;}});
+  const checkIdentity = () => qualifyBranchIdentity({root,home,runGit,review,oracles,releases,requests:()=>requests});
   const stageArgs = (name) => {
     // The released sidecar deliberately refuses a world-writable ancestor.
     stageRoot ??= mkdtempSync(join(realpathSync(homedir()), ".autoreview-stage-qualification-"));
@@ -298,7 +301,7 @@ try {
     assert.ok(performance.now()-started<11_000,"unread operator stdout blocked child cleanup");
     checkStage(args,"engine_timeout");
   }
-  if (unbornOnly) { await checkUnborn(); } else if (streamOnly) {
+  if (identityOnly) { await checkIdentity(); } else if (unbornOnly) { await checkUnborn(); } else if (streamOnly) {
     writeFileSync(filename,source.replace(">= 100","> 100"));runGit("commit","-qam","streaming defect");
     await checkStream();
     await checkRetryStage();
@@ -513,6 +516,7 @@ with m['capture_storage'](Path.cwd()) if 'capture_storage' in m else nullcontext
   await checkCompressed();
   await checkTabular();
   await checkUnborn();
+  if (releases.includes("v0.12.0")) await checkIdentity();
   console.log(JSON.stringify({large_commit_comparison:true,multi_pass_staged:true,final_pass_missing:true,foreign_record_rejected:true,branch_merge_base:true,mixed_index:true,mixed_rejection:true,local_timeout:true,local_mutation:true,oracle_releases:releases,os:process.platform,arch:process.arch,vendor:basename(vendor),requests,clean_ms:cleanMs,findings_ms:findingsMs,clean_cli_maxrss_bytes:cleanRss,findings_cli_maxrss_bytes:findingsRss,
     clean:true,findings:"discount.js:3",scope:"incomplete",mutation:true,timeout:true,interrupt:true,python_on_path:false}));
   }}

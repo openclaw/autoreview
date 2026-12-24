@@ -784,7 +784,15 @@ pub fn run(args: &[String], signal: &AtomicUsize, output: &mut dyn io::Write) ->
         )
     };
     if opt.dry {
+        let identity = if opt.mode == "branch" && !opt.escape_non_utf8 {
+            candidate.plain_branch_identity(&repo, opt.base.as_deref().unwrap(), signal)?
+        } else {
+            None
+        };
         check(&runner, &plan.evidence_hash, true).map_err(|f| io::Error::other(f.reason))?;
+        if let Some(identity) = identity {
+            writeln!(output, "bundle identity: {identity}")?;
+        }
         return Ok(0);
     }
     let mut reports = Vec::with_capacity(plan.passes.len());

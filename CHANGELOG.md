@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Plain-text branch dry-runs print the v0.12.0 bundle identity for assignment manifests. The digest includes the operator's original base label, Git's diffstat and the full patch.
+
 * Local and automatic reviews work before the first commit. A staged-only defect stays attributable to the index, and creating or changing the unborn branch during review preserves the previous report.
 
 * Codex displays streamed review progress and can export first-attempt local observations on private POSIX storage. Timeout, interruption and fallback retain distinct stage evidence.

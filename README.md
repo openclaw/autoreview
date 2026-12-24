@@ -52,6 +52,8 @@ Branch reviews can compare committed `.sql.gz` and `.json.gz` archives. Each sid
 
 For a branch containing legacy CSV or TSV text, use `--escape-non-utf8`. The review shows each invalid byte as `\xNN` and doubles literal backslashes in that file’s hunks. Findings use the original path and line. Binary additions and modifications are refused. A binary deletion carries its committed identity.
 
+For a regular-text branch, a successful `--dry-run` prints the merge base, head and SHA-256 of the released branch bundle. Preserve the base argument's original spelling when preparing an assignment manifest. Explicit `--review-batches` execution remains open.
+
 ## Run Pi or Claude Code
 
 Use `--engine pi` with Pi 0.79.0 or newer, or `--engine claude` with Claude Code 2.1.169 or newer. Claude Fable requires 2.1.170. Select the binary with `--pi-bin` or `--claude-bin`. Both use the same native commit, branch and local capture and report paths as Codex.

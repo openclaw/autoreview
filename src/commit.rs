@@ -34,6 +34,71 @@ pub struct Candidate {
 }
 
 impl Candidate {
+    /// v1 assignment manifests name the released branch diff, including the
+    /// operator's base label and Git's diffstat. The review spool can instead
+    /// hold complete blob pairs or decoded projections and has its own digest.
+    pub fn plain_branch_identity(
+        &self,
+        repo: &Repository,
+        base_label: &str,
+        signal: &std::sync::atomic::AtomicUsize,
+    ) -> io::Result<Option<serde_json::Value>> {
+        if self
+            .paths
+            .iter()
+            .any(|path| compressed::kind(path).is_some())
+        {
+            return Ok(None);
+        }
+        let base = self
+            .parent
+            .as_deref()
+            .ok_or_else(|| io::Error::other("missing branch merge base"))?;
+        let mut digest = Sha256::new();
+        digest.update(format!("# Branch Diff\n\nbase: {base_label}\n\n"));
+        // Hash Git's byte stream directly so large diffs need no second spool.
+        for format in ["--stat", "--patch"] {
+            let args = [
+                "-c",
+                "diff.suppressBlankEmpty=false",
+                "diff-tree",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-renames",
+                "--no-color",
+                "--no-abbrev",
+                "--submodule=short",
+                "--ignore-submodules=none",
+                "--root",
+                "--no-commit-id",
+                "-r",
+                format,
+                "--end-of-options",
+                base,
+                &self.commit,
+            ];
+            repo.stream(&args, None, |mut input| {
+                let mut block = [0_u8; 64 * 1024];
+                loop {
+                    if signal.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+                        return Err(io::Error::other("branch identity capture interrupted"));
+                    }
+                    let n = input.read(&mut block)?;
+                    if n == 0 {
+                        return Ok(());
+                    }
+                    digest.update(&block[..n]);
+                }
+            })?;
+            if format == "--stat" {
+                digest.update(b"\n\n");
+            }
+        }
+        Ok(Some(
+            serde_json::json!({"base":base, "head":self.commit, "bundle_sha256":hex::encode(digest.finalize())}),
+        ))
+    }
+
     /// Keep the ordinary single-prompt input unchanged. For larger images,
     /// Git's unified patch keeps both sides of a small change in the same hunk.
     pub fn prepare_commit_diffs(&mut self, repo: &Repository, capacity: usize) -> io::Result<()> {
