@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
-import { promisify } from "node:util";
+import { parseArgs, promisify } from "node:util";
+import { setTimeout as delay } from "node:timers/promises";
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import {
@@ -16,14 +17,27 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
-const [install, source, guest, wrong, legacy, image, phase] = process.argv
-  .slice(2)
-  .map((p, i) => (i >= 5 ? p : resolve(p)));
-assert.ok(
-  image && legacy && wrong && guest && source && install,
-  "usage: node scripts/check-plugin-guest.mjs <npm-install> <OpenClaw tool.ts> <Linux x64 skill> <incompatible skill> <released Python skill> <local Debian SCM image> [native|legacy]",
+const { positionals, values } = parseArgs({
+  allowPositionals: true,
+  options: {
+    phase: { type: "string" },
+    "previous-native": { type: "string" },
+  },
+});
+const [install, source, guest, wrong, legacy, image] = positionals.map((p, i) =>
+  i === 5 ? p : resolve(p),
 );
-assert.ok(!phase || ["native", "legacy"].includes(phase), "unknown guest qualification phase");
+const phase = values.phase;
+assert.ok(
+  positionals.length === 6,
+  "usage: node scripts/check-plugin-guest.mjs <npm-install> <OpenClaw tool.ts> <Linux x64 skill> <incompatible skill> <released Python skill> <local Debian SCM image> [--previous-native <pre-protocol Linux skill>] [--phase native|legacy|lifecycle]",
+);
+assert.ok(
+  !phase || ["native", "legacy", "lifecycle"].includes(phase),
+  "unknown guest qualification phase",
+);
+let stalled = false,
+  closedStall = false;
 const root = realpathSync(mkdtempSync(join(tmpdir(), "autoreview-plugin-e2e-")));
 const dockerEnv = { PATH: process.env.PATH, HOME: process.env.HOME };
 if (process.env.DOCKER_HOST) dockerEnv.DOCKER_HOST = process.env.DOCKER_HOST;
@@ -61,6 +75,12 @@ const server = createServer(async (req, res) => {
     assert.ok(!(body.tools || []).length);
     assert.ok(JSON.stringify(body.messages).includes("return total > 100;"));
     calls++;
+    if (stalled) {
+      res.on("close", () => {
+        closedStall = true;
+      });
+      return;
+    }
     const message = { role: "assistant", content: JSON.stringify(report) },
       base = { id: "chatcmpl-fixture", created: 1, model: body.model };
     if (!body.stream) {
@@ -146,6 +166,8 @@ try {
     [legacy, "/skills/legacy"],
     [gitBin, "/bin-review"],
   ];
+  if (values["previous-native"])
+    mounts.push([resolve(values["previous-native"]), "/skills/previous"]);
   docker([
     "run",
     "--detach",
@@ -268,13 +290,14 @@ try {
       },
     },
   };
-  const execute = () =>
-    createAutoReviewTool(context).execute("review", {
+  let createTool = createAutoReviewTool;
+  const execute = (budget = 90) =>
+    createTool(context).execute("review", {
       mode: "commit",
       commit: "HEAD",
       maxPriority: "P2",
       model: "fixture/reviewer",
-      timeoutSeconds: 90,
+      timeoutSeconds: budget,
     });
   assert.equal((await execGuest(["/bin/uname", "-m"])).stdout.trim(), "x86_64");
   assert.notEqual(
@@ -285,7 +308,21 @@ try {
     selected = kind;
     context.sandbox.installedSkillRoots.autoreview = "/skills/" + kind;
   };
-  if (phase !== "legacy") {
+  if (values["previous-native"]) {
+    select("previous");
+    const valid = await execGuest([
+      "/skills/previous/scripts/autoreview",
+      "skill",
+      "verify",
+      "--dir",
+      "/skills/previous",
+    ]);
+    assert.equal(valid.code, 0, valid.stderr);
+    await assert.rejects(execute(), /verify its installed guest helper/);
+    assert.equal(admissions, 0);
+    assert.equal(calls, 0);
+  }
+  if (phase !== "legacy" && phase !== "lifecycle") {
     select("wrong");
     await assert.rejects(execute, /verify its installed guest helper/);
     assert.equal(admissions, 0);
@@ -301,9 +338,8 @@ try {
     assert.equal(checks, 1, "the SDK must check revocation at its actual beforeInput callback");
     revoke = false;
   }
-  const kinds =
-    phase === "legacy" ? ["legacy"] : phase === "native" ? ["native"] : ["native", "legacy"];
-  for (const kind of kinds) {
+  let publishedCalls = 0;
+  async function verifyFinding(kind) {
     select(kind);
     const result = await execute();
     assert.equal(result.details.report.findings[0].code_location.line, 3);
@@ -311,15 +347,60 @@ try {
     assert.deepEqual(result.details.status.effective_models, ["fixture/reviewer"]);
     console.log(kind + " guest returned the scoped finding at discount.js:3");
   }
+  if (!phase) {
+    const released = join(install, "node_modules/openclaw/dist/extensions/autoreview/api.js");
+    createTool = (await import(pathToFileURL(released).href)).createAutoReviewTool;
+    await verifyFinding("legacy");
+    publishedCalls++;
+    const admittedBeforeSwitch = admissions;
+    select("native");
+    await assert.rejects(execute(), (error) => error instanceof Error && error.message.length > 0);
+    assert.equal(
+      admissions,
+      admittedBeforeSwitch,
+      "the released plugin must visibly refuse a native-only skill before admission",
+    );
+    assert.equal(calls, publishedCalls);
+    createTool = createAutoReviewTool;
+  }
+  const kinds =
+    phase === "lifecycle"
+      ? []
+      : phase === "legacy"
+        ? ["legacy"]
+        : phase === "native"
+          ? ["native"]
+          : ["legacy", "native", "legacy"];
+  for (const kind of kinds) await verifyFinding(kind);
   if (providerFailure) throw providerFailure;
-  assert.equal(calls, kinds.length);
-  assert.equal(admissions, kinds.length + (phase === "legacy" ? 0 : 2));
-  const leftover = await execGuest([
-    "/bin/sh",
-    "-c",
-    'for entry in /tmp/openclaw-autoreview-*; do [ ! -e "$entry" ] || exit 1; done',
-  ]);
-  assert.equal(leftover.code, 0);
+  assert.equal(calls, kinds.length + publishedCalls);
+  const denials = phase === "legacy" || phase === "lifecycle" ? 0 : 2;
+  assert.equal(admissions, kinds.length + publishedCalls + denials);
+  if (!phase || phase === "lifecycle") {
+    select("native");
+    const before = calls;
+    stalled = true;
+    await assert.rejects(execute(30), /timeoutSeconds budget/);
+    assert.equal(
+      calls,
+      before + 1,
+      "timeout must occur after the real provider received the input",
+    );
+  }
+  const end = Date.now() + 12_000;
+  for (;;) {
+    const clean = await execGuest([
+      "/bin/sh",
+      "-c",
+      'for entry in /tmp/openclaw-autoreview-*; do [ ! -e "$entry" ] || exit 1; done; ! /bin/ps -C autoreview -o pid= | /bin/grep -q "[0-9]"',
+    ]);
+    if (clean.code === 0 && (!stalled || closedStall)) break;
+    assert.ok(
+      Date.now() < end,
+      "the guest operation, helper or reviewer connection survived cleanup",
+    );
+    await delay(150);
+  }
   console.log(
     "Cross-platform plugin qualification passed with a read-only Linux x64 guest and restricted host CLI",
   );
