@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {execFileSync} from "node:child_process";
 import {createHash} from "node:crypto";
-import {copyFileSync, createReadStream, createWriteStream, existsSync, mkdirSync, mkdtempSync, rmSync, statSync} from "node:fs";
+import {constants, copyFileSync, createReadStream, createWriteStream, existsSync, mkdirSync, mkdtempSync, rmSync, statSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join, resolve} from "node:path";
 import {Readable} from "node:stream";
@@ -24,7 +24,7 @@ const claudeDigests = {
   "win32-arm64":"m/PZ8nO0Fi6FB7DpTFeHVln1useFjEEDXF1wVylxl34+Kf78s2KJVCNKozF/b/MO6jjVkewFQl+1hW5xZkaV7A==",
   "win32-x64":"g2aYBzYM5YTDio0ulAoGIGgtGRMa08WAecer4wuOUrKPwVPRfyRdmoZI01BNS8jF9yupDmQycBMuBcVui/VGNw==",
 };
-const [engine, helper, native] = process.argv.slice(2);
+const [engine, helper, native, retainBinary] = process.argv.slice(2);
 assert.ok(["claude","pi","amp"].includes(engine) && helper && native);
 const windows = process.platform === "win32";
 const pi = engine === "pi";
@@ -91,4 +91,5 @@ try {
     execFileSync(process.execPath,[...args,"--claude-tools","default"],{stdio:"inherit"});
     execFileSync(process.execPath,[...args,"--claude-tools","WebFetch(domain:example.invalid)"],{stdio:"inherit"});
   }
+  if (retainBinary) copyFileSync(binary,retainBinary,constants.COPYFILE_EXCL);
 } finally {rmSync(dir,{recursive:true,force:true});}

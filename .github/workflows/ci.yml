@@ -102,7 +102,10 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then native+=.exe; fi
           helper=target/qualification-current/skills/autoreview/scripts/autoreview
           node scripts/check-engine-package.mjs pi "$helper" "$native"
-          node scripts/check-engine-package.mjs claude "$helper" "$native"
+          mkdir target/qualification-installed
+          claude=target/qualification-installed/claude
+          if [[ "$RUNNER_OS" == Windows ]]; then claude+=.exe; fi
+          node scripts/check-engine-package.mjs claude "$helper" "$native" "$claude"
       - name: Exercise native OpenClaw configuration and failure contracts
         if: runner.os != 'Windows'
         run: node scripts/check-openclaw-contract.mjs target/release/autoreview
@@ -194,8 +197,13 @@ jobs:
           [[ ${#archives[@]} == 1 && -f "${archives[0]}" ]]
           mkdir "$install_root/autoreview"
           tar -xzf "${archives[0]}" -C "$install_root/autoreview"
+          claude=target/qualification-installed/claude
+          if [[ "$RUNNER_OS" == Windows ]]; then claude+=.exe; fi
+          git_bin=$(command -v git)
+          if [[ "$RUNNER_OS" == Windows && "$git_bin" != *.exe ]]; then git_bin+=.exe; fi
+          node scripts/check-operator-skill.mjs "$install_root/autoreview/${native##*/}" "$codex_bin" "$claude" "$git_bin"
           node scripts/check-codex-provider.mjs "$install_root/autoreview/${native##*/}" "$codex_bin" "$(command -v git)"
-          node scripts/check-codex-provider.mjs "$install_root/autoreview/${native##*/}" "$codex_bin" "$(command -v git)" --hostname-only
+          node scripts/check-codex-provider.mjs "$install_root/autoreview/${native##*/}" "$codex_bin" "$git_bin" --hostname-only
           node scripts/check-native-review.mjs "$install_root/autoreview/${native##*/}" "$codex_bin" "$(command -v git)" "$helper" target/qualification-current/skills/autoreview/scripts/autoreview
       - name: Compare native and released POSIX guest review outcomes
         if: runner.os != 'Windows'
