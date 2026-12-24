@@ -5,6 +5,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use crate::spool::{Spool, read_range};
 use sha1::{Digest, Sha1};
 use sha2::Sha256;
 
@@ -18,7 +19,7 @@ pub struct Candidate {
     pub commit: String,
     pub parent: Option<String>,
     pub paths: BTreeSet<String>,
-    pub evidence: String,
+    pub evidence: Spool,
     pub files: Vec<crate::plan::FileSpan>,
     pub mixed: BTreeMap<String, crate::local::Record>,
 }
@@ -30,15 +31,19 @@ impl Candidate {
         if self.evidence.len() <= capacity {
             return Ok(());
         }
-        let original = std::mem::take(&mut self.evidence);
+        let original_len = self.evidence.len();
+        let mut original = self.evidence.reader()?;
+        let mut frozen = Spool::new(&repo.root)?;
         let mut spans = vec![];
         for (i, capture) in self.files.iter().enumerate() {
-            let end = self.files.get(i + 1).map_or(original.len(), |f| f.start());
-            let body = &original[capture.start()..end];
-            let mut next = crate::plan::FileSpan::new(&capture.path, self.evidence.len());
+            let end = self.files.get(i + 1).map_or(original_len, |f| f.start());
+            let range = capture.start()..end;
+            let mut next = crate::plan::FileSpan::new(&capture.path, frozen.len());
             // Multi-pass framing also consumes prompt bytes.
-            if body.len() <= capacity.saturating_sub(crate::plan::PASS_HEADER_BYTES) {
-                self.evidence.push_str(body);
+            if range.len() <= capacity.saturating_sub(crate::plan::PASS_HEADER_BYTES) {
+                let mut bytes = Vec::with_capacity(range.len());
+                read_range(&mut original, range, &mut bytes)?;
+                frozen.append(std::str::from_utf8(&bytes).map_err(io::Error::other)?)?;
             } else {
                 let mut args = vec![
                     "diff-tree",
@@ -59,24 +64,15 @@ impl Candidate {
                     args.push(parent);
                 }
                 args.extend([&self.commit, "--", &capture.path]);
-                let patch = repo.read(
-                    &args,
-                    crate::plan::CAPTURE_LIMIT.saturating_sub(self.evidence.len()),
-                )?;
-                if patch.is_empty() {
+                next.section(frozen.len(), "committed diff", true);
+                let count = repo.stream(&args, None, |input| frozen.append_text(input, |_| {}))?;
+                if count == 0 {
                     return Err(io::Error::other("missing unified diff for changed file"));
                 }
-                next.section(self.evidence.len(), "committed diff", true);
-                self.evidence
-                    .push_str(std::str::from_utf8(&patch).map_err(io::Error::other)?);
-            }
-            if self.evidence.len() > crate::plan::CAPTURE_LIMIT {
-                return Err(io::Error::other(
-                    "candidate exceeds the native capture limit",
-                ));
             }
             spans.push(next);
         }
+        self.evidence = frozen;
         self.files = spans;
         Ok(())
     }
@@ -144,6 +140,24 @@ impl Repository {
         limit: usize,
         home: Option<&Path>,
     ) -> io::Result<Vec<u8>> {
+        self.stream(args, home, |input| {
+            let mut bytes = Vec::new();
+            input.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+            if bytes.len() > limit {
+                return Err(io::Error::other(
+                    "Git output exceeds the native metadata limit",
+                ));
+            }
+            Ok(bytes)
+        })
+    }
+
+    pub(crate) fn stream<T>(
+        &self,
+        args: &[&str],
+        home: Option<&Path>,
+        consume: impl FnOnce(std::process::ChildStdout) -> io::Result<T>,
+    ) -> io::Result<T> {
         let mut cmd = Command::new(&self.git);
         cmd.env_clear().env("PATH", &self.path);
         for key in ["SystemRoot", "WINDIR", "TEMP", "TMP", "TMPDIR"] {
@@ -186,30 +200,19 @@ impl Repository {
             .stderr(Stdio::null())
             .stdout(Stdio::piped())
             .spawn()?;
-        let mut bytes = Vec::new();
-        let result = child
-            .stdout
-            .take()
-            .unwrap()
-            .take(limit as u64 + 1)
-            .read_to_end(&mut bytes);
-        if result.is_err() || bytes.len() > limit {
+        let result = consume(child.stdout.take().unwrap());
+        if result.is_err() {
             let _ = child.kill();
         }
         let status = child.wait()?;
-        result?;
-        if bytes.len() > limit {
-            return Err(io::Error::other(
-                "Git output exceeds the native capture limit",
-            ));
-        }
+        let value = result?;
         if !status.success() {
             return Err(io::Error::other(format!(
                 "git {} failed ({status})",
                 args[0]
             )));
         }
-        Ok(bytes)
+        Ok(value)
     }
 
     fn require_external(&self, p: &Path) -> io::Result<()> {
@@ -512,7 +515,7 @@ impl Repository {
         };
         let mut entries = records.split(|b| *b == 0).filter(|_| !records.is_empty());
         let mut paths = BTreeSet::new();
-        let mut evidence = String::new();
+        let mut evidence = Spool::new(&self.root)?;
         let mut files = Vec::new();
         while let Some(header) = entries.next() {
             let fields: Vec<_> = std::str::from_utf8(header)
@@ -550,39 +553,30 @@ impl Repository {
                 return Err(io::Error::other("duplicate change path"));
             }
             let span = crate::plan::FileSpan::new(path, evidence.len());
-            evidence.push_str(&format!(
+            evidence.append(&format!(
                 "\nfile {} mode {old} -> {new}\n",
                 serde_json::to_string(path)?
-            ));
+            ))?;
             for (side, oid, mode) in [("parent", *before, *old), ("commit", *after, *new)] {
                 if mode == "000000" {
-                    evidence.push_str(&format!("{side}: absent\n"));
+                    evidence.append(&format!("{side}: absent\n"))?;
                     continue;
                 }
-                let bytes = self.read(
-                    &["cat-file", "blob", oid],
-                    limit.saturating_sub(evidence.len()),
-                )?;
-                verify_object("blob", &bytes, oid)?;
-                let body = std::str::from_utf8(&bytes).map_err(|_| {
-                    io::Error::other("non-UTF-8 blob outside native text admission")
+                let size = self.read(&["cat-file", "-s", oid], 32)?;
+                let size = std::str::from_utf8(&size)
+                    .map_err(io::Error::other)?
+                    .trim_end()
+                    .parse()
+                    .map_err(io::Error::other)?;
+                evidence.append(&format!("{side} ({oid}, {size} UTF-8 bytes):\n"))?;
+                self.stream(&["cat-file", "blob", oid], None, |input| {
+                    if oid.len() == 40 {
+                        append_blob::<Sha1>(&mut evidence, input, size, oid)
+                    } else {
+                        append_blob::<Sha256>(&mut evidence, input, size, oid)
+                    }
                 })?;
-                if body
-                    .chars()
-                    .any(|c| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
-                {
-                    return Err(io::Error::other(
-                        "binary blob outside native text admission",
-                    ));
-                }
-                evidence.push_str(&format!("{side} ({oid}, {} UTF-8 bytes):\n", bytes.len()));
-                evidence.push_str(body);
-                evidence.push('\n');
-            }
-            if evidence.len() > limit {
-                return Err(io::Error::other(
-                    "candidate exceeds the native capture limit",
-                ));
+                evidence.append("\n")?;
             }
             files.push(span);
         }
@@ -595,6 +589,23 @@ impl Repository {
             mixed: BTreeMap::new(),
         })
     }
+}
+
+fn append_blob<D: Digest>(
+    spool: &mut Spool,
+    input: impl Read,
+    size: usize,
+    oid: &str,
+) -> io::Result<()> {
+    let mut hash = D::new();
+    hash.update(format!("blob {size}\0").as_bytes());
+    let count = spool.append_text(input, |bytes| hash.update(bytes))?;
+    if size != count || hex::encode(hash.finalize()) != oid {
+        return Err(io::Error::other(
+            "captured bytes do not match committed blob",
+        ));
+    }
+    Ok(())
 }
 
 struct CancelReader<'a, R> {

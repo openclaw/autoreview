@@ -11,6 +11,7 @@ mod plan;
 mod private;
 mod result;
 mod review;
+mod spool;
 mod verdict;
 
 use std::env;

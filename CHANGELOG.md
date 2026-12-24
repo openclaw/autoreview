@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* The native commit and branch routes stream admitted UTF-8 blobs and unified diffs into private temporary files. Reviews can deliver more than 64 MiB of committed text while holding one bounded prompt in memory. Local capture retains its 64 MiB limit.
+
 * Development qualification compares capture, terminal reports, mixed findings and POSIX guest submission against v0.12.0 and v0.9.1. Blank commit, base and output arguments fail before touching existing status files.
 * Native Codex reviews now split larger commit, branch and local text changes across bounded prompts. Multi-pass reports preserve per-pass conclusions, staged-only findings and their source records. A later reviewer failure preserves the previous report. Use `--max-review-passes` to limit calls before dispatch.
 * The development Codex runner can review explicit-base branches and local staged, unstaged and untracked regular text in one pass. Mixed local findings must bind their line and excerpt to the frozen index or working-tree version.

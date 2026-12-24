@@ -1,8 +1,9 @@
 use crate::commit::Candidate;
+use crate::spool::read_range;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io;
 use std::ops::Range;
 
 pub const CAPTURE_LIMIT: usize = 64 << 20;
@@ -62,22 +63,32 @@ pub struct Plan {
 #[derive(Default)]
 struct Position {
     line: usize,
-    line_start: usize,
+    column_bytes: usize,
+    row_prefix: Vec<u8>,
     hunk: Option<(usize, usize)>,
 }
 impl Position {
-    fn advance(&mut self, text: &str, from: usize, to: usize, diff: bool) {
-        for (offset, _) in text[from..to].match_indices('\n') {
-            let end = from + offset;
-            let row = &text[self.line_start..end];
+    fn advance(&mut self, part: &str, diff: bool) {
+        for piece in part.split_inclusive('\n') {
+            // Git's hunk coordinates use at most four machine integers. Keep
+            // their prefix across fragments, even for a multi-megabyte line.
             if diff {
-                if let Some(header) = row.strip_prefix("@@ -") {
+                let keep = (128 - self.row_prefix.len()).min(piece.len());
+                self.row_prefix.extend_from_slice(&piece.as_bytes()[..keep]);
+            }
+            self.column_bytes += piece.len();
+            if !piece.ends_with('\n') {
+                continue;
+            }
+            if diff {
+                if let Some(raw) = self.row_prefix.strip_prefix(b"@@ -") {
+                    let header = String::from_utf8_lossy(raw);
                     let number = |v: &str| v.split(',').next()?.parse::<usize>().ok();
                     self.hunk = header.split_once(" +").and_then(|(a, b)| {
                         Some((number(a)?, number(b.split_whitespace().next()?)?))
                     });
                 } else if let Some((old, new)) = &mut self.hunk {
-                    match row.as_bytes().first() {
+                    match self.row_prefix.first() {
                         Some(b'+') => *new += 1,
                         Some(b'-') => *old += 1,
                         Some(b' ') => {
@@ -89,14 +100,15 @@ impl Position {
                 }
             }
             self.line += 1;
-            self.line_start = end + 1;
+            self.column_bytes = 0;
+            self.row_prefix.clear();
         }
     }
 }
 
 struct Builder<'a> {
     prefix: &'a str,
-    evidence: &'a str,
+    evidence: &'a mut File,
     budget: usize,
     limit: usize,
     passes: Vec<Pass>,
@@ -143,10 +155,10 @@ impl Builder<'_> {
         let suffix = end..file_end;
         for (i, &(start, source, diff)) in file.sections.iter().enumerate() {
             let end = file.sections.get(i + 1).map_or(end, |s| s.0).min(end);
-            let section = &self.evidence[start..end];
+            let section_len = end - start;
             let mut pos = Position::default();
             let mut from = 0;
-            while from < section.len() {
+            while from < section_len {
                 let lines = pos.hunk.map_or(String::new(), |(old, new)| {
                     format!(", old line {old}, new line {new}")
                 });
@@ -154,22 +166,32 @@ impl Builder<'_> {
                     "Fragment of {}, {source}, section line {}, byte {} within line{lines}.\n",
                     serde_json::to_string(&file.path)?,
                     pos.line + 1,
-                    from - pos.line_start + 1
+                    pos.column_bytes + 1
                 );
                 let capacity = self
                     .budget
                     .saturating_sub(self.prefix.len() + context.len() + suffix.len());
-                let mut to = (from + capacity).min(section.len());
-                while !section.is_char_boundary(to) {
-                    to -= 1;
-                }
-                if to == from {
+                let mut bytes = Vec::new();
+                let requested = capacity.min(section_len - from);
+                read_range(
+                    self.evidence,
+                    start + from..start + from + requested,
+                    &mut bytes,
+                )?;
+                let part = match std::str::from_utf8(&bytes) {
+                    Ok(s) => s,
+                    Err(e) if e.error_len().is_none() && from + requested < section_len => {
+                        std::str::from_utf8(&bytes[..e.valid_up_to()]).map_err(io::Error::other)?
+                    }
+                    Err(e) => return Err(io::Error::other(e)),
+                };
+                if part.is_empty() {
                     return Err(io::Error::other(
                         "fragment framing or one UTF-8 character exceeds --max-prompt-bytes",
                     ));
                 }
-                if to < section.len() {
-                    let part = &section[from..to];
+                let mut to = from + part.len();
+                if to < section_len {
                     // Keep a following unified hunk together when the current
                     // pass already contains changes. A long first hunk still advances.
                     let hunk = diff.then(|| part.rfind("\n@@ -")).flatten().filter(|&i| {
@@ -189,7 +211,7 @@ impl Builder<'_> {
                     record.into_iter().cloned().collect(),
                     suffix.clone(),
                 )?;
-                pos.advance(section, from, to, diff);
+                pos.advance(&part[..to - from], diff);
                 from = to;
             }
         }
@@ -202,13 +224,13 @@ impl Builder<'_> {
 
 impl Plan {
     pub fn build(
-        candidate: &mut Candidate,
+        candidate: &Candidate,
         prefix: String,
         budget: usize,
         limit: usize,
-        mut spool: File,
     ) -> io::Result<Self> {
-        let evidence = std::mem::take(&mut candidate.evidence);
+        let evidence = &candidate.evidence;
+        let mut spool = evidence.reader()?;
         let reserve = if prefix.len() + evidence.len() > budget {
             PASS_HEADER_BYTES
         } else {
@@ -220,7 +242,7 @@ impl Plan {
             .ok_or_else(|| io::Error::other("review instructions exceed --max-prompt-bytes"))?;
         let mut builder = Builder {
             prefix: &prefix,
-            evidence: &evidence,
+            evidence: &mut spool,
             budget: usable,
             cursor: 0,
             limit,
@@ -254,33 +276,20 @@ impl Plan {
         if pending < evidence.len() || builder.passes.is_empty() {
             builder.push(pending..evidence.len(), String::new(), records, 0..0)?;
         }
-        let mut passes = builder.passes;
-        let total = passes.len();
-        for (i, p) in passes.iter_mut().enumerate() {
-            let mut hash = Sha256::new();
-            for part in [
-                &prefix,
-                &pass_header(i, total),
-                &p.context,
-                &evidence[p.range.clone()],
-                &evidence[p.suffix.clone()],
-            ] {
-                hash.update(part);
-            }
-            p.digest = hash.finalize().into();
-        }
-        // An anonymous spool holds the frozen bytes. Only the dispatched prompt
-        // is materialized again after planning and its digest is checked on read.
-        spool.write_all(evidence.as_bytes())?;
-        Ok(Self {
-            evidence_hash: Sha256::digest(evidence.as_bytes()).into(),
+        let mut plan = Self {
+            passes: builder.passes,
+            evidence_hash: evidence.digest(),
             spool,
             prefix,
-            passes,
-        })
+        };
+        for index in 0..plan.passes.len() {
+            let bytes = plan.prompt_bytes(index)?;
+            plan.passes[index].digest = Sha256::digest(bytes).into();
+        }
+        Ok(plan)
     }
 
-    pub fn render(&mut self, index: usize) -> io::Result<String> {
+    fn prompt_bytes(&mut self, index: usize) -> io::Result<Vec<u8>> {
         let p = &self.passes[index];
         let mut bytes = Vec::with_capacity(
             self.prefix.len()
@@ -292,16 +301,14 @@ impl Plan {
         bytes.extend_from_slice(self.prefix.as_bytes());
         bytes.extend_from_slice(pass_header(index, self.passes.len()).as_bytes());
         bytes.extend_from_slice(p.context.as_bytes());
-        for range in [&p.range, &p.suffix] {
-            if range.is_empty() {
-                continue;
-            }
-            let offset = bytes.len();
-            bytes.resize(offset + range.len(), 0);
-            self.spool.seek(SeekFrom::Start(range.start as u64))?;
-            self.spool.read_exact(&mut bytes[offset..])?;
-        }
-        if <[u8; 32]>::from(Sha256::digest(&bytes)) != p.digest {
+        read_range(&mut self.spool, p.range.clone(), &mut bytes)?;
+        read_range(&mut self.spool, p.suffix.clone(), &mut bytes)?;
+        Ok(bytes)
+    }
+
+    pub fn render(&mut self, index: usize) -> io::Result<String> {
+        let bytes = self.prompt_bytes(index)?;
+        if <[u8; 32]>::from(Sha256::digest(&bytes)) != self.passes[index].digest {
             return Err(io::Error::other("frozen review prompt changed"));
         }
         String::from_utf8(bytes).map_err(io::Error::other)
@@ -313,8 +320,11 @@ mod tests {
     use super::*;
     use crate::local::{Record, Version};
     use std::collections::BTreeMap;
+    use std::io::{Seek, Write};
 
-    fn candidate(evidence: String, file: FileSpan) -> Candidate {
+    fn candidate(text: String, file: FileSpan) -> Candidate {
+        let mut evidence = crate::spool::Spool::from_file(tempfile::tempfile().unwrap());
+        evidence.append(&text).unwrap();
         Candidate {
             commit: "test".into(),
             parent: None,
@@ -330,15 +340,8 @@ mod tests {
         let text = format!("@@ -7 +9 @@\n-old\n+{}\n", "🙂".repeat(200));
         let mut file = FileSpan::new("patch.js", 0);
         file.section(0, "staged diff", true);
-        let mut c = candidate(text.clone(), file);
-        let mut plan = Plan::build(
-            &mut c,
-            "scope\n".into(),
-            230,
-            32,
-            tempfile::tempfile().unwrap(),
-        )
-        .unwrap();
+        let c = candidate(text.clone(), file);
+        let mut plan = Plan::build(&c, "scope\n".into(), 230, 32).unwrap();
         let mut delivered = String::new();
         for i in 0..plan.passes.len() {
             let prompt = plan.render(i).unwrap();
@@ -380,17 +383,10 @@ mod tests {
                 },
             );
             c.files.push(FileSpan::new("tail.js", c.evidence.len()));
-            c.evidence.push_str("other file");
+            c.evidence.append("other file").unwrap();
             c
         };
-        let mut p = Plan::build(
-            &mut make(),
-            "scope\n".into(),
-            300,
-            PASS_LIMIT,
-            tempfile::tempfile().unwrap(),
-        )
-        .unwrap();
+        let mut p = Plan::build(&make(), "scope\n".into(), 300, PASS_LIMIT).unwrap();
         let mut joined = String::new();
         for i in 0..p.passes.len() - 1 {
             let message = p.render(i).unwrap();
@@ -403,15 +399,6 @@ mod tests {
         let i = p.passes.len() - 1;
         assert!(p.passes[i].records.is_empty());
         assert!(!p.render(i).unwrap().contains(context));
-        assert!(
-            Plan::build(
-                &mut make(),
-                "scope\n".into(),
-                100,
-                PASS_LIMIT,
-                tempfile::tempfile().unwrap()
-            )
-            .is_err()
-        );
+        assert!(Plan::build(&make(), "scope\n".into(), 100, PASS_LIMIT,).is_err());
     }
 }

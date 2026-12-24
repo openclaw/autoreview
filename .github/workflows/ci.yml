@@ -38,6 +38,9 @@ jobs:
         run: |
           bash scripts/check-capture-memory.sh target/release/autoreview
           node scripts/measure-capture.mjs target/release/autoreview
+      - name: Deliver large committed reviews through the native CLI
+        if: matrix.os == 'ubuntu-24.04'
+        run: node scripts/measure-review.mjs target/release/autoreview "$(command -v git)" 1 4 8 16 32 64
       - name: Fetch v0.9.1 reference
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

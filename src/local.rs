@@ -223,12 +223,7 @@ fn path_from_git(repo: &Repository, name: &str) -> io::Result<PathBuf> {
 // Git may run repository-configured clean filters even for ordinary working-tree
 // diffs. Read the index through a private Git directory with no executable drivers.
 fn local_git(repo: &Repository, base: &str) -> io::Result<TempDir> {
-    let temp = std::env::temp_dir();
-    if !temp.is_absolute() || temp.canonicalize()?.starts_with(&repo.root) {
-        return Err(io::Error::other(
-            "local capture needs an external temporary directory",
-        ));
-    }
+    let temp = crate::spool::temp_root(&repo.root)?;
     let keys = repo.read(
         &["config", "--includes", "--name-only", "--null", "--list"],
         1_000_000,
@@ -407,7 +402,7 @@ pub fn capture(
     if paths.is_empty() && !explicit {
         return Err(io::Error::other("no local changes to review"));
     }
-    let mut evidence = String::new();
+    let mut evidence = crate::spool::Spool::new(&repo.root)?;
     let mut files = Vec::new();
     let mut mixed = BTreeMap::new();
     for path in &paths {
@@ -441,8 +436,8 @@ pub fn capture(
         }
         if let Some(c) = a {
             span.section(evidence.len(), "staged diff", true);
-            evidence.push_str("\n# Staged Diff\n");
-            evidence.push_str(&c.patch);
+            evidence.append("\n# Staged Diff\n")?;
+            evidence.append(&c.patch)?;
         }
         let untracked_section;
         let working_patch = if new {
@@ -478,8 +473,8 @@ pub fn capture(
                 },
                 !new,
             );
-            evidence.push_str("\n# Unstaged Diff\n");
-            evidence.push_str(patch);
+            evidence.append("\n# Unstaged Diff\n")?;
+            evidence.append(patch)?;
         }
         if let (Some(c), Some(patch)) = (a, working_patch) {
             let before = Version::blob(
@@ -522,23 +517,23 @@ pub fn capture(
             hash.update(b"]");
             let id = hex::encode(hash.finalize());
             span.mixed_context = Some(evidence.len());
-            evidence.push_str(&format!(
+            evidence.append(&format!(
                 "\nMixed source {} record_id={id}\n",
                 ascii_json(path)
-            ));
+            ))?;
             for (label, v) in [("index", &index), ("working_tree", &working)] {
-                evidence.push_str(&format!(
+                evidence.append(&format!(
                     "{label} source_id={}\n{}\n",
                     v.id,
                     v.body.as_deref().unwrap_or("(absent)")
-                ));
+                ))?;
             }
-            evidence.push_str(&format!(
+            evidence.append(&format!(
                 "base source_id={}\nremoved base lines: {}\nremoved index lines: {}\n",
                 before.id,
                 serde_json::to_string(&index_removed)?,
                 serde_json::to_string(&working_removed)?
-            ));
+            ))?;
             mixed.insert(
                 path.clone(),
                 Record {

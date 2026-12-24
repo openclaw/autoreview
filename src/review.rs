@@ -6,7 +6,6 @@ use crate::{
     verdict,
 };
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
@@ -162,7 +161,7 @@ fn check_source(
     opt: &Options,
     candidate: &crate::commit::Candidate,
     base_pin: Option<&str>,
-    initial: &[u8],
+    initial: Option<&[u8]>,
     evidence_hash: &[u8; 32],
     signal: &AtomicUsize,
 ) -> Result<(), codex::Failure> {
@@ -192,11 +191,11 @@ fn check_source(
                 CAPTURE_LIMIT,
             )
             .is_ok_and(|now| {
-                <[u8; 32]>::from(Sha256::digest(now.evidence.as_bytes())) == *evidence_hash
+                now.evidence.digest() == *evidence_hash
                     && now.paths == candidate.paths
                     && now.mixed == candidate.mixed
             }))
-        || repo.snapshot(signal).ok().as_deref() != Some(initial)
+        || initial.is_some_and(|snapshot| repo.snapshot(signal).ok().as_deref() != Some(snapshot))
     {
         codex::interrupted(signal)?;
         return Err(codex::Failure::new("source_changed"));
@@ -268,17 +267,17 @@ pub fn run(args: &[String]) -> io::Result<u8> {
     }
     let runner = codex::Runner::new(&repo, Path::new(&opt.bin))?;
     let mut plan = Plan::build(
-        &mut candidate,
+        &candidate,
         prefix,
         opt.budget,
         opt.max_passes.min(PASS_LIMIT),
-        runner.spool()?,
     )?;
     eprintln!(
-        "autoreview {} {}: {} changed files, {} review pass(es)",
+        "autoreview {} {}: {} changed files, {} frozen bytes, {} review pass(es)",
         opt.mode,
         candidate.commit,
         candidate.paths.len(),
+        candidate.evidence.len(),
         plan.passes.len()
     );
     if let Err(f) = runner.preflight(&signal) {
@@ -293,13 +292,13 @@ pub fn run(args: &[String]) -> io::Result<u8> {
     if opt.dry {
         return Ok(0);
     }
-    let check = |digest: &[u8; 32]| {
+    let check = |digest: &[u8; 32], check_worktree: bool| {
         check_source(
             &repo,
             &opt,
             &candidate,
             base_pin.as_deref(),
-            &initial,
+            check_worktree.then_some(initial.as_slice()),
             digest,
             &signal,
         )
@@ -317,7 +316,10 @@ pub fn run(args: &[String]) -> io::Result<u8> {
                 );
             }
         };
-        if let Err(f) = check(&plan.evidence_hash) {
+        // A commit or branch pass reads only frozen Git objects. Check its
+        // refs on every pass and the full operator tree before delivery and
+        // publication. Local evidence remains mutable between deliveries.
+        if let Err(f) = check(&plan.evidence_hash, i == 0 || opt.mode == "local") {
             return failed(&outputs, f, (!usage.is_null()).then_some(&usage));
         }
         let mut attempt = None;
@@ -350,7 +352,7 @@ pub fn run(args: &[String]) -> io::Result<u8> {
         }
     }
     let (report, exit) = verdict::finish(reports, opt.expect, &usage);
-    if let Err(f) = check(&plan.evidence_hash) {
+    if let Err(f) = check(&plan.evidence_hash, true) {
         return failed(&outputs, f, Some(&usage));
     }
     destination::write(outputs.json.as_deref(), &report)?;

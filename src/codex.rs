@@ -116,17 +116,7 @@ pub struct Runner {
 const SCHEMA: &[u8] = include_bytes!("provider-schema.json");
 impl Runner {
     pub fn new(repo: &Repository, bin: &Path) -> io::Result<Self> {
-        let temp = env::temp_dir().canonicalize()?;
-        if temp.starts_with(&repo.root)
-            || (cfg!(target_os = "macos")
-                && ["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp"]
-                    .iter()
-                    .any(|s| temp.starts_with(s)))
-        {
-            return Err(io::Error::other(
-                "Codex needs a private temporary root outside the repository and macOS shared scratch",
-            ));
-        }
+        let temp = crate::spool::temp_root(&repo.root)?;
         let mut builder = tempfile::Builder::new();
         builder.prefix("autoreview-codex-");
         #[cfg(unix)]
@@ -229,10 +219,6 @@ impl Runner {
                 &format!("{key}={}", quote(&self.runtime.path().join(dir))),
             ]);
         }
-    }
-
-    pub fn spool(&self) -> io::Result<File> {
-        tempfile::tempfile_in(self.runtime.path())
     }
 
     pub fn preflight(&self, signal: &AtomicUsize) -> Result<(), Failure> {
