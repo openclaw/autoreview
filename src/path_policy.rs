@@ -62,12 +62,33 @@ fn env_name(name: &str, tracked: bool, last: bool) -> bool {
         || name.starts_with(".env_")
 }
 
+fn openssh_private_key(name: &str) -> bool {
+    // Branch capture uses the same suffix test before it attaches an image.
+    if crate::images::Format::from_path(name).is_some() {
+        return false;
+    }
+    let without_pub = name.strip_suffix(".pub").unwrap_or(name);
+    let stem = without_pub
+        .rsplit_once('.')
+        .map(|(stem, _)| stem)
+        .unwrap_or(without_pub);
+    let folded = stem.replace('-', "_");
+    matches!(
+        folded.as_str(),
+        "id_rsa" | "id_dsa" | "id_ecdsa" | "id_ed25519"
+    )
+}
+
 fn sensitive_name(name: &str, tracked: bool) -> bool {
+    classified_name(name, tracked, false)
+}
+
+fn classified_name(name: &str, tracked: bool, leaf: bool) -> bool {
     if env_name(name, tracked, true) || matches!(name, ".netrc" | ".git-credentials") {
         return true;
     }
-    let key = name.strip_suffix(".pub").unwrap_or(name);
-    if matches!(key, "id_rsa" | "id_dsa" | "id_ecdsa" | "id_ed25519")
+    // OpenSSH names apply to the file, not to a parent directory.
+    if (leaf && openssh_private_key(name))
         || name
             .rsplit_once('.')
             .is_some_and(|(_, s)| matches!(s, "pem" | "p12" | "pfx" | "key"))
@@ -126,7 +147,7 @@ fn document(parts: &[&str]) -> bool {
             )
             | ("specs", "rfcs", "0023-egress-proxy-credential-lifecycle")
     ) && file.ends_with(".md")
-        && !sensitive_name(&file.to_ascii_lowercase(), false)
+        && !classified_name(&file.to_ascii_lowercase(), false, true)
     {
         return true;
     }
@@ -262,12 +283,13 @@ pub fn sensitive(path: &str, tracked: bool, regular: bool) -> bool {
             return true;
         }
     }
-    if !dirs.iter().any(|d| env_name(d, tracked, false)) && !sensitive_name(name, tracked) {
+    if !dirs.iter().any(|d| env_name(d, tracked, false)) && !classified_name(name, tracked, true) {
         return false;
     }
     if parts.len() == 3
         && parts[..2] == [".github", "workflows"]
         && (parts[2].ends_with(".yml") || parts[2].ends_with(".yaml"))
+        && !openssh_private_key(name)
     {
         return false;
     }
@@ -321,5 +343,39 @@ mod tests {
             );
             assert_eq!(sensitive(&path, false, true), untracked, "untracked {path}");
         }
+    }
+
+    #[test]
+    fn hyphenated_openssh_private_key_names_are_sensitive() {
+        for name in [
+            "id_rsa",
+            "id-rsa",
+            "id-rsa.pub",
+            "id_rsa.txt",
+            "ID-ECDSA.txt",
+            "notes/id-dsa.txt",
+            "keys/id-ed25519.md",
+            "id_ed25519.pub",
+        ] {
+            assert!(sensitive(name, true, true), "tracked {name}");
+            assert!(sensitive(name, false, true), "untracked {name}");
+        }
+        assert!(!sensitive("readme.txt", true, true));
+        assert!(!sensitive("tokenizer.py", true, true));
+        for image in [
+            "id-rsa.png",
+            "id-ed25519.jpg",
+            "id_dsa.jpeg",
+            "id-ecdsa.webp",
+        ] {
+            assert!(!sensitive(image, true, true), "image {image}");
+        }
+        assert!(sensitive(".github/workflows/id-rsa.yml", true, true));
+        assert!(sensitive(".github/workflows/id-ed25519.yaml", false, true));
+        assert!(!sensitive(".github/workflows/secret-scan.yml", true, true));
+        assert!(!sensitive(".github/workflows/ci.yml", true, true));
+        assert!(sensitive("id-rsa.png.pub", true, true));
+        assert!(!sensitive("fixtures/id-rsa/design-tokens.json", true, true));
+        assert!(sensitive("fixtures/id-rsa/id-ed25519.txt", true, true));
     }
 }

@@ -90,8 +90,12 @@ impl Bundle {
             .as_deref()
             .ok_or_else(|| io::Error::other("missing branch merge base"))?;
         let head = &candidate.commit;
-        if candidate.paths.is_empty() || candidate.omitted != (0, 0) || !candidate.images.is_empty()
-        {
+        if candidate.omitted != (0, 0) {
+            return Err(io::Error::other(
+                "review-batches omitted a sensitive path from this committed range. Remove that file from the commits and regenerate the manifest. Rename the file only when it is confirmed benign.",
+            ));
+        }
+        if candidate.paths.is_empty() || !candidate.images.is_empty() {
             return Err(io::Error::other(
                 "review-batches requires a nonempty text-only range without omissions",
             ));
