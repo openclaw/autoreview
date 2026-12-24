@@ -15,9 +15,18 @@ fn quoted(bytes: &[u8]) -> String {
     percent_encode(bytes, QUOTE).to_string()
 }
 
-pub struct Redactor(Option<Regex>);
+pub struct Redactor {
+    proxy: Option<Regex>,
+    literal: Option<String>,
+}
 
 impl Redactor {
+    pub fn with_codex_credential(mut self) -> Self {
+        self.literal = std::env::var("CODEX_API_KEY")
+            .ok()
+            .filter(|s| !s.is_empty());
+        self
+    }
     pub fn from_env() -> io::Result<Self> {
         Self::new(
             [
@@ -89,7 +98,10 @@ impl Redactor {
             forms.insert(url);
         }
         if forms.is_empty() {
-            return Ok(Self(None));
+            return Ok(Self {
+                proxy: None,
+                literal: None,
+            });
         }
         forms.remove("");
         forms.extend(
@@ -138,18 +150,27 @@ impl Redactor {
             ));
         }
         // A bad or oversized expression must not publish credentials.
-        Ok(Self(Some(Regex::new(&patterns.join("|")).map_err(
-            |_| io::Error::other("could not initialize proxy output redaction"),
-        )?)))
+        Ok(Self {
+            proxy: Some(
+                Regex::new(&patterns.join("|"))
+                    .map_err(|_| io::Error::other("could not initialize proxy output redaction"))?,
+            ),
+            literal: None,
+        })
     }
 
     pub fn redact_report(&self, value: &mut Value) {
-        let Some(regex) = &self.0 else {
+        if self.proxy.is_none() && self.literal.is_none() {
             return;
-        };
+        }
         match value {
             Value::String(text) => {
-                if regex.is_match(text) {
+                if let Some(key) = &self.literal {
+                    if text.contains(key) {
+                        *text = text.replace(key, "[REDACTED]");
+                    }
+                }
+                if let Some(regex) = self.proxy.as_ref().filter(|r| r.is_match(text)) {
                     *text = regex
                         .replace_all(text, |caps: &Captures<'_>| {
                             format!(

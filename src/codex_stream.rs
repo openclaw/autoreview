@@ -4,7 +4,95 @@ use serde_json::{Value, json};
 use std::io::{self, Write};
 #[cfg(unix)]
 use std::path::Path;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    mpsc,
+};
 use std::time::{Duration, Instant};
+
+// The supervised thread must never enter an unbounded write to an operator
+// pipe. Duplicate the handles so a blocked writer holds no Rust stdio locks.
+// There is at most one in-flight line. Deadline/interruption ends the CLI
+// even when the operator keeps an unread pipe open.
+struct Sink {
+    send: mpsc::SyncSender<(bool, String)>,
+    done: mpsc::Receiver<io::Result<()>>,
+}
+impl Sink {
+    fn new() -> io::Result<Self> {
+        #[cfg(unix)]
+        let (mut stdout, mut stderr) = {
+            use std::os::fd::AsFd;
+            (
+                std::fs::File::from(io::stdout().as_fd().try_clone_to_owned()?),
+                std::fs::File::from(io::stderr().as_fd().try_clone_to_owned()?),
+            )
+        };
+        #[cfg(windows)]
+        let (mut stdout, mut stderr) = {
+            use std::os::windows::io::AsHandle;
+            (
+                std::fs::File::from(io::stdout().as_handle().try_clone_to_owned()?),
+                std::fs::File::from(io::stderr().as_handle().try_clone_to_owned()?),
+            )
+        };
+        let (send, lines) = mpsc::sync_channel::<(bool, String)>(1);
+        let (completed, done) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("autoreview-display".into())
+            .spawn(move || {
+                while let Ok((diagnostic, text)) = lines.recv() {
+                    let output = if diagnostic { &mut stderr } else { &mut stdout };
+                    // File writes directly to the duplicated OS stream. Syncing
+                    // an ordinary output file is outside its display contract.
+                    let result = output
+                        .write_all(text.as_bytes())
+                        .and_then(|()| output.flush());
+                    if completed.send(result).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self { send, done })
+    }
+    fn write(
+        &self,
+        stderr: bool,
+        text: String,
+        start: Instant,
+        timeout: Duration,
+        signal: &AtomicUsize,
+    ) -> io::Result<()> {
+        self.send
+            .send((stderr, text))
+            .map_err(|_| io::Error::other("stream writer exited"))?;
+        loop {
+            if signal.load(Ordering::Acquire) != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "stream interrupted",
+                ));
+            }
+            let remaining = timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "stream deadline exceeded",
+                ));
+            }
+            match self
+                .done
+                .recv_timeout(remaining.min(Duration::from_millis(20)))
+            {
+                Ok(result) => return result,
+                Err(mpsc::RecvTimeoutError::Timeout) => (),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(io::Error::other("stream writer exited"));
+                }
+            }
+        }
+    }
+}
 
 #[derive(Default)]
 struct Stage {
@@ -33,22 +121,20 @@ impl Stage {
 }
 
 pub struct Display {
+    sink: Sink,
     stage: Stage,
     hidden: usize,
     last_visible: Instant,
     redactor: Redactor,
-    key: Option<String>,
 }
 impl Display {
     pub fn new() -> io::Result<Self> {
         Ok(Self {
+            sink: Sink::new()?,
             stage: Stage::default(),
             hidden: 0,
             last_visible: Instant::now(),
-            redactor: Redactor::from_env()?,
-            key: std::env::var("CODEX_API_KEY")
-                .ok()
-                .filter(|s| !s.is_empty()),
+            redactor: Redactor::from_env()?.with_codex_credential(),
         })
     }
     pub fn launched(&mut self) {
@@ -68,7 +154,14 @@ impl Display {
         }
     }
 
-    pub fn row(&mut self, row: &[u8], stderr: bool) -> io::Result<()> {
+    pub fn row(
+        &mut self,
+        row: &[u8],
+        stderr: bool,
+        start: Instant,
+        timeout: Duration,
+        signal: &AtomicUsize,
+    ) -> io::Result<()> {
         let bit = if stderr { 2 } else { 1 };
         self.stage.delivered |= bit;
         let event = if stderr {
@@ -134,25 +227,12 @@ impl Display {
         };
         self.last_visible = Instant::now();
         self.stage.generated |= if generated { bit } else { 0 };
-        let text = if let Some(key) = &self.key {
-            text.replace(key, "[REDACTED]")
-        } else {
-            text
-        };
         let mut value = Value::String(text);
         self.redactor.redact_report(&mut value);
         let text = escaped(value.as_str().unwrap(), usize::MAX, true);
         // The sink always crosses the redaction boundary. Its successful
         // flush cannot attest delivery of the unmodified stage payload.
-        let write = |out: &mut dyn Write| {
-            out.write_all(text.as_bytes())?;
-            out.flush()
-        };
-        if stderr {
-            write(&mut io::stderr().lock())
-        } else {
-            write(&mut io::stdout().lock())
-        }
+        self.sink.write(stderr, text, start, timeout, signal)
     }
 
     pub fn finish(&self, failure: Option<&Failure>) -> Value {

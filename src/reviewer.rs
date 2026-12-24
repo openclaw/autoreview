@@ -1047,6 +1047,9 @@ fn codex_row(
     auth: &mut crate::codex::AuthStop,
     row: &[u8],
     stderr: bool,
+    start: Instant,
+    timeout: Duration,
+    signal: &AtomicUsize,
 ) -> io::Result<bool> {
     let Output::Codex(_, _, stream) = mode else {
         unreachable!()
@@ -1057,7 +1060,7 @@ fn codex_row(
     let stopped = auth.observe(row, stderr, Instant::now());
     if !stopped {
         if let Some(stream) = stream {
-            stream.row(row, stderr)?;
+            stream.row(row, stderr, start, timeout, signal)?;
         }
     }
     Ok(stopped)
@@ -1072,6 +1075,14 @@ fn supervise(
 ) -> Result<Vec<u8>, Failure> {
     interrupted(signal)?;
     let problem = |error: io::Error| {
+        if error.kind() == io::ErrorKind::TimedOut {
+            return Failure::new("timeout");
+        }
+        if error.kind() == io::ErrorKind::Interrupted {
+            if let Err(failure) = interrupted(signal) {
+                return failure;
+            }
+        }
         eprintln!("reviewer process supervision: {error}");
         Failure::new("engine_error")
     };
@@ -1144,13 +1155,22 @@ fn supervise(
         if let Some(log) = &mut diagnostics {
             match log.as_file().metadata() {
                 Ok(m) if m.len() > 2_000_000 => break Err(Failure::new("invalid_report")),
-                Ok(m) => match stderr_cursor.visit(log.as_file_mut(), m.len(), eof, |row| {
-                    codex_row(&mut mode, &mut auth_stop, row, true)
-                }) {
-                    Ok(true) => break Err(auth_failure()),
-                    Ok(false) => (),
-                    Err(e) => break Err(problem(e)),
-                },
+                Ok(m) => {
+                    let prior = stderr_cursor.offset;
+                    let result = stderr_cursor.visit(log.as_file_mut(), m.len(), eof, |row| {
+                        codex_row(&mut mode, &mut auth_stop, row, true, start, timeout, signal)
+                    });
+                    if stderr_cursor.offset > prior {
+                        if let Output::Codex(_, _, Some(display)) = &mut mode {
+                            display.read(true);
+                        }
+                    }
+                    match result {
+                        Ok(true) => break Err(auth_failure()),
+                        Ok(false) => (),
+                        Err(e) => break Err(problem(e)),
+                    }
+                }
                 Err(e) => break Err(problem(e)),
             }
         }
@@ -1158,9 +1178,18 @@ fn supervise(
             Ok(m) if m.len() > output_limit => break Err(Failure::new("invalid_report")),
             Ok(m) if stream.is_some() => {
                 let reader = stream.as_mut().unwrap().as_file_mut();
-                match stdout_cursor.visit(reader, m.len(), eof, |row| {
+                let prior = stdout_cursor.offset;
+                let result = stdout_cursor.visit(reader, m.len(), eof, |row| {
                     if codex {
-                        return codex_row(&mut mode, &mut auth_stop, row, false);
+                        return codex_row(
+                            &mut mode,
+                            &mut auth_stop,
+                            row,
+                            false,
+                            start,
+                            timeout,
+                            signal,
+                        );
                     }
                     if let (Some(engine), Ok(event)) =
                         (progress, serde_json::from_slice::<Value>(row))
@@ -1173,7 +1202,13 @@ fn supervise(
                         }
                     }
                     Ok(false)
-                }) {
+                });
+                if stdout_cursor.offset > prior {
+                    if let Output::Codex(_, _, Some(display)) = &mut mode {
+                        display.read(false);
+                    }
+                }
+                match result {
                     Ok(true) => break Err(auth_failure()),
                     Ok(false) => (),
                     Err(e) => break Err(problem(e)),

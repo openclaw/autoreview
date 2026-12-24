@@ -395,11 +395,10 @@ impl Status {
         } else {
             ("reviewer_unavailable", 1)
         };
-        eprintln!(
-            "autoreview {label}: {} (reviewer exit {:?})",
-            f.reason, f.code
-        );
+        let reason = f.reason;
+        let code = f.code;
         self.write(label, exit, Some(&f), usage)?;
+        eprintln!("autoreview {label}: {reason} (reviewer exit {code:?})");
         Ok(exit)
     }
 }
@@ -866,7 +865,13 @@ pub fn run(args: &[String], signal: &AtomicUsize, output: &mut dyn io::Write) ->
     if let Err(f) = check(&runner, &plan.evidence_hash, true) {
         return status.failed(f, Some(&usage));
     }
-    crate::display::Redactor::from_env()?.redact_report(&mut report);
+    let redactor = crate::display::Redactor::from_env()?;
+    if engine == reviewer::Engine::Codex {
+        redactor.with_codex_credential()
+    } else {
+        redactor
+    }
+    .redact_report(&mut report);
     destination::write(status.outputs.json.as_deref(), &report)?;
     destination::render(status.outputs.human.as_deref(), output, |out| {
         crate::display::report(out, &report)

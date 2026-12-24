@@ -87,6 +87,7 @@ const server=createServer(async(req,res)=>{
     if (kind==="mutation") writeFileSync(filename,"changed during review\n");
     let report=kind==="clean"?good:kind==="scope"?{...bad,findings:[{...finding,code_location:{file_path:"unchanged.js",line:1}}]}:bad;
     if (kind.startsWith("login-")) report=good;
+    if (kind==="stream") report={...bad,overall_explanation:"visible key-redaction-check=fixture-end"};
     if (kind.startsWith("tabular")) report=tabularReport(kind,input,good,bad,finding);
     if (kind === "compressed") {
       for (const row of archive.provenance) assert.ok(input.includes(row),row);
@@ -181,7 +182,24 @@ try {
       "--max-priority","P3","--engine-timeout-seconds",kind==="timeout"?"2":"45","--json-output",jsonPath,"--status-output",statusPath,...extra],
       {cwd:repo,env,stdio:["ignore","pipe","pipe"]});
     active=child;
-    let diagnostic=""; for(const stream of [child.stdout,child.stderr]) stream.on("data",b=>{diagnostic=(diagnostic+b).slice(-3000);});
+    let diagnostic="", leakedTrace=false, visibleRedaction=false;
+    for(const stream of [child.stdout,child.stderr]) {
+      let suffix="";
+      stream.on("data",b=>{
+        diagnostic=(diagnostic+b).slice(-3000);
+        const text=suffix+b;
+        leakedTrace ||= text.includes("unstructured-trace-canary") || text.includes("key-redaction-check=fixture-end");
+        visibleRedaction ||= text.includes("key-redaction-check=[REDACTED]-end");
+        suffix=text.slice(-100);
+      });
+    }
+    if(kind==="stream-stalled") {
+      child.stdout.pause();
+      // Keep the OS pipe full until the native supervisor has actually exited.
+      // A watchdog drains it only to terminate a failing test without leaking.
+      const watchdog=setTimeout(()=>child.stdout.resume(),12_000);
+      child.once("exit",()=>{ clearTimeout(watchdog); child.stdout.resume(); });
+    }
     if (kind==="stream") {
       let progress="";
       child.stdout.on("data",b=>{
@@ -207,7 +225,7 @@ try {
       process.platform==="darwin" ? Number(diagnostic.match(/(\d+)\s+maximum resident set size/)?.[1]) :
       Number(diagnostic.match(/native_maxrss_kib=(\d+)/)?.[1])*1024;
     if(measured && code===0)assert.ok(rss>0,"missing native peak RSS sample");
-    return {code,rss,status:existsSync(statusPath)?JSON.parse(readFileSync(statusPath)):null,diagnostic};
+    return {code,rss,status:existsSync(statusPath)?JSON.parse(readFileSync(statusPath)):null,diagnostic,leakedTrace,visibleRedaction};
   };
   const rootCommit=runGit("rev-parse","HEAD").toString().trim();
   const checkCompressed = () => qualifyCompressed({repo,runGit,review,jsonPath,oracles,releases,requests:()=>requests,bind:a=>{archive=a;}});
@@ -240,7 +258,9 @@ try {
     assert.equal(run.code,0,run.diagnostic);
     assert.equal(run.status.status,"findings");
     assert.ok(run.diagnostic.includes("codex usage: input_tokens=10"));
-    assert.ok(!run.diagnostic.includes("fixture-private-trace"));
+    assert.equal(run.leakedTrace,false);
+    assert.ok(run.visibleRedaction,run.diagnostic);
+    assert.ok(!readFileSync(jsonPath,"utf8").includes("key-redaction-check=fixture-end"));
     const stage=checkStage(args,"returned");
     if (stage) {
       assert.ok(stage.stdout_text_read && stage.stderr_text_read && stage.stdout_delivered_to_display &&
@@ -261,16 +281,28 @@ try {
     const observed=checkStage(stage,"returned");
     if(observed) assert.ok(!observed.stdout_text_read && observed.stderr_text_read);
   };
+  async function checkStalledDisplay() {
+    const args=stageArgs("unread");
+    // Allow the genuine capability probe to finish before the isolated
+    // synthetic process fills the operator's stdout pipe.
+    const started=performance.now(), run=await review("stream-stalled",[...args,"--engine-timeout-seconds","2"]);
+    assert.equal(run.code,1,run.diagnostic);
+    assert.ok(run.status.timed_out && existsSync(ready),run.diagnostic);
+    assert.ok(performance.now()-started<11_000,"unread operator stdout blocked child cleanup");
+    checkStage(args,"engine_timeout");
+  }
   if (streamOnly) {
     writeFileSync(filename,source.replace(">= 100","> 100"));runGit("commit","-qam","streaming defect");
     await checkStream();
     await checkRetryStage();
+    await checkStalledDisplay();
     for (const kind of ["timeout","interrupt","auth-terminal"]) {
       const args=stageArgs(kind);
       const run=await review(kind,args,kind==="interrupt");
       assert.equal(run.code,kind==="interrupt"?130:1,run.diagnostic);
       const result=checkStage(args,kind==="timeout"?"engine_timeout":kind==="interrupt"?"interrupted":"returned");
       if(result && kind==="auth-terminal") assert.ok(result.stdout_text_read && !result.stdout_delivered_to_display);
+      if(result && kind==="timeout") assert.ok(result.stdout_text_read && !result.stdout_delivered_to_display);
     }
   } else if (tabularOnly) { await checkTabular(); } else if (compressedOnly) { await checkCompressed(); } else if(loginOnly) { await checkLogin(); } else {
   const elapsed=performance.now();
@@ -349,7 +381,9 @@ try {
   run=await review("mutation");assert.equal(run.code,1,run.diagnostic);assert.equal(run.status.report_produced,false);assert.equal(run.status.reason,"source_changed");assert.deepEqual(readFileSync(jsonPath),prior);
   const timeoutStage=stageArgs("timeout"), interruptStage=stageArgs("interrupt");
   run=await review("timeout",timeoutStage);assert.equal(run.code,1,run.diagnostic);assert.equal(run.status.timed_out,true);assert.ok(existsSync(ready),"timeout fixture did not start its descendant");assert.deepEqual(readFileSync(jsonPath),prior);
-  checkStage(timeoutStage,"engine_timeout");
+  const timedStage=checkStage(timeoutStage,"engine_timeout");
+  if(timedStage) assert.ok(timedStage.stdout_text_read && !timedStage.stdout_delivered_to_display);
+  await checkStalledDisplay();
   run=await review("interrupt",interruptStage,true);assert.equal(run.code,130,run.diagnostic);assert.equal(run.status.status,"interrupted");assert.deepEqual(readFileSync(jsonPath),prior);
   checkStage(interruptStage,"interrupted");
   await delay(4200);assert.ok(!existsSync(orphan),"reviewer descendant survived termination");

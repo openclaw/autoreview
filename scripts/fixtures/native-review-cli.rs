@@ -209,9 +209,21 @@ fn main() {
         return;
     }
     if behavior == "timeout" || behavior == "interrupt" {
+        if behavior == "timeout" {
+            print!("unterminated-synthetic-row");
+            io::stdout().flush().unwrap();
+        }
         io::stdin().read_to_end(&mut Vec::new()).unwrap();
         Command::new(&exe).arg("descendant").spawn().unwrap();
         fs::write(env!("TEST_READY"), "started").unwrap();
+        thread::sleep(Duration::from_secs(30));
+        return;
+    }
+    if behavior == "stream-stalled" {
+        Command::new(&exe).arg("descendant").spawn().unwrap();
+        println!("{{\"type\":\"item.completed\",\"item\":{{\"type\":\"agent_message\",\"text\":\"{}\"}}}}", "x".repeat(2_000_000));
+        io::stdout().flush().unwrap();
+        fs::write(env!("TEST_READY"), "large row written").unwrap();
         thread::sleep(Duration::from_secs(30));
         return;
     }
@@ -233,7 +245,7 @@ fn main() {
     cmd.args(["-c", &format!("openai_base_url=\"{}\"", env!("TEST_URL"))]);
     cmd.args(args);
     if behavior == "stream" {
-        eprintln!("synthetic diagnostic canary: fixture-private-trace");
+        eprintln!("diagnostic canary: unstructured-trace-canary");
         run(&mut cmd);
     }
     let observed = cmd.stdin(std::process::Stdio::inherit()).output().unwrap();
