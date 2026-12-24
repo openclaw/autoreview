@@ -9,8 +9,8 @@ import {formula} from "../../packaging/homebrew/formula.mjs";
 export const targets = [
   ["macos-15","darwin-arm64","aarch64-apple-darwin","macOS 15","Darwin"],
   ["macos-15-intel","darwin-x64","x86_64-apple-darwin","macOS 15","Darwin"],
-  ["ubuntu-22.04-arm","linux-arm64","aarch64-unknown-linux-gnu","Ubuntu 22.04","glibc"],
-  ["ubuntu-22.04","linux-x64","x86_64-unknown-linux-gnu","Ubuntu 22.04","glibc"],
+  ["ubuntu-24.04-arm","linux-arm64","aarch64-unknown-linux-gnu","Ubuntu 24.04","glibc"],
+  ["ubuntu-24.04","linux-x64","x86_64-unknown-linux-gnu","Ubuntu 24.04","glibc"],
   ["windows-11-arm","win32-arm64","aarch64-pc-windows-msvc","Windows 11","MSVC"],
   ["windows-2022","win32-x64","x86_64-pc-windows-msvc","Windows Server 2022","MSVC"],
 ];
@@ -83,7 +83,7 @@ export function assemble(input,output,revision,version,lockSha) {
       crate=r.crate;wrapper=r.npm_wrapper;
       for(const d of [crate,wrapper]) plan.push([join(dir,d.filename),d.filename]);
     }
-    records.push({platform,target,qualified_os:floor,abi,executable:{filename:rawName,sha256:r.executable.sha256},
+    records.push({platform,target,qualified_os:floor,abi,...(abi==="glibc"?{build_os:"Debian 12",build_glibc:"2.36"}:{}),executable:{filename:rawName,sha256:r.executable.sha256},
       archive:r.archive,npm_platform:r.npm_platform,skill:r.skill.files});
   }
   // No path is published until all six builders' identities and bytes agree.
@@ -108,6 +108,7 @@ export function verify(dir,revision,version) {
   for(const [i,[,platform,target,floor,abi]] of targets.entries()) {
     const r=m.targets[i];
     assert.deepEqual([r.platform,r.target,r.qualified_os,r.abi],[platform,target,floor,abi]);
+    if(abi==="glibc") assert.deepEqual([r.build_os,r.build_glibc],["Debian 12","2.36"]);
     const prefix="autoreview-"+version+"-"+platform;
     validateDescriptor(dir,r.executable,prefix+(platform.startsWith("win32")?".exe":""));
     validateDescriptor(dir,r.archive,prefix+".tar.gz");
