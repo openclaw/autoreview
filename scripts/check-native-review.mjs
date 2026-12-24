@@ -1,3 +1,4 @@
+import { qualifyFileLogin, loginEndpoints } from "./fixtures/codex-file-login.mjs";
 import { qualifyCompressed } from "./fixtures/compressed-branch.mjs";
 import { referenceRelease } from "./reference-release.mjs";
 import assert from "node:assert/strict";
@@ -10,11 +11,13 @@ import { basename, delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { performance } from "node:perf_hooks";
+import { zstdDecompressSync } from "node:zlib";
 
 const input=process.argv.slice(2);
 const smoke=input[0]==="--installed-smoke";
 const compressedOnly=input[0]==="--compressed-smoke";
-if (smoke || compressedOnly) input.shift();
+const loginOnly=input[0]==="--login-smoke";
+if (smoke || compressedOnly || loginOnly) input.shift();
 const [nativeArg, vendorArg, gitArg, ...oracles] = input;
 const npmLauncher=nativeArg?.endsWith(".cjs");
 const releases = oracles.map(referenceRelease);
@@ -32,14 +35,24 @@ const finding={title:"Restore the inclusive threshold",body:"An order of exactly
 const good={review_completion:"complete",findings:[],overall_correctness:"patch is correct",overall_explanation:"The selected threshold is inclusive.",overall_confidence:1};
 const bad={...good,findings:[finding],overall_correctness:"patch is incorrect",overall_explanation:"The new threshold excludes an eligible order."};
 let observedPasses = [], firstClaim;
+const loginState={deny:false,refresh:0,policy:0};
 const attemptedModels=[];
 let archive;
 const server=createServer(async(req,res)=>{
   try {
+    if (req.url==="/oauth/token" || req.url==="/backend-api/wham/config/bundle") {
+      assert.equal(readFileSync(join(root,"vendor.log"),"utf8"),"exec","preflight used the saved identity");
+      if(loginEndpoints(req,res,loginState)) return;
+    }
     if(req.method!=="POST" || req.url!=="/v1/responses"){res.writeHead(404).end();return;}
-    assert.equal(req.headers.authorization,"Bearer fixture");
-    let body=""; for await(const chunk of req){body+=chunk;assert.ok(body.length<4_000_000);}
-    const request=JSON.parse(body);
+    const loginCase=readFileSync(behavior,"utf8");
+    const bearer=loginCase==="login-file" ? "fixture-file" : loginCase==="login-subscription" ? "fixture-refreshed" : "fixture";
+    assert.equal(req.headers.authorization,"Bearer "+bearer);
+    if(loginCase==="login-subscription") assert.equal(req.headers["chatgpt-account-id"],"fixture-workspace");
+    const chunks=[]; let received=0;
+    for await(const chunk of req){received+=chunk.length;assert.ok(received<4_000_000);chunks.push(chunk);}
+    const bytes=Buffer.concat(chunks);
+    const request=JSON.parse(req.headers["content-encoding"]==="zstd" ? zstdDecompressSync(bytes,{maxOutputLength:4_000_000}) : bytes);
     const input=JSON.stringify(request.input);
 
     requests++;
@@ -59,9 +72,10 @@ const server=createServer(async(req,res)=>{
     const final = multi && input.includes("final-source-sentinel");
     if (multi) observedPasses.push(final ? "other.js" : "discount.js");
     if (!final && kind !== "large-commit" && kind !== "compressed") assert.ok(input.includes("return total >= 100;"), "review prompt omitted committed source");
-    if (!final && kind!=="clean" && kind!=="large-commit" && kind!=="compressed") {assert.ok(input.includes("return total > 100;"),"review prompt omitted new source");delivered++;}
+    if (!final && kind!=="clean" && kind!=="large-commit" && kind!=="compressed" && !kind.startsWith("login-")) {assert.ok(input.includes("return total > 100;"),"review prompt omitted new source");delivered++;}
     if (kind==="mutation") writeFileSync(filename,"changed during review\n");
     let report=kind==="clean"?good:kind==="scope"?{...bad,findings:[{...finding,code_location:{file_path:"unchanged.js",line:1}}]}:bad;
+    if (kind.startsWith("login-")) report=good;
     if (kind === "compressed") {
       for (const row of archive.provenance) assert.ok(input.includes(row),row);
       assert.ok(!input.includes("working-copy-only"));
@@ -178,11 +192,13 @@ try {
   };
   const rootCommit=runGit("rev-parse","HEAD").toString().trim();
   const checkCompressed = () => qualifyCompressed({repo,runGit,review,jsonPath,oracles,releases,requests:()=>requests,bind:a=>{archive=a;}});
-  if (compressedOnly) { await checkCompressed(); } else {
+  const checkLogin = () => qualifyFileLogin({env,home,repo,review,jsonPath,state:loginState,requests:()=>requests});
+  if (compressedOnly) { await checkCompressed(); } else if(loginOnly) { await checkLogin(); } else {
   const elapsed=performance.now();
   let run=await review("clean");assert.equal(run.code,0,run.diagnostic);assert.equal(run.status.status,"scoped-clean");
   assert.equal(run.status.report_produced,true);assert.ok(requests>0);
   const cleanMs=Math.round(performance.now()-elapsed), cleanRss=run.rss;
+  if(!smoke) await checkLogin();
   writeFileSync(filename,source.replace(">= 100","> 100"));runGit("commit","-qam","break threshold");
   writeFileSync(filename,"dirty working copy stays out of the review\n");
   const started=performance.now();

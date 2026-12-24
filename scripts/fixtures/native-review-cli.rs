@@ -134,12 +134,26 @@ fn main() {
         fs::write(env!("TEST_ORPHAN"), "escaped").unwrap();
         return;
     }
+    let behavior = fs::read_to_string(env!("TEST_BEHAVIOR")).unwrap();
+    let vendor_command = || {
+        let mut cmd = Command::new(env!("TEST_CODEX"));
+        if behavior.starts_with("login-") {
+            let origin = env!("TEST_URL").strip_suffix("/v1").unwrap();
+            cmd.args(["-c",&format!("chatgpt_base_url=\"{origin}/backend-api/\"")]);
+            cmd.env("CODEX_REFRESH_TOKEN_URL_OVERRIDE",format!("{origin}/oauth/token"));
+        }
+        cmd
+    };
     // On Linux the production preflight runs the selected installation in the
     // minimal sandbox. Qualify the real installed executable at its own path.
+    if behavior.starts_with("login-") && !args.iter().any(|a| a == "exec") {
+        let home = std::path::PathBuf::from(env::var_os("CODEX_HOME").unwrap());
+        assert!(!home.join("auth.json").exists(), "credentialed Codex preflight");
+    }
     if args.first().is_some_and(|a| a == "sandbox") {
         let i = args.iter().position(|s| s == "--").unwrap();
         args[i + 1] = env!("TEST_CODEX").into();
-        let observed = Command::new(env!("TEST_CODEX"))
+        let observed = vendor_command()
             .args(args)
             .output()
             .unwrap();
@@ -151,7 +165,7 @@ fn main() {
     }
     if !args.iter().any(|a| a == "exec") {
         fs::write(env!("TEST_DIAG"), "preflight").unwrap();
-        let status = Command::new(env!("TEST_CODEX"))
+        let status = vendor_command()
             .args(args)
             .status()
             .unwrap();
@@ -159,14 +173,20 @@ fn main() {
         std::process::exit(status.code().unwrap_or(1));
     }
     fs::write(env!("TEST_DIAG"), "exec").unwrap();
-    assert_eq!(env::var("CODEX_API_KEY").unwrap(), "fixture");
+    if behavior == "login-file" || behavior == "login-subscription" {
+        assert!(env::var_os("CODEX_API_KEY").is_none());
+    } else { assert_eq!(env::var("CODEX_API_KEY").unwrap(), "fixture"); }
+    if behavior.starts_with("login-") {
+        let private = std::path::PathBuf::from(env::var_os("CODEX_HOME").unwrap());
+        assert!(fs::symlink_metadata(private.join("auth.json")).unwrap().file_type().is_symlink());
+        assert!(!private.join("config.toml").exists());
+    }
     assert!(env::var_os("AUTOREVIEW_UNRELATED_SECRET").is_none());
     assert!(env::split_paths(&env::var_os("PATH").unwrap()).all(|d| {
         ["python", "python3", "python.exe", "python3.exe"]
             .iter()
             .all(|p| !d.join(p).exists())
     }));
-    let behavior = fs::read_to_string(env!("TEST_BEHAVIOR")).unwrap();
     if behavior == "access-retry" {
         assert!(args.iter().any(|a| a == "service_tier=\"flex\""));
     }
@@ -203,7 +223,7 @@ fn main() {
             .with_file_name("fixture-last.json")
             .into();
     }
-    let mut cmd = Command::new(env!("TEST_CODEX"));
+    let mut cmd = vendor_command();
     cmd.args(["-c", &format!("openai_base_url=\"{}\"", env!("TEST_URL"))]);
     cmd.args(args);
     let observed = cmd.stdin(std::process::Stdio::inherit()).output().unwrap();

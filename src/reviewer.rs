@@ -15,6 +15,8 @@ use crate::commit::{Repository, executable};
 #[cfg(unix)]
 #[path = "amp.rs"]
 mod amp;
+#[path = "codex_login.rs"]
+mod codex_login;
 
 pub struct Failure {
     pub reason: &'static str,
@@ -173,6 +175,7 @@ pub struct Runner<'a> {
     path: std::ffi::OsString,
     settings: &'a Settings,
     profile: Option<PathBuf>,
+    codex_login: Option<codex_login::FileLogin>,
     openclaw: Option<crate::openclaw::Context>,
     openclaw_policy: Option<Value>,
     provider_keys: Vec<String>,
@@ -268,7 +271,18 @@ impl<'a> Runner<'a> {
                 ".claude",
                 &["settings.json", ".credentials.json"],
             )?,
-            Engine::Codex | Engine::OpenClaw | Engine::Amp => None,
+            Engine::Codex => {
+                external_profile(repo, "CODEX_HOME", ".codex", &["auth.json", "config.toml"])?
+            }
+            Engine::OpenClaw | Engine::Amp => None,
+        };
+        let codex_login = if settings.engine == Engine::Codex {
+            profile
+                .as_deref()
+                .map(|p| codex_login::FileLogin::stage(repo, p, &runtime.path().join("codex")))
+                .transpose()?
+        } else {
+            None
         };
         let mut provider_keys = vec![];
         if settings.engine == Engine::Pi {
@@ -313,6 +327,7 @@ impl<'a> Runner<'a> {
             path: repo.path.clone(),
             settings,
             profile,
+            codex_login,
             provider_keys,
         })
     }
@@ -410,6 +425,9 @@ impl<'a> Runner<'a> {
     }
 
     pub fn verify_config(&self, repo: &Repository) -> io::Result<()> {
+        if let Some(login) = &self.codex_login {
+            login.verify(repo)?;
+        }
         if let Some(context) = &self.openclaw {
             context.verify(repo)?;
         }
@@ -445,6 +463,15 @@ impl<'a> Runner<'a> {
             return self.amp_preflight(signal);
         }
         let mut cmd = self.command();
+        // Capability probes run before review admission. An empty Codex
+        // home keeps managed-policy lookup and token refresh on the exec path.
+        let probe_home = (self.settings.engine == Engine::Codex)
+            .then(|| tempfile::tempdir_in(self.runtime.path()))
+            .transpose()
+            .map_err(|_| Failure::new("runtime_error"))?;
+        if let Some(home) = &probe_home {
+            cmd.env("CODEX_HOME", home.path());
+        }
         cmd.arg("--version");
         let version = supervise(
             cmd,
@@ -503,6 +530,7 @@ impl<'a> Runner<'a> {
         }
         if cfg!(target_os = "linux") {
             let mut cmd = self.command();
+            cmd.env("CODEX_HOME", probe_home.as_ref().unwrap().path());
             cmd.args([
                 "sandbox",
                 "--include-managed-config",
@@ -756,9 +784,10 @@ impl<'a> Runner<'a> {
         if self.settings.engine != Engine::Codex {
             return self.run_print_cli(prompt, timeout, signal, models);
         }
-        let key = env::var_os("CODEX_API_KEY")
-            .filter(|k| !k.is_empty())
-            .ok_or_else(|| Failure::new("authentication"))?;
+        let key = env::var_os("CODEX_API_KEY").filter(|k| !k.is_empty());
+        if key.is_none() && !self.codex_login.as_ref().is_some_and(|login| login.linked) {
+            return Err(Failure::new("authentication"));
+        }
         let r = self.runtime.path();
         // A later successful turn that omitted its last message must fail.
         // Each invocation gets an empty directory for its terminal payload.
@@ -770,7 +799,9 @@ impl<'a> Runner<'a> {
             .and_then(|_| stdin.rewind())
             .map_err(|_| Failure::new("runtime_error"))?;
         let mut cmd = self.command();
-        cmd.env("CODEX_API_KEY", key);
+        if let Some(key) = key {
+            cmd.env("CODEX_API_KEY", key);
+        }
         cmd.args(["--ask-for-approval", "never", "--model", model]);
         for override_value in &self.settings.codex_config {
             cmd.args(["-c", override_value]);
@@ -783,6 +814,12 @@ impl<'a> Runner<'a> {
             ),
         ]);
         self.isolation(&mut cmd);
+        cmd.args(["-c", "cli_auth_credentials_store=\"file\""]);
+        if let Some(login) = &self.codex_login {
+            for constraint in &login.restrictions {
+                cmd.args(["-c", constraint]);
+            }
+        }
         cmd.args([
             "exec",
             "--json",

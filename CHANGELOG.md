@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Native Codex can use an external file login, preserve workspace-managed policy alongside an explicit API key, and retain refreshed credentials across isolated reviewer invocations.
+
 * Branch reviews compare compressed SQL and JSON from the frozen Git range. Each review fragment binds both archive sides and attributes findings to decoded lines.
 
 * Native Codex uses the v0.12 model access fallback and service-tier controls, revalidates the candidate before retrying, stops on sustained authentication failure, and retains billed usage when the terminal stream is invalid.
