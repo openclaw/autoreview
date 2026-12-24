@@ -130,9 +130,15 @@ To measure submitter RSS and elapsed time on Linux or macOS, run `node scripts/m
 
 ### Qualify the installed plugin with a Linux guest
 
-Run `node scripts/check-plugin-guest.mjs <npm-install> <OpenClaw tool.ts> <Linux-x64-skill> <incompatible-skill> <released-Python-skill> <local-Debian-SCM-image>` on a Docker host. The npm installation supplies the OpenClaw CLI and SDK. Use the plugin source under `extensions/autoreview/src` in its owning checkout, a verified Linux x64 skill archive, and a read-only incompatible skill such as a macOS binary. The local amd64 image needs Git, POSIX utilities and system Python for the legacy check. The native guest PATH contains only Git.
+Run `node scripts/check-plugin-guest.mjs <npm-install> <OpenClaw tool.ts> <Linux-skill> <incompatible-skill> <released-Python-skill> <local-Debian-SCM-image>` on a Docker host. The npm installation supplies the OpenClaw CLI and SDK. Use the plugin source under `extensions/autoreview/src` in its owning checkout, a verified Linux x64 or ARM64 skill archive, and a read-only incompatible skill such as a macOS binary. Use a local image with the same architecture as the Linux skill. It needs Git, POSIX utilities and system Python for the legacy check. The native guest PATH contains only Git.
 
-The fixture commits the regression inside the disposable guest, exercises both skill transports through the plugin, and requires the installed host CLI to deliver the changed line to an isolated loopback provider. It exercises upgrade and rollback from the packaged plugin and Python skill, model denial, revocation before stdin delivery and guest cleanup. Pass `--previous-native <pre-protocol-Linux-skill>` to prove an older executable with a valid receipt is refused before admission. Use `--phase lifecycle` to check that timing out an active inference releases the provider connection, guest process and operation directory. Model admission is supplied by the fixture. A running Gateway has its own admission and discovery checks.
+The fixture commits the regression inside the disposable guest, exercises both skill transports through the plugin, and requires the installed host CLI to deliver the changed line to an isolated loopback provider. It exercises upgrade and rollback from the packaged plugin and Python skill, model denial, revocation before stdin delivery and guest cleanup. Pass `--previous-native <pre-protocol-Linux-skill>` to prove an older executable with a valid receipt is refused before admission. Use `--phase lifecycle` to check that timing out an active inference releases the provider connection, guest process and operation directory. Model admission is supplied by the fixture. To exercise discovery and admission in a running Gateway, run the command below with Node 26. Use the installed OpenClaw npm root, the directory containing the plugin manifest, and a matching local guest image with Git. Repeat with the released Python skill to verify rollback.
+
+```sh
+node scripts/check-gateway-review.mjs <npm-install> <autoreview-plugin-directory> <guest-skill> <local-image>
+```
+
+The fixture opens two authenticated chat sessions through the installed CLI. Each actor reads the installed skill by name and invokes the caller-bound tool. The allowed reviewer must receive frozen changes without tools and report line 3. The denied reviewer must receive zero requests.
 
 ## Qualify distribution packages
 

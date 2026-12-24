@@ -8,6 +8,7 @@ import {
   copyFileSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -30,8 +31,12 @@ const [install, source, guest, wrong, legacy, image] = positionals.map((p, i) =>
 const phase = values.phase;
 assert.ok(
   positionals.length === 6,
-  "usage: node scripts/check-plugin-guest.mjs <npm-install> <OpenClaw tool.ts> <Linux x64 skill> <incompatible skill> <released Python skill> <local Debian SCM image> [--previous-native <pre-protocol Linux skill>] [--phase native|legacy|lifecycle]",
+  "usage: node scripts/check-plugin-guest.mjs <npm-install> <OpenClaw tool.ts> <Linux skill> <incompatible skill> <released Python skill> <matching local Debian SCM image> [--previous-native <pre-protocol Linux skill>] [--phase native|legacy|lifecycle]",
 );
+const { build } = JSON.parse(readFileSync(join(guest, "skill.json"), "utf8"));
+assert.equal(build.os, "linux");
+const dockerArch = { x86_64: "amd64", aarch64: "arm64" }[build.arch];
+assert.ok(dockerArch, "unsupported guest architecture");
 assert.ok(
   !phase || ["native", "legacy", "lifecycle"].includes(phase),
   "unknown guest qualification phase",
@@ -45,7 +50,7 @@ const docker = (args, opts = {}) =>
   execFileSync("docker", args, { env: dockerEnv, encoding: "utf8", timeout: 30000, ...opts });
 const run = promisify(execFile);
 const name = "autoreview-guest-" + randomUUID();
-let started = false,
+let created = false,
   calls = 0,
   providerFailure;
 const report = {
@@ -174,12 +179,13 @@ try {
   if (values["previous-native"])
     mounts.push([resolve(values["previous-native"]), "/skills/previous"]);
   docker([
-    "run",
-    "--detach",
+    "create",
     "--pull=never",
-    "--platform=linux/amd64",
+    "--platform=linux/" + dockerArch,
     "--name",
     name,
+    "--label",
+    "org.openclaw.autoreview.fixture=" + name,
     "--network=none",
     "--read-only",
     "--tmpfs",
@@ -200,7 +206,8 @@ try {
     "/bin/sleep",
     "infinity",
   ]);
-  started = true;
+  created = true;
+  docker(["start", name]);
   docker(["exec", name, "/bin/sh", "-eu", "-c", "test ! -x /bin/dd"]);
   docker([
     "exec",
@@ -230,6 +237,8 @@ try {
       "/review/source",
       "--env",
       "HOME=/tmp",
+      "--env",
+      "TMPDIR=/review/source",
       "--env",
       "PATH=" + (opts.legacy ? "/usr/bin:/bin" : "/bin-review"),
       name,
@@ -305,7 +314,7 @@ try {
       model: "fixture/reviewer",
       timeoutSeconds: budget,
     });
-  assert.equal((await execGuest(["/bin/uname", "-m"])).stdout.trim(), "x86_64");
+  assert.equal((await execGuest(["/bin/uname", "-m"])).stdout.trim(), build.arch);
   assert.notEqual(
     (await execGuest(["/bin/sh", "-c", "command -v python || command -v python3"])).code,
     0,
@@ -408,13 +417,19 @@ try {
     await delay(150);
   }
   console.log(
-    "Cross-platform plugin qualification passed with a read-only Linux x64 guest and restricted host CLI",
+    "Cross-platform plugin qualification passed with a read-only linux/" + dockerArch + " guest and restricted host CLI",
   );
 } finally {
   server.closeAllConnections();
   server.close();
   try {
-    if (started) docker(["rm", "--force", name]);
+    if (created) {
+      docker(["rm", "--force", name]);
+    } else {
+      // A timed-out client may still have created the container on the daemon.
+      const id = docker(["ps", "-aq", "--filter", "label=org.openclaw.autoreview.fixture=" + name]).trim();
+      if (id) docker(["rm", "--force", id]);
+    }
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
