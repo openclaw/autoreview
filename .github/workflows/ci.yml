@@ -78,7 +78,7 @@ jobs:
         run: |
           native=target/release/autoreview
           if [[ "$RUNNER_OS" == Windows ]]; then native+=.exe; fi
-          helper=target/qualification-reference/skills/autoreview/scripts/autoreview
+          helper=target/qualification-current/skills/autoreview/scripts/autoreview
           node scripts/check-engine-package.mjs pi "$helper" "$native"
           node scripts/check-engine-package.mjs claude "$helper" "$native"
       - name: Select the OpenClaw package runtime

@@ -97,6 +97,7 @@ try {
     {env:{...process.env,TEST_CODEX:vendor,TEST_GIT:git,TEST_URL:"http://127.0.0.1:"+server.address().port+"/v1",
       TEST_RUNTIME:join(root,"runtime"),TEST_BEHAVIOR:behavior,TEST_READY:ready,TEST_ORPHAN:orphan,TEST_DIAG:join(root,"vendor.log"),TEST_RSS:join(root,"rss")}});
   copyFileSync(shim,join(bin,"git"+suffix));
+  for (const name of ["pi","claude"]) copyFileSync(shim,join(bin,name+"-probe"+suffix));
   // Keep the operator PATH free of interpreters even on Python-equipped CI hosts.
   for(const cmd of ["bwrap","sh","bash","uname"]) {
     const src=(process.env.PATH||"").split(delimiter).map(d=>join(d,cmd)).find(existsSync);
@@ -114,7 +115,7 @@ try {
   writeFileSync(ignore,"excluded.js\n");
   execFileSync(git,["config","--file",join(home,".gitconfig"),"core.excludesFile",ignore.replaceAll("\\","/")]);
   execFileSync(git,["config","--file",join(home,".gitconfig"),"core.autocrlf","true"]);
-  Object.assign(env,{HOME:home,PATH:bin,CODEX_API_KEY:"fixture",AUTOREVIEW_UNRELATED_SECRET:"synthetic"});
+  Object.assign(env,{HOME:home,USERPROFILE:home,PATH:bin,CODEX_API_KEY:"fixture",ANTHROPIC_API_KEY:"fixture",AUTOREVIEW_UNRELATED_SECRET:"synthetic"});
   const review=async(kind,extra=[],interrupt=false,target=["--mode","commit","--commit","HEAD"])=>{
     writeFileSync(behavior,kind);rmSync(ready,{force:true});
     const consoleInterrupt=interrupt && win;
@@ -174,6 +175,19 @@ try {
   rmSync(join(repo,"instructions.txt"));
   run=await review("clean",["--commit",rootCommit]);assert.equal(run.code,0,run.diagnostic);
   const prior=readFileSync(jsonPath);assert.equal(JSON.parse(prior).review_status,"scoped-clean");
+  for (const engine of ["pi","claude"]) {
+    const args = ["--engine",engine,"--"+engine+"-bin",join(bin,engine+"-probe"+suffix)];
+    for (const kind of ["print-old","print-exit","print-timeout"]) {
+      run=await review(kind,[...args,"--engine-timeout-seconds","1"]);
+      assert.equal(run.code,1,run.diagnostic);
+      assert.equal(run.status.engine,engine);
+      assert.equal(run.status.reason,kind === "print-old" ? "unsupported_cli" : "engine_failed");
+      assert.equal(run.status.reviewer_exit_code,kind === "print-old" ? null : 124);
+      assert.equal(run.status.timed_out, kind === "print-timeout");
+      assert.equal(existsSync(ready),kind !== "print-old");
+      assert.deepEqual(readFileSync(jsonPath),prior);
+    }
+  }
   run=await review("mutation");assert.equal(run.code,1,run.diagnostic);assert.equal(run.status.report_produced,false);assert.equal(run.status.reason,"source_changed");assert.deepEqual(readFileSync(jsonPath),prior);
   run=await review("timeout");assert.equal(run.code,1,run.diagnostic);assert.equal(run.status.timed_out,true);assert.ok(existsSync(ready),"timeout fixture did not start its descendant");assert.deepEqual(readFileSync(jsonPath),prior);
   run=await review("interrupt",[],true);assert.equal(run.code,130,run.diagnostic);assert.equal(run.status.status,"interrupted");assert.deepEqual(readFileSync(jsonPath),prior);

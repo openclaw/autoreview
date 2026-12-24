@@ -335,7 +335,9 @@ pub fn finish(mut passes: Vec<(Value, bool)>, expect: bool, usage: &Value) -> (V
         "scoped-clean"
     };
     report["review_status"] = json!(status);
-    report["usage"] = usage.clone();
+    if !usage.is_null() {
+        report["usage"] = usage.clone();
+    }
     let exit = if incomplete {
         2
     } else if expect {

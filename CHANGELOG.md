@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Native Pi and Claude Code reviews own capture, process supervision, result validation and publication. Pi requires 0.79.0 or later and disables tools. Claude supports read-only web tool rules, empty tool inventories, buffered JSON and streamed JSONL. Kimi reports the released private-input refusal.
+
 * Native Codex reviews accept repeated `--prompt`, `--prompt-file` and `--dataset`. Instructions stay intact on every pass. Dataset fragments carry byte offsets and are checked against every assigned change. Replacing a selected evidence file invalidates the review before publication.
 * Windows local review supplies Git with the verified drive or UNC spelling of its temporary index directory.
 

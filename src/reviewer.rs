@@ -17,6 +17,7 @@ pub struct Failure {
     pub reason: &'static str,
     pub code: Option<i32>,
     pub signal: usize,
+    pub timed_out: bool,
 }
 impl Failure {
     pub fn new(reason: &'static str) -> Self {
@@ -24,6 +25,7 @@ impl Failure {
             reason,
             code: None,
             signal: 0,
+            timed_out: reason == "timeout",
         }
     }
 }
@@ -53,6 +55,7 @@ pub fn interrupted(signal: &AtomicUsize) -> Result<(), Failure> {
             reason: "interrupted",
             code: None,
             signal: s,
+            timed_out: false,
         })
     }
 }
@@ -107,18 +110,109 @@ pub fn add_usage(total: &mut Value, next: &Value) -> Result<(), Failure> {
     Ok(())
 }
 
-pub struct Runner {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Engine {
+    Codex,
+    Pi,
+    Claude,
+}
+impl Engine {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Codex => "codex",
+            Self::Pi => "pi",
+            Self::Claude => "claude",
+        }
+    }
+    pub fn parse(value: &str) -> io::Result<Self> {
+        match value {
+            "codex" => Ok(Self::Codex),
+            "pi" => Ok(Self::Pi),
+            "claude" => Ok(Self::Claude),
+            "kimi" => Err(io::Error::other(
+                "kimi review is unavailable: its supported CLI prompt mode has no private input channel; refusing to place review content in process arguments",
+            )),
+            _ => Err(io::Error::other(
+                "native review supports codex, pi and claude",
+            )),
+        }
+    }
+}
+
+pub struct Settings {
+    pub engine: Engine,
+    pub model: String,
+    pub thinking: String,
+    pub fallback: String,
+    pub stream: bool,
+    pub claude_rules: Vec<String>,
+}
+
+pub struct Runner<'a> {
     runtime: TempDir,
     workspace: PathBuf,
     binary: PathBuf,
     path: std::ffi::OsString,
+    settings: &'a Settings,
+    profile: Option<PathBuf>,
+    provider_keys: Vec<String>,
 }
-const SCHEMA: &[u8] = include_bytes!("provider-schema.json");
-impl Runner {
-    pub fn new(repo: &Repository, bin: &Path) -> io::Result<Self> {
+pub const SCHEMA: &str = include_str!("provider-schema.json");
+const PI_FLAGS: &[&str] = &[
+    "--print",
+    "--no-approve",
+    "--no-session",
+    "--no-context-files",
+    "--no-extensions",
+    "--no-skills",
+    "--no-prompt-templates",
+    "--no-themes",
+    "--no-tools",
+];
+const CLAUDE_FLAGS: &[&str] = &[
+    "--safe-mode",
+    "--setting-sources",
+    "user",
+    "--strict-mcp-config",
+    "--disallowedTools",
+    "mcp__*",
+];
+fn external_profile(
+    repo: &Repository,
+    key: &str,
+    default: &str,
+    files: &[&str],
+) -> io::Result<Option<PathBuf>> {
+    let explicit = env::var_os(key)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let path = explicit.clone().or_else(|| {
+        env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+            .map(|p| PathBuf::from(p).join(default))
+    });
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    repo.require_external(&path)?;
+    if !path.try_exists()? && explicit.is_none() {
+        return Ok(None);
+    }
+    if !path.is_dir() {
+        return Err(io::Error::other(
+            "selected reviewer profile must be an external directory",
+        ));
+    }
+    for f in files {
+        repo.require_external(&path.join(f))?;
+    }
+    Ok(Some(path.canonicalize()?))
+}
+
+impl<'a> Runner<'a> {
+    pub fn new(repo: &Repository, bin: &Path, settings: &'a Settings) -> io::Result<Self> {
         let temp = crate::spool::temp_root(&repo.root)?;
         let mut builder = tempfile::Builder::new();
-        builder.prefix("autoreview-codex-");
+        builder.prefix("autoreview-engine-");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -141,11 +235,60 @@ impl Runner {
         }
         fs::write(runtime.path().join("schema.json"), SCHEMA)?;
         let binary = executable(bin, &repo.path, &repo.root)?;
+        let profile = match settings.engine {
+            Engine::Pi => external_profile(
+                repo,
+                "PI_CODING_AGENT_DIR",
+                ".pi/agent",
+                &["settings.json", "auth.json", "models.json"],
+            )?,
+            Engine::Claude => external_profile(
+                repo,
+                "CLAUDE_CONFIG_DIR",
+                ".claude",
+                &["settings.json", ".credentials.json"],
+            )?,
+            Engine::Codex => None,
+        };
+        let mut provider_keys = vec![];
+        if settings.engine == Engine::Pi {
+            for k in env::var("AUTOREVIEW_PROVIDER_ENV_ALLOW")
+                .unwrap_or_default()
+                .split(',')
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+            {
+                if !k.starts_with(|c: char| c.is_ascii_uppercase())
+                    || !k
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+                    || ![
+                        "API_KEY",
+                        "ACCESS_KEY",
+                        "AUTH_TOKEN",
+                        "ACCESS_TOKEN",
+                        "API_TOKEN",
+                        "TOKEN",
+                        "PAT",
+                    ]
+                    .iter()
+                    .any(|s| k.len() > s.len() && k.ends_with(s))
+                {
+                    return Err(io::Error::other(
+                        "invalid AUTOREVIEW_PROVIDER_ENV_ALLOW credential name",
+                    ));
+                }
+                provider_keys.push(k.to_owned());
+            }
+        }
         Ok(Self {
             runtime,
             workspace,
             binary,
             path: repo.path.clone(),
+            settings,
+            profile,
+            provider_keys,
         })
     }
 
@@ -172,6 +315,25 @@ impl Runner {
         for key in ["SystemRoot", "WINDIR", "LANG"] {
             if let Some(v) = env::var_os(key) {
                 cmd.env(key, v);
+            }
+        }
+        match self.settings.engine {
+            Engine::Codex => (),
+            Engine::Pi => {
+                cmd.env("PI_OFFLINE", "1").env("PI_SKIP_VERSION_CHECK", "1");
+                if let Some(profile) = &self.profile {
+                    cmd.env("PI_CODING_AGENT_DIR", profile);
+                } else {
+                    cmd.env("PI_CODING_AGENT_DIR", r.join("config"));
+                }
+            }
+            Engine::Claude => {
+                cmd.env(
+                    "CLAUDE_CONFIG_DIR",
+                    self.profile.clone().unwrap_or_else(|| r.join("config")),
+                )
+                .env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1")
+                .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
             }
         }
         cmd.stdin(Stdio::null())
@@ -224,13 +386,17 @@ impl Runner {
     pub fn preflight(&self, signal: &AtomicUsize) -> Result<(), Failure> {
         let mut cmd = self.command();
         cmd.arg("--version");
-        supervise(
+        let version = supervise(
             cmd,
             self.runtime.path(),
             Duration::from_secs(15),
             signal,
             None,
+            false,
         )?;
+        if self.settings.engine != Engine::Codex {
+            return self.check_print_cli(&version, signal);
+        }
         if cfg!(target_os = "linux") {
             let mut cmd = self.command();
             cmd.args([
@@ -251,19 +417,215 @@ impl Runner {
                 Duration::from_secs(20),
                 signal,
                 None,
+                false,
             )?;
         }
         Ok(())
     }
 
+    fn check_print_cli(&self, version: &[u8], signal: &AtomicUsize) -> Result<(), Failure> {
+        let parsed = std::str::from_utf8(version).ok().and_then(|v| {
+            v.split(|c: char| !c.is_ascii_digit() && c != '.')
+                .find_map(|word| {
+                    let mut parts = word.split('.');
+                    let triple = (
+                        parts.next()?.parse::<u64>().ok()?,
+                        parts.next()?.parse::<u64>().ok()?,
+                        parts.next()?.parse::<u64>().ok()?,
+                    );
+                    parts.next().is_none().then_some(triple)
+                })
+        });
+        let (minimum, required) = if self.settings.engine == Engine::Pi {
+            ((0, 79, 0), PI_FLAGS)
+        } else {
+            (
+                (
+                    2,
+                    1,
+                    if std::iter::once(self.settings.model.as_str())
+                        .chain(self.settings.fallback.split(',').map(str::trim))
+                        .any(|m| matches!(m, "fable" | "claude-fable-5"))
+                    {
+                        170
+                    } else {
+                        169
+                    },
+                ),
+                &[
+                    "--safe-mode",
+                    "--setting-sources",
+                    "--strict-mcp-config",
+                    "--disallowedTools",
+                    "--tools",
+                ][..],
+            )
+        };
+        if parsed.is_none_or(|v| v < minimum) {
+            return Err(Failure::new("unsupported_cli"));
+        }
+        let mut cmd = self.command();
+        cmd.arg("--help");
+        let output = supervise(
+            cmd,
+            self.runtime.path(),
+            Duration::from_secs(20),
+            signal,
+            None,
+            false,
+        )?;
+        let help = String::from_utf8_lossy(&output);
+        if required.iter().any(|flag| !help.contains(flag))
+            || (self.settings.engine == Engine::Pi && !help.contains("--thinking"))
+        {
+            return Err(Failure::new("unsupported_cli"));
+        }
+        Ok(())
+    }
+
+    fn run_print_cli(
+        &self,
+        prompt: &str,
+        timeout: Duration,
+        signal: &AtomicUsize,
+    ) -> Result<Vec<u8>, Failure> {
+        let mut cmd = self.command();
+        let settings = self.settings;
+        let creds: &[&str] = match settings.engine {
+            Engine::Pi => {
+                cmd.args(PI_FLAGS);
+                if !settings.model.is_empty() {
+                    cmd.args(["--model", &settings.model]);
+                }
+                if !settings.thinking.is_empty() {
+                    cmd.args(["--thinking", &settings.thinking]);
+                }
+                &[
+                    "OPENAI_API_KEY",
+                    "OPENAI_BASE_URL",
+                    "ANTHROPIC_API_KEY",
+                    "ANTHROPIC_BASE_URL",
+                    "GEMINI_API_KEY",
+                ]
+            }
+            Engine::Claude => {
+                if self.profile.is_none()
+                    && ![
+                        "ANTHROPIC_API_KEY",
+                        "ANTHROPIC_AUTH_TOKEN",
+                        "CLAUDE_CODE_OAUTH_TOKEN",
+                    ]
+                    .into_iter()
+                    .any(|k| env::var_os(k).is_some_and(|v| !v.is_empty()))
+                {
+                    return Err(Failure::new("authentication"));
+                }
+                cmd.args(CLAUDE_FLAGS).args([
+                    "--print",
+                    "--no-session-persistence",
+                    "--output-format",
+                    if settings.stream {
+                        "stream-json"
+                    } else {
+                        "json"
+                    },
+                    "--json-schema",
+                    SCHEMA,
+                ]);
+                if settings.stream {
+                    cmd.arg("--verbose");
+                }
+                let model = if settings.model == "claude-fable-5" {
+                    "fable"
+                } else {
+                    &settings.model
+                };
+                cmd.args(["--model", model]);
+                if !settings.fallback.is_empty() {
+                    let models = settings
+                        .fallback
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|m| !m.is_empty())
+                        .map(|m| if m == "claude-fable-5" { "fable" } else { m })
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    cmd.args(["--fallback-model", &models]);
+                }
+                if !settings.thinking.is_empty() {
+                    cmd.args(["--effort", &settings.thinking]);
+                }
+                let mut names = Vec::new();
+                for rule in &settings.claude_rules {
+                    let name = rule.split('(').next().unwrap();
+                    if !names.contains(&name) {
+                        names.push(name);
+                    }
+                }
+                cmd.args(["--tools", &names.join(",")]);
+                if !names.is_empty() {
+                    cmd.args(["--allowedTools", &settings.claude_rules.join(",")]);
+                }
+                &[
+                    "ANTHROPIC_API_KEY",
+                    "ANTHROPIC_AUTH_TOKEN",
+                    "CLAUDE_CODE_OAUTH_TOKEN",
+                    "ANTHROPIC_BASE_URL",
+                ]
+            }
+            Engine::Codex => unreachable!(),
+        };
+        for key in creds
+            .iter()
+            .copied()
+            .chain(self.provider_keys.iter().map(String::as_str))
+        {
+            if let Some(value) = env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
+        let mut input = tempfile::tempfile_in(self.runtime.path())
+            .map_err(|_| Failure::new("runtime_error"))?;
+        input
+            .write_all(prompt.as_bytes())
+            .and_then(|()| input.rewind())
+            .map_err(|_| Failure::new("runtime_error"))?;
+        cmd.stdin(input);
+        let output = supervise(
+            cmd,
+            self.runtime.path(),
+            timeout,
+            signal,
+            None,
+            settings.stream,
+        )
+        .map_err(|mut failure| {
+            // A reviewer can itself exit 124. Only the supervisor's timeout
+            // sets timed_out, even though the released sidecar uses code 124.
+            if failure.timed_out {
+                failure.reason = "engine_failed";
+                failure.code = Some(124);
+            } else if failure.reason == "engine_error" && failure.code.is_some() {
+                failure.reason = "engine_failed";
+            }
+            failure
+        })?;
+        let text = std::str::from_utf8(&output).map_err(|_| Failure::new("invalid_report"))?;
+        let report = crate::result::decode(text).map_err(|_| Failure::new("invalid_report"))?;
+        serde_json::to_vec(&report).map_err(|_| Failure::new("invalid_report"))
+    }
+
     pub fn run(
         &self,
         prompt: &str,
-        model: &str,
         timeout: Duration,
         signal: &AtomicUsize,
         observed_usage: &mut Option<Value>,
     ) -> Result<Vec<u8>, Failure> {
+        if self.settings.engine != Engine::Codex {
+            return self.run_print_cli(prompt, timeout, signal);
+        }
+        let model = &self.settings.model;
         let key = env::var_os("CODEX_API_KEY")
             .filter(|k| !k.is_empty())
             .ok_or_else(|| Failure::new("authentication"))?;
@@ -285,7 +647,10 @@ impl Runner {
             "--model",
             model,
             "-c",
-            "model_reasoning_effort=\"medium\"",
+            &format!(
+                "model_reasoning_effort={}",
+                serde_json::to_string(&self.settings.thinking).unwrap()
+            ),
         ]);
         self.isolation(&mut cmd);
         cmd.args([
@@ -310,6 +675,7 @@ impl Runner {
             timeout,
             signal,
             Some(observed_usage),
+            false,
         )?;
         let mut terminal = None;
         for line in events.split(|b| *b == b'\n').filter(|v| !v.is_empty()) {
@@ -387,15 +753,25 @@ fn supervise(
     timeout: Duration,
     signal: &AtomicUsize,
     mut observed_usage: Option<&mut Option<Value>>,
+    stream_claude: bool,
 ) -> Result<Vec<u8>, Failure> {
     interrupted(signal)?;
     let problem = |error: io::Error| {
-        eprintln!("Codex process supervision: {error}");
+        eprintln!("reviewer process supervision: {error}");
         Failure::new("engine_error")
     };
     // File-backed stdout cannot keep the caller waiting for EOF if a vendor
     // helper retains a duplicated descriptor after its launcher exits.
-    let mut output = tempfile::tempfile_in(runtime).map_err(problem)?;
+    let mut stream = stream_claude
+        .then(|| tempfile::NamedTempFile::new_in(runtime))
+        .transpose()
+        .map_err(problem)?;
+    let mut output = match &stream {
+        Some(f) => f.reopen().map_err(problem)?,
+        None => tempfile::tempfile_in(runtime).map_err(problem)?,
+    };
+    let mut position = 0;
+    let mut incomplete = vec![];
     cmd.stdout(output.try_clone().map_err(problem)?);
     let mut wrapped = StdCommandWrap::from(cmd);
     #[cfg(unix)]
@@ -416,6 +792,31 @@ fn supervise(
         }
         match output.metadata() {
             Ok(m) if m.len() > 8_000_000 => break Err(Failure::new("invalid_report")),
+            Ok(m) if stream.is_some() && m.len() > position => {
+                let reader = stream.as_mut().unwrap().as_file_mut();
+                match reader.take(m.len() - position).read_to_end(&mut incomplete) {
+                    Err(err) => break Err(problem(err)),
+                    Ok(n) => position += n as u64,
+                }
+                // Read on a separate descriptor. Partial JSON records stay
+                // buffered for the next poll and never authorize the result.
+                if let Some(end) = incomplete.iter().rposition(|&b| b == b'\n') {
+                    for row in incomplete[..=end]
+                        .split(|&b| b == b'\n')
+                        .filter(|r| !r.is_empty())
+                    {
+                        if let Ok(event) = serde_json::from_slice::<Value>(row) {
+                            match event["type"].as_str() {
+                                Some("system") => eprintln!("claude turn started"),
+                                Some("assistant") => eprintln!("claude assistant message received"),
+                                Some("result") => eprintln!("claude result received"),
+                                _ => (),
+                            }
+                        }
+                    }
+                    incomplete.drain(..=end);
+                }
+            }
             Err(e) => break Err(problem(e)),
             _ => (),
         }
@@ -428,7 +829,7 @@ fn supervise(
             Ok(false) => thread::sleep(Duration::from_millis(20)),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => {
-                eprintln!("Codex process wait: {e}");
+                eprintln!("reviewer process wait: {e}");
                 break Err(Failure::new("process_wait"));
             }
         }
@@ -447,7 +848,7 @@ fn supervise(
         let gone = gone
             || (err.kind() == io::ErrorKind::PermissionDenied && only_exited_leader(child.id()));
         if !gone {
-            eprintln!("Codex process cleanup: {err}");
+            eprintln!("reviewer process cleanup: {err}");
             let _ = child.inner_mut().kill();
             let _ = child.inner_mut().wait();
             return Err(Failure::new("process_cleanup"));
@@ -458,11 +859,12 @@ fn supervise(
         if status.success() {
             Ok(())
         } else {
-            eprintln!("Codex process exited with {status}");
+            eprintln!("reviewer process exited with {status}");
             Err(Failure {
                 reason: "engine_error",
                 code: status.code(),
                 signal: 0,
+                timed_out: false,
             })
         }
     });

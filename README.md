@@ -1,6 +1,6 @@
 # Auto Review
 
-This repository is building the native successor to the [Auto Review agent skill](https://github.com/openclaw/agent-skills/tree/main/skills/autoreview). For a review today, use the released agent skill. The development binary verifies committed file identities, decodes terminal reviewer responses, checks Amp execution streams and OpenClaw model identity, and submits responses to live POSIX guest exchanges. For the Codex routes below, the development binary owns capture, reviewer launch and verdict publication.
+This repository is building the native successor to the [Auto Review agent skill](https://github.com/openclaw/agent-skills/tree/main/skills/autoreview). For a review today, use the released agent skill. The development binary verifies committed file identities, decodes terminal reviewer responses, checks Amp execution streams and OpenClaw model identity, and submits responses to live POSIX guest exchanges. For Codex, Pi and Claude Code, the development binary owns capture, reviewer launch and verdict publication.
 
 ## Run a native Codex review
 
@@ -24,6 +24,12 @@ If a required pass fails, the previous report stays on disk and the current stat
 The native runner uses a private temporary workspace, the public Codex API route, and the model selected by `--model` or `AUTOREVIEW_CODEX_MODEL`. File login, keyring and configured-provider routing remain migration work. It checks the commit, index and working tree before dispatch and again before publication. Read the status for each invocation. A failure can leave a previous JSON report on disk. Concurrent writers to either destination are refused. Each output has a zero-byte sibling lock file that can be reused after an interruption. Exit 0 indicates a clean or qualifying result, exit 1 indicates findings, an incorrect verdict or failure, and exit 2 indicates an incomplete review. `--expect-findings` makes an accepted finding the success condition.
 
 Use `--prompt` for additional instructions and `--prompt-file instructions.md` for instructions kept in the checkout. Repeat either option as needed. Use `--dataset metrics.csv` for supplementary UTF-8 evidence. The reviewer receives literal instructions first, followed by prompt files in argument order. Larger datasets split into labeled byte ranges. Every evidence batch covers the complete change. A dataset grants no additional finding locations. If an evidence file changes during review, the prior report is preserved.
+
+## Run Pi or Claude Code
+
+Use `--engine pi` with Pi 0.79.0 or newer, or `--engine claude` with Claude Code 2.1.169 or newer. Claude Fable requires 2.1.170. Select the binary with `--pi-bin` or `--claude-bin`. Both use the same native commit, branch and local capture and report paths as Codex.
+
+Pi reads the selected external profile, receives the prompt on stdin and runs with tools and project customization disabled. Claude runs in safe mode, uses its selected external profile and accepts `--no-tools`, `--no-web-search`, `--claude-allowed-tools` and `--stream-engine-output`. WebFetch requires a named domain. Streaming prints event progress while the CLI runs. Use `--model` and `--thinking` to override the selected reviewer defaults.
 
 ## Try the native capture
 

@@ -1,18 +1,19 @@
 import { referenceRelease } from "./reference-release.mjs";
-// End-to-end migration fixture. The tagged helper still owns admission,
-// process isolation and verdict publication. Rust selects the terminal object.
+// First collect the tagged helper's result with the native decoder. The Pi
+// and Claude loopback fixtures then repeat it with the native review owner.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { createServer as createTlsServer } from "node:https";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 
 const {positionals, values} = parseArgs({allowPositionals: true, options: {
   "fixture-provider": {type: "boolean"}, bin: {type: "string"}, model: {type: "string"},
   stream: {type: "boolean"}, timeout: {type: "string", default: "120"},
+  "claude-tools": {type:"string"},
 }});
 assert.equal(positionals.length, 3, "usage: node scripts/check-engine.mjs <pinned-release-helper> <native-binary> <engine> [--bin PATH] [--fixture-provider]");
 const [helper, native] = positionals.slice(0, 2).map(p => resolve(p));
@@ -122,8 +123,12 @@ async function configureFixture() {
         res.end();
         return;
       }
-      assert.ok((body.tools || []).every(t => pathname === "/v1/messages" && t.name === "StructuredOutput"),
+      const want = values["claude-tools"] === "default" ? ["WebSearch"] :
+        values["claude-tools"]?.split(",").map(rule=>rule.split("(")[0]) || [];
+      const toolNames = (body.tools || []).map(t => t.name === "web_search" ? "WebSearch" : t.name);
+      assert.ok(toolNames.every(name => pathname === "/v1/messages" && ["StructuredOutput",...want].includes(name)),
         "unexpected reviewer tool inventory");
+      for (const name of want) assert.ok(toolNames.includes(name),"missing allowed Claude tool " + name);
       if (pathname === "/v1/messages") anthropicResponse(res, body);
       else openaiResponse(res, body);
     } catch (error) {
@@ -170,8 +175,9 @@ async function configureFixture() {
   if (engine === "pi") {
     const dir = join(home, "pi");
     mkdirSync(dir, {mode:0o700});
-    Object.assign(env, {PI_CODING_AGENT_DIR:dir, PI_OFFLINE:"1", PI_SKIP_VERSION_CHECK:"1"});
-    writeFileSync(join(dir,"models.json"), JSON.stringify({providers:{fixture:provider}}));
+    Object.assign(env, {PI_CODING_AGENT_DIR:dir, PI_OFFLINE:"1", PI_SKIP_VERSION_CHECK:"1",
+      AUTOREVIEW_PROVIDER_ENV_ALLOW:"FIXTURE_PROVIDER_API_KEY",FIXTURE_PROVIDER_API_KEY:"fixture"});
+    writeFileSync(join(dir,"models.json"), JSON.stringify({providers:{fixture:{...provider,apiKey:"FIXTURE_PROVIDER_API_KEY"}}}));
     return ["--model","fixture/reviewer"];
   }
   if (engine === "claude") {
@@ -337,7 +343,10 @@ try {
     "--json-output",reportPath,"--status-output",statusPath,...extra];
   if (values.bin) args.push("--" + engine + "-bin",resolve(values.bin));
   if (values.stream) args.push("--stream-engine-output");
-  if (engine === "claude") args.push("--no-tools","--no-web-search");
+  if (engine === "claude") {
+    if (values["claude-tools"] === undefined) args.push("--no-tools","--no-web-search");
+    else if (values["claude-tools"] !== "default") args.push("--claude-allowed-tools",values["claude-tools"]);
+  }
   if (engine === "codex") args.push("--codex-no-fallback","--no-web-search");
   const child = spawn(python,args,{cwd:repo,env,stdio:["ignore","pipe","pipe"],timeout:(timeout*4+60)*1000});
   let diagnostic = "";
@@ -368,6 +377,39 @@ try {
     const actual = JSON.parse(readFileSync(reportPath));
     assert.ok(actual.findings.some(f => f.code_location.file_path === "discount.js" && f.code_location.line === 3));
     if (fixture) assert.ok(delivered && requests > 0, "provider never received the committed change");
+    if (fixture && ["claude","pi"].includes(engine)) {
+      const win = process.platform === "win32", gitName = win ? "git.exe" : "git";
+      const execPath = execFileSync("git",["--exec-path"],{encoding:"utf8"}).trim();
+      const git = [execPath,...(process.env.PATH || "").split(delimiter)].map(dir => join(dir,gitName)).find(existsSync);
+      assert.ok(git, "Git is required for native review qualification");
+      let path = dirname(git);
+      if (!win) {
+        path = join(root,"native-bin");
+        mkdirSync(path);
+        symlinkSync(realpathSync(git),join(path,"git"));
+      }
+      for (const name of ["python","python3","python.exe","python3.exe"]) {
+        assert.ok(!existsSync(join(path,name)), "native operator PATH must be Python-free");
+      }
+      const start = requests;
+      delivered = false;
+      rmSync(statusPath); rmSync(reportPath);
+      const directEnv = Object.fromEntries(Object.entries(env).filter(([k])=>k.toLowerCase() !== "path"));
+      const direct = spawn(native,args.slice(args.indexOf("--mode")),
+        {cwd:repo,env:{...directEnv,PATH:path},stdio:["ignore","pipe","pipe"],timeout:(timeout*4+60)*1000});
+      let detail="";
+      direct.stdout.resume();
+      direct.stderr.on("data", bytes => {detail=(detail+bytes).slice(-1500);});
+      const exit = await new Promise((yes,no)=>{direct.once("error",no);direct.once("close",yes);});
+      if (fixtureError) throw fixtureError;
+      assert.equal(exit,0,detail);
+      if (values.stream) assert.match(detail,/claude (?:turn started|assistant message received|result received)/);
+      assert.ok(requests > start && delivered, "native review failed to deliver the changed line");
+      assert.deepEqual(JSON.parse(readFileSync(reportPath)),actual);
+      assert.deepEqual(JSON.parse(readFileSync(statusPath)),status);
+      console.log(JSON.stringify({engine,native_owner:true,provider:"loopback",python_on_path:false,
+        streamed:!!values.stream,requests:requests-start,location:"discount.js:3"}));
+    }
     console.log(JSON.stringify({engine,provider:fixture?"loopback":"configured",status:status.status,exit:code,
       native_decoded:true,fixture_requests:requests,location:"discount.js:3"}));
   }

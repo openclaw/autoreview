@@ -97,6 +97,36 @@ fn main() {
     if exe.file_stem().unwrap() == "git" {
         run(Command::new(env!("TEST_GIT")).args(args));
     }
+    if exe
+        .file_stem()
+        .unwrap()
+        .to_string_lossy()
+        .ends_with("-probe")
+    {
+        let kind = fs::read_to_string(env!("TEST_BEHAVIOR")).unwrap();
+        let pi = exe.file_stem().unwrap() == "pi-probe";
+        if args.first().is_some_and(|a| a == "--version") {
+            println!(
+                "{}",
+                if kind == "print-old" {
+                    "0.1.0"
+                } else if pi {
+                    "0.79.0"
+                } else {
+                    "2.1.296"
+                }
+            );
+        } else if args.first().is_some_and(|a| a == "--help") {
+            println!("--safe-mode --setting-sources --strict-mcp-config --disallowedTools --tools --thinking --print --no-approve --no-session --no-context-files --no-extensions --no-skills --no-prompt-templates --no-themes --no-tools");
+        } else {
+            fs::write(env!("TEST_READY"), "started").unwrap();
+            if kind == "print-timeout" {
+                thread::sleep(Duration::from_secs(30));
+            }
+            std::process::exit(124);
+        }
+        return;
+    }
     if args.first().is_some_and(|a| a == "descendant") {
         thread::sleep(Duration::from_secs(4));
         fs::write(env!("TEST_ORPHAN"), "escaped").unwrap();

@@ -55,5 +55,9 @@ try {
   assert.match(execFileSync(binary,["--version"],{encoding:"utf8"}),pi ? /\b0\.79\.0\b/ : /\b2\.1\.296\b/);
   const args = [resolve("scripts/check-engine.mjs"),helper,native,engine,"--bin",binary,"--fixture-provider"];
   execFileSync(process.execPath,args,{stdio:"inherit"});
-  if (!pi) execFileSync(process.execPath,[...args,"--stream"],{stdio:"inherit"});
+  if (!pi) {
+    execFileSync(process.execPath,[...args,"--stream"],{stdio:"inherit"});
+    execFileSync(process.execPath,[...args,"--claude-tools","default"],{stdio:"inherit"});
+    execFileSync(process.execPath,[...args,"--claude-tools","WebFetch(domain:example.invalid)"],{stdio:"inherit"});
+  }
 } finally {rmSync(dir,{recursive:true,force:true});}

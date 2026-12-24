@@ -86,7 +86,13 @@ try {
     const perSide = size * 1048576;
     assert.equal(sum(1) * 128, perSide); assert.equal(sum(2) * 128, perSide);
     assert.deepEqual(readdirSync(scratch), []);
-    if (process.platform === "linux") assert.ok(peak.parent > 0 && peak.child > 0);
+    if (process.platform === "linux") {
+      assert.ok(peak.parent > 0 && peak.child > 0);
+      // The original six x64 Linux measurements peaked below 4.5 MB for
+      // the native parent. Allow allocator and toolchain variation. Git's
+      // independently reported working set grows with the size of its diff.
+      assert.ok(peak.parent <= 16 * 1024 * 1024,`native parent peak RSS ${peak.parent} exceeds 16 MiB`);
+    }
     console.log(JSON.stringify({source_bytes:perSide * 2, spool_bytes:Number(stderr.match(/(\d+) frozen bytes/)[1]),
       delivered_bytes:sum(0), passes:passes.length, first_receipt_ms:firstMs, elapsed_ms:Math.round(performance.now()-start),
       sampled_parent_peak_rss_bytes:peak.parent || null, sampled_child_peak_rss_bytes:peak.child || null,

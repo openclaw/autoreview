@@ -217,14 +217,14 @@ impl Repository {
         Ok(value)
     }
 
-    fn require_external(&self, p: &Path) -> io::Result<()> {
+    pub(crate) fn require_external(&self, p: &Path) -> io::Result<()> {
         if !p.is_absolute()
             || p.starts_with(&self.root)
             || p.components()
                 .any(|c| matches!(c, std::path::Component::ParentDir))
         {
             return Err(io::Error::other(
-                "Git config source must be outside the reviewed repository",
+                "config source must be outside the reviewed repository",
             ));
         }
         let parent = p
@@ -233,7 +233,7 @@ impl Repository {
             .ok_or_else(|| io::Error::other("Git config source cannot be resolved"))?;
         if parent.canonicalize()?.starts_with(&self.root) {
             return Err(io::Error::other(
-                "Git config source resolves inside the repository",
+                "config source resolves inside the repository",
             ));
         }
         Ok(())

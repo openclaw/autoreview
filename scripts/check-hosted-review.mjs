@@ -1,0 +1,51 @@
+import assert from "node:assert/strict";
+import {execFileSync, spawnSync} from "node:child_process";
+import {mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync} from "node:fs";
+import {tmpdir} from "node:os";
+import {join} from "node:path";
+
+const [nativeArg, engine, reviewerArg, model] = process.argv.slice(2);
+assert.ok(nativeArg && ["codex","claude","pi"].includes(engine) && reviewerArg && model,
+  "expected native binary, engine, installed reviewer binary and hosted model");
+const binary = realpathSync(nativeArg), cli = realpathSync(reviewerArg);
+const root = mkdtempSync(join(tmpdir(),"autoreview-hosted-"));
+try {
+  const repo = join(root,"repo"), home = join(root,"home");
+  mkdirSync(repo); mkdirSync(home);
+  const baseEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) =>
+    ["path","systemroot","windir","tmp","temp","tmpdir","lang"].includes(k.toLowerCase())));
+  Object.assign(baseEnv,{HOME:home,USERPROFILE:home,GIT_CONFIG_NOSYSTEM:"1",
+    GIT_CONFIG_GLOBAL:process.platform === "win32" ? "NUL" : "/dev/null"});
+  const git = (...args) => execFileSync("git",["-c","user.name=Fixture","-c","user.email=fixture@example.invalid",
+    "-c","commit.gpgSign=false","-c","core.autocrlf=false",...args],{cwd:repo,env:baseEnv,stdio:"pipe"});
+  git("init","--quiet","--template=");
+  const source = "export function discounted(total) {\n  // Orders of exactly 100 qualify.\n  return total >= 100;\n}\n";
+  writeFileSync(join(repo,"discount.js"),source);
+  git("add","--","discount.js"); git("commit","-qm","include the threshold");
+  writeFileSync(join(repo,"discount.js"),source.replace(">= 100","> 100"));
+  git("commit","-qam","change discount calculation");
+  const env = {...baseEnv};
+  const key = engine === "claude" ? "ANTHROPIC_API_KEY" : engine === "pi" ? "OPENAI_API_KEY" : "CODEX_API_KEY";
+  env[key] = process.env[key] || (engine === "codex" ? process.env.OPENAI_API_KEY : "");
+  assert.ok(env[key],"selected engine needs an explicit API identity for this hosted fixture");
+  const report = join(root,"report.json"), status = join(root,"status.json");
+  const args = ["--mode","commit","--commit","HEAD","--engine",engine,"--"+engine+"-bin",cli,
+    "--model",model,"--max-prompt-bytes","12000","--max-review-passes","1","--engine-timeout-seconds","90",
+    "--max-priority","P3","--expect-findings","--json-output",report,"--status-output",status];
+  if (engine === "codex") args.push("--codex-no-fallback");
+  if (engine === "claude") args.push("--no-tools","--no-web-search");
+  const start = performance.now();
+  const run = spawnSync(binary,args,{cwd:repo,env,stdio:["ignore","pipe","pipe"],timeout:105000});
+  if (run.error) throw Error("hosted native review failed to complete: " + run.error.code);
+  // Print only the selected identity, sanitized terminal facts and the expected
+  // fixture location. Keep provider text and environment out of the receipt.
+  let terminal;
+  try {terminal = JSON.parse(readFileSync(status));} catch {throw Error("hosted native review did not publish a status, exit " + run.status);}
+  if (run.status !== 0) throw Error(`hosted ${engine}: exit ${run.status}, status ${terminal.status}, reason ${terminal.reason}`);
+  assert.equal(terminal.status,"findings"); assert.equal(terminal.report_produced,true);
+  const result = JSON.parse(readFileSync(report));
+  assert.ok(result.findings.some(f => f.code_location.file_path === "discount.js" && f.code_location.line === 3),
+    "the hosted reviewer missed the seeded regression at discount.js:3");
+  console.log(JSON.stringify({engine,model,version:execFileSync(cli,["--version"],{env:baseEnv,encoding:"utf8",stdio:["ignore","pipe","pipe"]}).trim(),
+    status:terminal.status,location:"discount.js:3",elapsed_ms:Math.round(performance.now()-start)}));
+} finally {rmSync(root,{force:true,recursive:true});}
