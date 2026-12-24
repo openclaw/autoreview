@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 // All identities and endpoints belong to this loopback fixture. The installed
 // CLI still owns policy lookup, refresh locking and credential replacement.
@@ -124,13 +124,44 @@ export async function qualifyFileLogin({ env, home, repo, review, jsonPath, stat
     assert.equal(result.code, 0, result.diagnostic);
     assert.equal(state.refresh, refreshed);
     env.CODEX_API_KEY = "fixture";
-    for (const store of ["auto", "keyring"]) {
-      writeFileSync(config, 'cli_auth_credentials_store="' + store + '"\n');
-      const before = requests();
-      result = await review("login-refused");
-      assert.notEqual(result.code, 0);
-      assert.equal(requests(), before);
+    const saved = readFileSync(auth);
+    const namespaceConfig = (store) => writeFileSync(config,
+      `cli_auth_credentials_store="${store}"\nmodel_provider="fixture-config-must-be-ignored"\n`);
+    const beforePolicy = state.policy;
+    for (const store of ["keyring", "auto"]) {
+      namespaceConfig(store);
+      for (const withKey of [true, false]) {
+        if (withKey) env.CODEX_API_KEY = "fixture";
+        else delete env.CODEX_API_KEY;
+        const before = requests();
+        // The launcher verifies Codex's namespace and options, then stops at
+        // the keychain boundary. Qualification never opens a host keychain.
+        result = await review(`login-namespace-${store}-${withKey ? "key" : "saved"}`);
+        assert.notEqual(result.code, 0);
+        assert.equal(readFileSync(join(dirname(home), "ready"), "utf8"), store);
+        assert.equal(requests(), before);
+      }
     }
+    namespaceConfig("ephemeral");
+    env.CODEX_API_KEY = "fixture";
+    const beforeEphemeral = requests();
+    result = await review("login-namespace-ephemeral-key");
+    assert.equal(result.code, 0, result.diagnostic);
+    assert.equal(requests(), beforeEphemeral + 1);
+    delete env.CODEX_API_KEY;
+    const rejected = state.unauthenticated;
+    result = await review("login-namespace-ephemeral-saved");
+    assert.notEqual(result.code, 0);
+    assert.ok(state.unauthenticated > rejected, "the stale saved file must not authenticate Codex");
+    assert.equal(result.status.timed_out, false);
+    assert.equal(requests(), beforeEphemeral + 1);
+    assert.deepEqual(saved, readFileSync(auth));
+    assert.equal(state.policy, beforePolicy);
+    env.CODEX_API_KEY = "fixture";
+    namespaceConfig("unknown");
+    const beforeInvalid = requests();
+    assert.notEqual((await review("login-refused")).code, 0);
+    assert.equal(requests(), beforeInvalid);
     writeFileSync(config, 'cli_auth_credentials_store="file"\n');
     for (const bytes of ["invalid-json", "[]", Buffer.alloc(1000001, 32)]) {
       writeFileSync(auth, bytes);
@@ -154,6 +185,8 @@ export async function qualifyFileLogin({ env, home, repo, review, jsonPath, stat
         codex_file_login: true,
         managed_policy_denial: true,
         credential_refresh_persisted: true,
+        ephemeral_exec: true,
+        keyring_and_auto_launch_contract: true,
         os: process.platform,
       }),
     );

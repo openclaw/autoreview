@@ -36,6 +36,7 @@ kamadak-exif = "0.6"
 zune-core = "0.5"
 zune-jpeg = "0.5.5"
 toml = { version = "1", default-features = false, features = ["parse", "serde"] }
+url = { version = "2.5", default-features = false }
 
 [build-dependencies]
 serde_json = "1"

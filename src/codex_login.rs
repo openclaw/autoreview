@@ -3,11 +3,18 @@ use serde_json::Value;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
-pub struct FileLogin {
+pub struct Login {
     source: PathBuf,
-    pub linked: bool,
-    pub restrictions: Vec<String>,
+    linked: bool,
+    policy: Policy,
+}
+
+#[derive(PartialEq, Eq)]
+struct Policy {
+    store: &'static str,
+    restrictions: Vec<String>,
 }
 
 fn contents(path: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
@@ -38,33 +45,46 @@ fn contents(path: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
     Ok(Some(data))
 }
 
-fn restrictions(repo: &Repository, source: &Path) -> io::Result<Vec<String>> {
+pub(crate) fn read_config(repo: &Repository, source: &Path) -> io::Result<toml::Table> {
     let path = source.join("config.toml");
     repo.require_external(&path)?;
     let resolved = match path.canonicalize() {
         Ok(path) => path,
         Err(e) if e.kind() == io::ErrorKind::NotFound && !path.is_symlink() => {
-            return Ok(Vec::new());
+            return Ok(toml::Table::new());
         }
         Err(e) => return Err(e),
     };
     repo.require_external(&resolved)?;
     let Some(data) = contents(&resolved, 4 * 1024 * 1024)? else {
-        return Ok(Vec::new());
+        return Ok(toml::Table::new());
     };
     // Parsing errors can contain original TOML. Return only a stable diagnosis.
-    let config: toml::Table = std::str::from_utf8(&data)
+    std::str::from_utf8(&data)
         .ok()
         .and_then(|t| toml::from_str(t).ok())
-        .ok_or_else(|| io::Error::other("invalid external Codex login configuration"))?;
-    if config
+        .ok_or_else(|| io::Error::other("invalid external Codex configuration"))
+}
+
+fn policy(repo: &Repository, source: &Path) -> io::Result<Policy> {
+    let config = read_config(repo, source)?;
+    let store = match config
         .get("cli_auth_credentials_store")
-        .is_some_and(|v| v.as_str() != Some("file"))
+        .map(toml::Value::as_str)
     {
-        return Err(io::Error::other(
-            "native Codex login currently supports the file credential store",
-        ));
-    }
+        None | Some(Some("file")) => "file",
+        Some(Some("keyring")) => "keyring",
+        Some(Some("auto")) => "auto",
+        Some(Some("ephemeral")) => "ephemeral",
+        _ => return Err(io::Error::other("invalid Codex credential store")),
+    };
+    Ok(Policy {
+        store,
+        restrictions: constraints(&config)?,
+    })
+}
+
+pub(crate) fn constraints(config: &toml::Table) -> io::Result<Vec<String>> {
     let mut result = Vec::new();
     if let Some(value) = config.get("forced_login_method") {
         let mode = value
@@ -96,12 +116,21 @@ fn restrictions(repo: &Repository, source: &Path) -> io::Result<Vec<String>> {
     Ok(result)
 }
 
-impl FileLogin {
+impl Login {
     pub fn stage(repo: &Repository, source: &Path, private_home: &Path) -> io::Result<Self> {
-        let restrictions = restrictions(repo, source)?;
+        let mut login = Self {
+            source: source.to_owned(),
+            policy: policy(repo, source)?,
+            linked: false,
+        };
         let original = source.join("auth.json");
         repo.require_external(&original)?;
-        let linked = match fs::symlink_metadata(&original) {
+        // Codex owns keyring lookup, auto's file fallback and the ephemeral
+        // store. Only file mode reads and links auth.json into our private home.
+        if login.policy.store != "file" {
+            return Ok(login);
+        }
+        login.linked = match fs::symlink_metadata(&original) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => false,
             Err(e) => return Err(e),
             Ok(meta) => {
@@ -131,21 +160,46 @@ impl FileLogin {
                 true
             }
         };
-        Ok(Self {
-            source: source.to_owned(),
-            linked,
-            restrictions,
-        })
+        Ok(login)
+    }
+
+    pub fn allows_execution_without_key(&self) -> bool {
+        self.linked || self.policy.store != "file"
+    }
+
+    pub fn configure_exec(&self, cmd: &mut Command) {
+        if self.policy.store != "file" {
+            // The keyring key derives from canonical CODEX_HOME. All capability
+            // probes and the workspace, state and logs retain their private roots.
+            cmd.env("CODEX_HOME", &self.source);
+        }
+        cmd.args([
+            "-c",
+            &format!("cli_auth_credentials_store=\"{}\"", self.policy.store),
+        ]);
+        for restriction in &self.policy.restrictions {
+            cmd.args(["-c", restriction]);
+        }
     }
 
     pub fn verify(&self, repo: &Repository) -> io::Result<()> {
+        // Codex derives keyring namespaces from the resolved home. A directory
+        // replaced by a symlink can select another account under identical TOML.
+        if self.policy.store != "file" && self.source.canonicalize()? != self.source {
+            return Err(io::Error::other(
+                "Codex credential namespace changed during review",
+            ));
+        }
         // A refresh intentionally changes auth.json, including its inode.
         // The operator's login constraints still bind each admitted attempt.
-        if restrictions(repo, &self.source)? != self.restrictions {
+        if policy(repo, &self.source)? != self.policy {
             return Err(io::Error::other("Codex login policy changed during review"));
         }
         let original = self.source.join("auth.json");
         repo.require_external(&original)?;
+        if self.policy.store != "file" {
+            return Ok(());
+        }
         let valid = match fs::symlink_metadata(original) {
             Ok(meta) => self.linked && meta.file_type().is_file(),
             Err(e) if e.kind() == io::ErrorKind::NotFound => !self.linked,
@@ -155,5 +209,42 @@ impl FileLogin {
             return Err(io::Error::other("Codex login source changed"));
         }
         Ok(())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_policy_cannot_redirect_keyring_namespace() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let workspace = base.join("repo");
+        assert!(
+            Command::new("git")
+                .args(["init", "-q", "--template="])
+                .arg(&workspace)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let repo = Repository::open(&workspace).unwrap();
+        let source = base.join("operator");
+        let moved = base.join("moved");
+        fs::create_dir(&source).unwrap();
+        fs::write(
+            source.join("config.toml"),
+            "cli_auth_credentials_store='keyring'\n",
+        )
+        .unwrap();
+        let login = Login::stage(&repo, &source, &base.join("private")).unwrap();
+        login.verify(&repo).unwrap();
+        fs::rename(&source, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &source).unwrap();
+        assert_eq!(
+            login.verify(&repo).unwrap_err().to_string(),
+            "Codex credential namespace changed during review"
+        );
     }
 }

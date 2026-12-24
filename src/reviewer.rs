@@ -16,7 +16,7 @@ use crate::commit::{Repository, executable};
 #[path = "amp.rs"]
 mod amp;
 #[path = "codex_login.rs"]
-mod codex_login;
+pub(crate) mod codex_login;
 
 pub struct Failure {
     pub reason: &'static str,
@@ -177,7 +177,8 @@ pub struct Runner<'a> {
     settings: &'a Settings,
     images: &'a crate::images::Images,
     profile: Option<PathBuf>,
-    codex_login: Option<codex_login::FileLogin>,
+    codex_login: Option<codex_login::Login>,
+    codex_provider: Option<crate::codex_provider::Route>,
     first_stage: Option<Box<Value>>,
     openclaw: Option<crate::openclaw::Context>,
     openclaw_policy: Option<Value>,
@@ -289,15 +290,25 @@ impl<'a> Runner<'a> {
                 ".claude",
                 &["settings.json", ".credentials.json"],
             )?,
-            Engine::Codex => {
-                external_profile(repo, "CODEX_HOME", ".codex", &["auth.json", "config.toml"])?
-            }
+            Engine::Codex => external_profile(repo, "CODEX_HOME", ".codex", &["config.toml"])?,
             Engine::OpenClaw | Engine::Amp => None,
         };
-        let codex_login = if settings.engine == Engine::Codex {
+        let codex_provider = crate::codex_provider::selector(&settings.codex_config)?
+            .map(|id| {
+                let source = profile.as_deref().ok_or_else(|| {
+                    io::Error::other("selected Codex provider requires an external configuration")
+                })?;
+                let config = codex_login::read_config(repo, source)?;
+                let mut route =
+                    crate::codex_provider::Route::stage(repo, source, runtime.path(), id, &config)?;
+                route.flags.extend(codex_login::constraints(&config)?);
+                Ok::<_, io::Error>(route)
+            })
+            .transpose()?;
+        let codex_login = if settings.engine == Engine::Codex && codex_provider.is_none() {
             profile
                 .as_deref()
-                .map(|p| codex_login::FileLogin::stage(repo, p, &runtime.path().join("codex")))
+                .map(|p| codex_login::Login::stage(repo, p, &runtime.path().join("codex")))
                 .transpose()?
         } else {
             None
@@ -348,6 +359,7 @@ impl<'a> Runner<'a> {
             first_stage: None,
             profile,
             codex_login,
+            codex_provider,
             provider_keys,
         })
     }
@@ -804,8 +816,15 @@ impl<'a> Runner<'a> {
         if self.settings.engine != Engine::Codex {
             return self.run_print_cli(prompt, timeout, signal, models);
         }
-        let key = env::var_os("CODEX_API_KEY").filter(|k| !k.is_empty());
-        if key.is_none() && !self.codex_login.as_ref().is_some_and(|login| login.linked) {
+        let key =
+            env::var_os("CODEX_API_KEY").filter(|k| !k.is_empty() && self.codex_provider.is_none());
+        if key.is_none()
+            && self.codex_provider.is_none()
+            && !self
+                .codex_login
+                .as_ref()
+                .is_some_and(|login| login.allows_execution_without_key())
+        {
             return Err(Failure::new("authentication"));
         }
         let r = self.runtime.path();
@@ -823,8 +842,14 @@ impl<'a> Runner<'a> {
             cmd.env("CODEX_API_KEY", key);
         }
         cmd.args(["--ask-for-approval", "never", "--model", model]);
-        for override_value in &self.settings.codex_config {
-            cmd.args(["-c", override_value]);
+        for value in self
+            .settings
+            .codex_config
+            .iter()
+            .filter(|s| !s.starts_with("model_provider="))
+            .chain(self.codex_provider.iter().flat_map(|p| p.flags.iter()))
+        {
+            cmd.args(["-c", value]);
         }
         cmd.args([
             "-c",
@@ -834,11 +859,10 @@ impl<'a> Runner<'a> {
             ),
         ]);
         self.isolation(&mut cmd);
-        cmd.args(["-c", "cli_auth_credentials_store=\"file\""]);
         if let Some(login) = &self.codex_login {
-            for constraint in &login.restrictions {
-                cmd.args(["-c", constraint]);
-            }
+            login.configure_exec(&mut cmd);
+        } else {
+            cmd.args(["-c", "cli_auth_credentials_store=\"file\""]);
         }
         cmd.args([
             "exec",

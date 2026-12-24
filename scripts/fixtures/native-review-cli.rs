@@ -155,6 +155,8 @@ fn main() {
     if behavior.starts_with("login-") && !args.iter().any(|a| a == "exec") {
         let home = std::path::PathBuf::from(env::var_os("CODEX_HOME").unwrap());
         assert!(!home.join("auth.json").exists(), "credentialed Codex preflight");
+        assert!(!home.join("config.toml").exists(), "configured Codex preflight");
+        assert!(env::var_os("CODEX_API_KEY").is_none());
     }
     if args.first().is_some_and(|a| a == "sandbox") {
         let i = args.iter().position(|s| s == "--").unwrap();
@@ -179,10 +181,37 @@ fn main() {
         std::process::exit(status.code().unwrap_or(1));
     }
     fs::write(env!("TEST_DIAG"), "exec").unwrap();
-    if behavior == "login-file" || behavior == "login-subscription" {
+    if behavior == "login-file" || behavior == "login-subscription" || behavior.ends_with("-saved") {
         assert!(env::var_os("CODEX_API_KEY").is_none());
     } else { assert_eq!(env::var("CODEX_API_KEY").unwrap(), "fixture"); }
-    if behavior.starts_with("login-") {
+    if let Some(case) = behavior.strip_prefix("login-namespace-") {
+        let store = case.split_once('-').unwrap().0;
+        use std::path::Path;
+        let fixture_root = Path::new(env!("TEST_BEHAVIOR")).parent().unwrap();
+        let external = fixture_root.join("operator-home").join(".codex").canonicalize().unwrap();
+        let active = std::path::PathBuf::from(env::var_os("CODEX_HOME").unwrap()).canonicalize().unwrap();
+        assert_eq!(active, external);
+        let store_flag = format!("cli_auth_credentials_store=\"{store}\"");
+        assert!(args.iter().any(|a| a == store_flag.as_str()));
+        assert!(args.iter().any(|a| a == "--ignore-user-config"));
+        assert!(args.iter().any(|a| a == "--ignore-rules"));
+        let schema = args.iter().position(|a| a == "--output-schema").unwrap();
+        let runtime = Path::new(&args[schema + 1]).parent().unwrap();
+        for key in ["HOME", "USERPROFILE"] {
+            assert_eq!(std::path::PathBuf::from(env::var_os(key).unwrap()), runtime.join("home"));
+        }
+        assert_eq!(env::current_dir().unwrap().canonicalize().unwrap(), runtime.join("workspace").canonicalize().unwrap());
+        for (key, dir) in [("sqlite_home", "state"), ("log_dir", "log")] {
+            let quoted = runtime.join(dir).to_string_lossy().replace('\\', "\\\\");
+            let flag = format!("{key}=\"{quoted}\"");
+            assert!(args.iter().any(|arg| arg == flag.as_str()));
+        }
+        if matches!(store, "keyring" | "auto") {
+            fs::write(env!("TEST_READY"), store).unwrap();
+            std::process::exit(1);
+        }
+        assert_eq!(store, "ephemeral");
+    } else if behavior.starts_with("login-") {
         let private = std::path::PathBuf::from(env::var_os("CODEX_HOME").unwrap());
         assert!(fs::symlink_metadata(private.join("auth.json")).unwrap().file_type().is_symlink());
         assert!(!private.join("config.toml").exists());

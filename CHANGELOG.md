@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Codex reviews can select a configured Responses provider with command authentication and a frozen model catalogue. The provider’s SSE idle interval and the absolute review timeout are enforced independently. Codex credential-store selection preserves the namespace of external keyring, auto and ephemeral logins.
+
 * Commit, branch and local reviews now capture changed submodule pins and their selected URLs. Auto mode recognizes pin-only changes. Dirty submodule contents stop a local review before inference.
 
 * Local reviews now accept staged and unstaged binary deletions. A text replacement after staging the removal retains its independent source identity.

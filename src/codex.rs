@@ -50,11 +50,7 @@ pub fn tuning(raw: &[String], speed: Option<&str>, model: &str) -> io::Result<Ve
             | "plan_mode_reasoning_effort"
             | "show_raw_agent_reasoning"
             | "tool_output_token_limit" => {}
-            "model_provider" => {
-                return Err(io::Error::other(
-                    "native Codex provider selection requires the configured-route implementation",
-                ));
-            }
+            "model_provider" => {}
             _ => return Err(io::Error::other("unsupported Codex tuning key")),
         }
         overrides.push(format!("{key}={value}"));
@@ -69,6 +65,7 @@ pub fn tuning(raw: &[String], speed: Option<&str>, model: &str) -> io::Result<Ve
         }
         overrides.push(format!("service_tier=\"{tier}\""));
     }
+    crate::codex_provider::selector(&overrides)?;
     Ok(overrides)
 }
 
@@ -222,7 +219,7 @@ mod tests {
         for s in [
             "app_server.max_input_text_chars=4194305",
             "app_server.max_input_text_chars=+2",
-            "model_provider=other",
+            "model_provider=invalid.id",
             "unsafe=x",
         ] {
             assert!(tuning(&[s.into()], None, "").is_err());

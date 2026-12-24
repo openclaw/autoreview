@@ -1,6 +1,7 @@
 mod allocation;
 mod capture;
 mod codex;
+mod codex_provider;
 mod codex_stream;
 mod commit;
 mod destination;

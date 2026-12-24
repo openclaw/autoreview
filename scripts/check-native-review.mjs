@@ -58,7 +58,7 @@ const finding={title:"Restore the inclusive threshold",body:"An order of exactly
 const good={review_completion:"complete",findings:[],overall_correctness:"patch is correct",overall_explanation:"The selected threshold is inclusive.",overall_confidence:1};
 const bad={...good,findings:[finding],overall_correctness:"patch is incorrect",overall_explanation:"The new threshold excludes an eligible order."};
 let observedPasses = [], firstClaim;
-const loginState={deny:false,refresh:0,policy:0};
+const loginState={deny:false,refresh:0,policy:0,unauthenticated:0};
 const attemptedModels=[];
 let archive;
 let changeUnborn;
@@ -71,6 +71,12 @@ const server=createServer(async(req,res)=>{
     }
     if(req.method!=="POST" || req.url!=="/v1/responses"){res.writeHead(404).end();return;}
     const loginCase=readFileSync(behavior,"utf8");
+    if(loginCase==="login-namespace-ephemeral-saved") {
+      assert.equal(req.headers.authorization,undefined);
+      loginState.unauthenticated++;
+      res.writeHead(401,{"Content-Type":"application/json"}).end(JSON.stringify({error:{message:"Authentication required",code:"invalid_api_key"}}));
+      return;
+    }
     const bearer=loginCase==="login-file" ? "fixture-file" : loginCase==="login-subscription" ? "fixture-refreshed" : "fixture";
     assert.equal(req.headers.authorization,"Bearer "+bearer);
     if(loginCase==="login-subscription") assert.equal(req.headers["chatgpt-account-id"],"fixture-workspace");
