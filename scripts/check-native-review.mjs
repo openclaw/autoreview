@@ -162,6 +162,9 @@ const server=createServer(async(req,res)=>{
       assert.ok(input.includes("selected-by-home-config"));
       assert.ok(!input.includes("excluded-by-home-config"));
     }
+    if (kind === "filter-attributes-changed") {
+      writeFileSync(join(root, "filter-project", ".git", "info", "attributes"), "*.js filter=fixture=delta\n");
+    }
     if (kind==="branch") {
       assert.ok(!input.includes("base branch only") && !input.includes("dirty working copy"),"branch prompt included changes outside its merge-base delta");
     }

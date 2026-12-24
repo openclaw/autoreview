@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, realpathSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 export async function qualifyLocalFilters({
@@ -70,7 +70,7 @@ with m["capture_storage"](Path.cwd()):
   assert.equal(live.code, 0, live.diagnostic);
   assert.equal(live.status.status, "findings");
   assert.equal(requests(), calls + 1);
-  const prior = readFileSync(jsonPath);
+  let prior = readFileSync(jsonPath);
   assert.deepEqual(JSON.parse(prior).findings[0].code_location, {
     file_path: "discount.js",
     line: 3,
@@ -88,6 +88,42 @@ with m["capture_storage"](Path.cwd()):
   try { await check(false); } finally { unlinkSync(defaultAttributes); }
   writeFileSync(join(repo, ".gitattributes"), "*.js filter=fixture=delta\n");
   await check(false);
+  const info = join(repo, ".git", "info");
+  mkdirSync(info, { recursive: true });
+  const attributes = join(info, "attributes");
+  writeFileSync(attributes, "*.js !filter\n", { flag: "wx" });
+  try {
+    assert.equal(reference().selected, true);
+    calls = requests();
+    const overridden = await review("filter-overridden", ["--expect-findings"], false, ["--mode", "local"], repo, overrides);
+    assert.equal(overridden.code, 0, overridden.diagnostic);
+    assert.equal(overridden.status.status, "findings");
+    assert.equal(requests(), calls + 1);
+    prior = readFileSync(jsonPath);
+    assert.deepEqual(JSON.parse(prior).findings[0].code_location, { file_path: "discount.js", line: 3 });
+    calls = requests();
+    const changed = await review("filter-attributes-changed", [], false, ["--mode", "local"], repo, overrides);
+    assert.equal(changed.status.reason, "source_changed", changed.diagnostic);
+    assert.equal(requests(), calls + 1);
+    assert.deepEqual(readFileSync(jsonPath), prior);
+    writeFileSync(join(repo, ".gitattributes"), "*.js !filter\n");
+    await check(false);
+  } finally {
+    unlinkSync(attributes);
+    writeFileSync(join(repo, ".gitattributes"), "*.js filter=fixture=delta\n");
+  }
+  if (process.platform !== "win32") {
+    const external = join(home, "linked-attributes");
+    writeFileSync(external, "*.js !filter\n");
+    symlinkSync(external, attributes);
+    try {
+      calls = requests();
+      const linked = await review("filter-linked", ["--dry-run"], false, ["--mode", "local"], repo, overrides);
+      assert.notEqual(linked.code, 0);
+      assert.equal(requests(), calls);
+      assert.deepEqual(readFileSync(jsonPath), prior);
+    } finally { unlinkSync(attributes); }
+  }
   git("config", "--file", settings, "--add", driver + ".clean", "");
   await check(true);
   git(

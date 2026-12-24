@@ -310,16 +310,15 @@ fn changes(raw: &[u8], omitted: &mut BTreeSet<String>) -> io::Result<BTreeMap<St
 }
 
 fn path_from_git(repo: &Repository, name: &str) -> io::Result<PathBuf> {
-    let s = String::from_utf8(repo.read(
-        &["rev-parse", "--path-format=absolute", "--git-path", name],
-        32768,
-    )?)
-    .map_err(io::Error::other)?;
+    // --path-format=absolute resolves a linked leaf before our no-follow open.
+    // Git's default spelling preserves the leaf and is relative to its cwd.
+    let s = String::from_utf8(repo.read(&["rev-parse", "--git-path", name], 32768)?)
+        .map_err(io::Error::other)?;
     let path = Path::new(s.trim_end_matches(['\r', '\n']));
-    if !path.is_absolute() {
+    if path.file_name().is_none() {
         return Err(io::Error::other("invalid Git metadata path"));
     }
-    Ok(path.to_owned())
+    Ok(repo.root.join(path))
 }
 
 fn project_filter_requirements(repo: &Repository, private_git: &str) -> io::Result<()> {
@@ -381,11 +380,13 @@ fn project_filter_requirements(repo: &Repository, private_git: &str) -> io::Resu
 // both files in the private index, so staged changes remain independent of HEAD.
 fn copy_indexes(repo: &Repository, destination: &Path, sha256: bool) -> io::Result<bool> {
     let index = path_from_git(repo, "index")?;
-    if !index.try_exists()? {
-        return Ok(false);
+    match index.symlink_metadata() {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
     }
     let mut remaining = 32_000_000;
-    copy_index_file(&index, &destination.join("index"), &mut remaining)?;
+    copy_git_metadata(&index, &destination.join("index"), &mut remaining)?;
     let overlay = fs::read(destination.join("index"))?;
     let Some(oid) = index::shared_base(&overlay, if sha256 { 32 } else { 20 })? else {
         return Ok(false);
@@ -394,7 +395,7 @@ fn copy_indexes(repo: &Repository, destination: &Path, sha256: bool) -> io::Resu
     let filename = format!("sharedindex.{oid}");
     let base = index.with_file_name(&filename);
     let copy = destination.join(&filename);
-    copy_index_file(&base, &copy, &mut remaining)?;
+    copy_git_metadata(&base, &copy, &mut remaining)?;
     let mut file = fs::File::open(copy)?;
     if sha256 {
         verify_index_base::<Sha256>(&mut file, &oid)
@@ -404,40 +405,53 @@ fn copy_indexes(repo: &Repository, destination: &Path, sha256: bool) -> io::Resu
     Ok(true)
 }
 
-fn copy_index_file(source: &Path, destination: &Path, remaining: &mut u64) -> io::Result<()> {
-    if !source.symlink_metadata()?.is_file() {
-        return Err(io::Error::other("Git index requires a regular file"));
-    }
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(
-            (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
-        );
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
-    }
-    let input = options.open(source)?;
-    let metadata = input.metadata()?;
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if metadata.file_attributes() & 0x400 != 0 {
-            return Err(io::Error::other("reparse point in Git index"));
+#[cfg(unix)]
+fn open_git_metadata(source: &Path) -> io::Result<fs::File> {
+    use rustix::fs::{Mode, OFlags, open, openat};
+    let read = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    let dir = open(
+        source.parent().unwrap(),
+        read | OFlags::DIRECTORY,
+        Mode::empty(),
+    )?;
+    Ok(fs::File::from(openat(
+        &dir,
+        source.file_name().unwrap(),
+        read,
+        Mode::empty(),
+    )?))
+}
+
+#[cfg(windows)]
+fn open_git_metadata(source: &Path) -> io::Result<fs::File> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    // Keep the real directory open without delete sharing until the child is bound.
+    // BACKUP_SEMANTICS permits opening a directory. OPEN_REPARSE_POINT opens the link itself.
+    let open = |path: &Path, flags| {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .custom_flags(0x0020_0000 | flags)
+            .open(path)?;
+        if file.metadata()?.file_attributes() & 0x400 != 0 {
+            return Err(io::Error::other("reparse point in Git metadata"));
         }
-    }
+        Ok(file)
+    };
+    let _dir = open(source.parent().unwrap(), 0x0200_0000)?;
+    open(source, 0)
+}
+
+fn copy_git_metadata(source: &Path, destination: &Path, remaining: &mut u64) -> io::Result<()> {
+    let input = open_git_metadata(source)?;
+    let metadata = input.metadata()?;
     if !metadata.is_file() || metadata.len() > *remaining {
-        return Err(io::Error::other("unsafe or oversized Git index"));
+        return Err(io::Error::other("unsafe or oversized Git metadata"));
     }
     let mut output = fs::File::create_new(destination)?;
     let bytes = io::copy(&mut input.take(metadata.len() + 1), &mut output)?;
     if bytes != metadata.len() {
-        return Err(io::Error::other("Git index changed during capture"));
+        return Err(io::Error::other("Git metadata changed during capture"));
     }
     *remaining -= bytes;
     // Git uses the overlay mtime when deciding whether to reread same-size files.
@@ -588,10 +602,19 @@ fn local_git(
         }
     }
     let attrs = path_from_git(repo, "info/attributes")?;
-    if attrs.try_exists()? {
-        return Err(io::Error::other(
-            "repository-local info/attributes outside native local admission",
-        ));
+    // Git gives this file priority over every working-tree .gitattributes.
+    // Copy only the attribute rules. The private config still owns all drivers.
+    let private_info = git.path().join("info");
+    fs::create_dir_all(&private_info)?;
+    let mut attribute_budget = 16_000_000;
+    if let Err(e) = copy_git_metadata(
+        &attrs,
+        &private_info.join("attributes"),
+        &mut attribute_budget,
+    ) {
+        if e.kind() != io::ErrorKind::NotFound {
+            return Err(e);
+        }
     }
     let tracked = repo.read(
         &[&owned, "--work-tree=.", "ls-files", "-v", "--stage", "-z"],
