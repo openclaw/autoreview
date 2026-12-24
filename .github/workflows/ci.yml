@@ -65,6 +65,11 @@ jobs:
             skills/autoreview/scripts
             skills/autoreview/tests
           persist-credentials: false
+      - name: Select Python for the released compatibility oracle
+        if: runner.os == 'Linux'
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.12'
       - name: Compare capture and terminal behavior to both pinned releases
         shell: bash
         run: |
