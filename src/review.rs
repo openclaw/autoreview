@@ -26,6 +26,8 @@ struct Options {
     prompt: Vec<String>,
     prompt_files: Vec<String>,
     datasets: Vec<String>,
+    contexts: Vec<String>,
+    context_files: Vec<String>,
     json: Option<PathBuf>,
     status: Option<PathBuf>,
 }
@@ -68,6 +70,8 @@ impl Options {
             prompt: vec![],
             prompt_files: vec![],
             datasets: vec![],
+            contexts: vec![],
+            context_files: vec![],
             json: None,
             status: None,
         };
@@ -97,6 +101,8 @@ impl Options {
                 "--prompt" => opt.prompt.push(value()?.to_owned()),
                 "--prompt-file" => opt.prompt_files.push(nonblank()?.to_owned()),
                 "--dataset" => opt.datasets.push(nonblank()?.to_owned()),
+                "--source-context" => opt.contexts.push(nonblank()?.to_owned()),
+                "--source-context-file" => opt.context_files.push(nonblank()?.to_owned()),
                 "--model" => model.add(flag, nonblank()?)?,
                 "--thinking" => thinking.add(flag, nonblank()?)?,
                 "--fallback-model" => fallback.add(flag, nonblank()?)?,
@@ -535,14 +541,28 @@ pub fn run(args: &[String], signal: &AtomicUsize, output: &mut dyn io::Write) ->
         prefix.push_str(reviewer::SCHEMA);
         prefix.push('\n');
     }
-    let evidence =
+    let mut evidence =
         crate::evidence::Evidence::capture(&repo, &opt.prompt_files, &opt.datasets, opt.budget)?;
+    if !opt.contexts.is_empty() || !opt.context_files.is_empty() {
+        if opt.mode == "local" {
+            return Err(io::Error::other(
+                "source context requires a committed branch or commit review",
+            ));
+        }
+        evidence.capture_context(
+            &repo,
+            &candidate.commit,
+            &opt.contexts,
+            &opt.context_files,
+            opt.budget,
+        )?;
+    }
     let instructions = evidence.prompt(&opt.prompt, opt.budget.saturating_sub(prefix.len()))?;
     if !instructions.is_empty() {
         prefix.push_str(&instructions);
         prefix.push('\n');
     }
-    if !opt.datasets.is_empty() {
+    if !opt.datasets.is_empty() || !opt.contexts.is_empty() || !opt.context_files.is_empty() {
         prefix.push_str(
             "Datasets are supplementary evidence only. Report findings against changed files.\n",
         );

@@ -122,7 +122,57 @@ struct Input {
     prompt: bool,
     topology: Vec<Entry>,
     hash: String,
+    stamp: Stamp,
+    context: Option<Context>,
     range: Range<usize>,
+}
+
+struct Context {
+    commit: String,
+    oid: String,
+    mode: String,
+    sha256: String,
+}
+
+// These are the three reviewed source pins shipped in v0.12.0.
+// A matching name grants access only to its exact non-executable Git blob.
+fn reviewed_pin(path: &str) -> Option<(&'static str, &'static str)> {
+    match path {
+        "apps/controller/src/drivers/secret/kubernetes/index.ts" => Some((
+            "4602602bcaea36a319cca892603692386f125137",
+            "334fddd768cc1c0c1380ba8b0abcc678c7257d71ab43ab7446d8ce3a2fd4be90",
+        )),
+        "deploy/helm/openclaw-enterprise/templates/installation-secrets.yaml" => Some((
+            "8278b48020dda27c20ffd69cc8f35f9848288557",
+            "83b846dbd5a852b826f772995687b35526c6f466065dce576ef6159d39a5c810",
+        )),
+        "deploy/helm/openclaw-enterprise/templates/repository-credentials-service.yaml" => Some((
+            "125fa5338910d6c2baf1fbe83a4302320921d84b",
+            "917ebbd773f01b6c4dafca6c641ca653a12ffdac6d414f3f2ace395a48030c36",
+        )),
+        _ => None,
+    }
+}
+
+fn tree_entry(repo: &Repository, commit: &str, path: &str) -> io::Result<(String, String)> {
+    let raw = repo.read(&["ls-tree", "-z", commit, "--", path], 32768)?;
+    let entry = std::str::from_utf8(&raw)
+        .map_err(io::Error::other)?
+        .strip_suffix('\0')
+        .and_then(|s| s.split_once('\t'))
+        .filter(|(_, p)| *p == path)
+        .ok_or_else(|| io::Error::other("source context is absent from the reviewed commit"))?;
+    let mut fields = entry.0.split(' ');
+    match (fields.next(), fields.next(), fields.next(), fields.next()) {
+        (Some(mode @ ("100644" | "100755")), Some("blob"), Some(oid), None)
+            if crate::commit::oid_ok(oid) =>
+        {
+            Ok((mode.to_owned(), oid.to_owned()))
+        }
+        _ => Err(io::Error::other(
+            "source context requires a committed regular file",
+        )),
+    }
 }
 
 pub struct Evidence {
@@ -189,9 +239,8 @@ impl Evidence {
             .iter()
             .filter(|f| !f.prompt)
             .try_fold((0usize, 0usize), |(sum, min), f| {
-                let header = dataset_heading(&f.path, 0).len() + 2;
-                let minimum =
-                    dataset_heading(&f.path, f.range.len()).len() + 2 + 4.min(f.range.len());
+                let header = f.heading(0).len() + 2;
+                let minimum = f.heading(f.range.len()).len() + 2 + 4.min(f.range.len());
                 let total = sum
                     .checked_add(header)
                     .and_then(|n| n.checked_add(f.range.len()))
@@ -244,11 +293,88 @@ impl Evidence {
                     prompt,
                     topology: opened.chain,
                     hash: hex::encode(hash.finalize()),
+                    stamp: opened.stamp,
+                    context: None,
                     range: start..spool.len(),
                 });
             }
         }
         Ok(result)
+    }
+
+    pub fn capture_context(
+        &mut self,
+        repo: &Repository,
+        commit: &str,
+        contexts: &[String],
+        intact: &[String],
+        budget: usize,
+    ) -> io::Result<()> {
+        for (prompt, list) in [(false, contexts), (true, intact)] {
+            for raw in list {
+                let pin = reviewed_pin(raw);
+                let path = if pin.is_some() {
+                    raw.clone()
+                } else {
+                    relative(repo, raw, false)?
+                };
+                let opened = Opened::read(repo, &path)?;
+                if let Some(prior) = self
+                    .files
+                    .iter()
+                    .find(|f| f.context.is_some() && f.path == path && f.prompt == prompt)
+                {
+                    if !prior.matches_open(repo, &opened)? {
+                        return Err(io::Error::other("repeated source context changed"));
+                    }
+                    continue;
+                }
+                let (mode, oid) = tree_entry(repo, commit, &path)?;
+                if pin.is_some_and(|(id, _)| id != oid || mode != "100644") {
+                    return Err(io::Error::other(
+                        "sensitive source context differs from its reviewed Git blob",
+                    ));
+                }
+                let size = repo.blob_size(&oid)?;
+                if prompt && size > budget {
+                    return Err(io::Error::other(
+                        "mandatory source context exceeds --max-prompt-bytes",
+                    ));
+                }
+                if self.spool.is_none() {
+                    self.spool = Some(Spool::new(&repo.root)?);
+                }
+                let spool = self.spool.as_mut().unwrap();
+                let start = spool.len();
+                let mut digest = Sha256::new();
+                repo.copy_blob(spool, size, &oid, |b| digest.update(b))?;
+                let sha256 = hex::encode(digest.finalize());
+                if pin.is_some_and(|(_, hash)| hash != sha256) {
+                    return Err(io::Error::other("reviewed source-context digest mismatch"));
+                }
+                // Only committed bytes enter the prompt. The checkout and its
+                // path identity are independently fenced for the entire review.
+                let (length, hash) = crate::capture::hash_stream(&opened.file, |_| {})?;
+                if !opened.stable(repo, &path, length)? {
+                    return Err(io::Error::other("source context changed during capture"));
+                }
+                self.files.push(Input {
+                    path,
+                    prompt,
+                    topology: opened.chain,
+                    hash,
+                    stamp: opened.stamp,
+                    range: start..spool.len(),
+                    context: Some(Context {
+                        commit: commit.to_owned(),
+                        mode,
+                        oid,
+                        sha256,
+                    }),
+                });
+            }
+        }
+        Ok(())
     }
 
     pub fn verify(&self, repo: &Repository) -> io::Result<()> {
@@ -291,7 +417,12 @@ impl Evidence {
                         "mandatory prompt file exceeds --max-prompt-bytes",
                     ));
                 }
-                let mut bytes = format!("# Prompt file: {}\n", f.path).into_bytes();
+                let mut bytes = if f.context.is_some() {
+                    f.heading(0)
+                } else {
+                    format!("# Prompt file: {}\n", f.path)
+                }
+                .into_bytes();
                 read_range(&mut source, f.range.clone(), &mut bytes)?;
                 add(std::str::from_utf8(&bytes).map_err(io::Error::other)?)?;
             }
@@ -311,7 +442,7 @@ impl Evidence {
         for f in records {
             let mut from = f.range.start;
             loop {
-                let header = dataset_heading(&f.path, from - f.range.start);
+                let header = f.heading(from - f.range.start);
                 let left = f.range.end - from;
                 let used = rendered.len() - batch_start;
                 if used != 0 && header.len() + 2 + left > target - used {
@@ -367,14 +498,40 @@ fn dataset_heading(path: &str, offset: usize) -> String {
 }
 
 impl Input {
+    fn heading(&self, offset: usize) -> String {
+        match &self.context {
+            None => dataset_heading(&self.path, offset),
+            Some(c) => format!(
+                "# Source context: {}\n[Committed source: commit={} blob={} mode={}; context only]\n[Dataset byte offset: {offset}]\n",
+                serde_json::to_string(&self.path).unwrap(),
+                c.commit,
+                c.oid,
+                c.mode
+            ),
+        }
+    }
     fn matches_open(&self, repo: &Repository, current: &Opened) -> io::Result<bool> {
-        if current.chain != self.topology {
+        if current.chain != self.topology || current.stamp != self.stamp {
             return Ok(false);
         }
+        if let Some(c) = &self.context {
+            let (mode, oid) = tree_entry(repo, &c.commit, &self.path)?;
+            if oid != c.oid || mode != c.mode {
+                return Ok(false);
+            }
+            let (size, hash) = repo.stream(&["cat-file", "blob", &oid], None, |reader| {
+                crate::capture::hash_stream(reader, |_| {})
+            })?;
+            if size != self.range.len() as u64 || hash != c.sha256 {
+                return Ok(false);
+            }
+        }
         let (len, digest) = crate::capture::hash_stream(&current.file, |_| {})?;
-        Ok(len == self.range.len() as u64
-            && self.hash == digest
-            && current.stable(repo, &self.path, len)?)
+        Ok(
+            len == self.stamp.len
+                && self.hash == digest
+                && current.stable(repo, &self.path, len)?,
+        )
     }
 }
 

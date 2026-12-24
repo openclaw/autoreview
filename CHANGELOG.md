@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Branch and commit reviews can supply supplementary source from the frozen Git revision with `--source-context` or `--source-context-file`. The intact form repeats on every pass. Both check the checkout and Git blob before accepting a result.
+
 * The POSIX development binary prepares, submits and validates OpenClaw guest reviews. Sandbox clients can use native run, request and respond commands without Python. Automatic target selection checks local changes first and uses the PR base on a clean branch. Registered nested worktrees keep their own review scope.
 
 * Release qualification assembles and inspects one six-target candidate. The tag workflow verifies its CI provenance and signs the release manifest with Sigstore. Explicit promotion verifies published GitHub, Cargo and npm bytes and public archive/npm selection before advancing a stable npm tag.

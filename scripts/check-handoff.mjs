@@ -29,6 +29,8 @@ const cases = [
   { name: "filtered", code: 1, status: "filtered", report: incorrect },
   { name: "findings", code: 1, status: "findings", report: incorrect, options: ["--max-priority", "P2"] },
   { name: "incomplete", code: 2, status: "incomplete", report: { ...clean, review_completion: "incomplete" } },
+  { name: "committed-context", code: 0, status: "scoped-clean", report: clean,
+    options: ["--source-context", "policy.md", "--source-context-file", "policy.md"] },
   { name: "failed-final-pass", code: 1, status: "reviewer_unavailable", report: clean,
     options: ["--dataset", "examples.txt", "--max-prompt-bytes", "18000"] },
 ];
@@ -65,6 +67,11 @@ async function review(base, scenario, producer, submitter, label) {
       assert.equal(request.admitted_model, true);
       assert.equal(request.prompt_sha256, digest(request.prompt));
       assert.equal(request.prompt_bytes, Buffer.byteLength(request.prompt));
+      if (scenario.name === "committed-context") {
+        assert.equal(request.prompt.split("committed fixture policy").length - 1, 2);
+        assert.ok(!request.prompt.includes("uncommitted replacement policy"));
+        assert.match(request.prompt, /blob=[a-f0-9]{40} mode=100644; context only/);
+      }
       if (scenario.auto) {assert.match(request.prompt,/local scope/);assert.match(request.prompt,/total >= 120/);}
       prompts.push(request.prompt_sha256);
       const last = pass === request.passes;
@@ -106,11 +113,13 @@ try {
     "-c", "commit.gpgSign=false", ...args], { cwd: repo, env, encoding: "utf8" }).trimEnd();
   git("init", "-q");
   writeFileSync(join(repo, "shipping.js"), "export const free = total => total >= 100;\n");
+  writeFileSync(join(repo, "policy.md"), "committed fixture policy\n");
   git("add", ".");
   git("commit", "-qm", "inclusive threshold");
   const base = git("rev-parse", "HEAD");
   writeFileSync(join(repo, "shipping.js"), "export const free = total => total > 100;\n");
   git("commit", "-qam", "change threshold");
+  writeFileSync(join(repo, "policy.md"), "uncommitted replacement policy with different length\n");
   writeFileSync(join(repo, "examples.txt"), Array.from({ length: 2000 }, (_, i) =>
     `Example ${i}: totals exactly equal to 100 qualify.\n`).join(""));
   const localCase = {name:"auto-local",auto:true,code:0,status:"scoped-clean",report:clean};

@@ -688,20 +688,9 @@ impl Repository {
                     evidence.append(&format!("{side}: absent\n"))?;
                     continue;
                 }
-                let size = self.read(&["cat-file", "-s", oid], 32)?;
-                let size = std::str::from_utf8(&size)
-                    .map_err(io::Error::other)?
-                    .trim_end()
-                    .parse()
-                    .map_err(io::Error::other)?;
+                let size = self.blob_size(oid)?;
                 evidence.append(&format!("{side} ({oid}, {size} UTF-8 bytes):\n"))?;
-                self.stream(&["cat-file", "blob", oid], None, |input| {
-                    if oid.len() == 40 {
-                        append_blob::<Sha1>(&mut evidence, input, size, oid)
-                    } else {
-                        append_blob::<Sha256>(&mut evidence, input, size, oid)
-                    }
-                })?;
+                self.copy_blob(&mut evidence, size, oid, |_| {})?;
                 evidence.append("\n")?;
             }
             files.push(span);
@@ -715,6 +704,30 @@ impl Repository {
             mixed: BTreeMap::new(),
         })
     }
+
+    pub(crate) fn blob_size(&self, oid: &str) -> io::Result<usize> {
+        let bytes = self.read(&["cat-file", "-s", oid], 32)?;
+        std::str::from_utf8(&bytes)
+            .map_err(io::Error::other)?
+            .trim_end()
+            .parse()
+            .map_err(io::Error::other)
+    }
+    pub(crate) fn copy_blob(
+        &self,
+        spool: &mut Spool,
+        size: usize,
+        oid: &str,
+        observe: impl FnMut(&[u8]),
+    ) -> io::Result<()> {
+        self.stream(&["cat-file", "blob", oid], None, |input| {
+            if oid.len() == 40 {
+                append_blob::<Sha1>(spool, input, size, oid, observe)
+            } else {
+                append_blob::<Sha256>(spool, input, size, oid, observe)
+            }
+        })
+    }
 }
 
 fn append_blob<D: Digest>(
@@ -722,10 +735,14 @@ fn append_blob<D: Digest>(
     input: impl Read,
     size: usize,
     oid: &str,
+    mut observe: impl FnMut(&[u8]),
 ) -> io::Result<()> {
     let mut hash = D::new();
     hash.update(format!("blob {size}\0").as_bytes());
-    let count = spool.append_text(TextKind::Source, input, |bytes| hash.update(bytes))?;
+    let count = spool.append_text(TextKind::Source, input, |bytes| {
+        hash.update(bytes);
+        observe(bytes);
+    })?;
     if size != count || hex::encode(hash.finalize()) != oid {
         return Err(io::Error::other(
             "captured bytes do not match committed blob",

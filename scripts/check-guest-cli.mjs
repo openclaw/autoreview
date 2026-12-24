@@ -60,6 +60,7 @@ try {
   symlinkSync(realpathSync(gitPath),join(bin,"git"));
   git("init","-qb","main");
   writeFileSync(join(repo,"x.js"),"export default 1;\n");
+  writeFileSync(join(repo,"context.md"),"base evidence\n");
   git("add","."); git("commit","-qm","base");
   git("update-ref","refs/remotes/origin/main","HEAD");
   git("update-ref","refs/remotes/origin/release","HEAD");
@@ -85,6 +86,13 @@ try {
     assert.deepEqual(outcome.status.effective_models,["fixture/selected"]);
   }
   git("config","--unset","diff.algorithm");
+  const mutated = await exercise("context-mutation", ["--mode","commit","--source-context","context.md"], async (pass,reply) => {
+    assert.match(pass.prompt,/# Source context: "context.md"/);
+    writeFileSync(join(repo,"context.md"),"replaced while waiting\n");
+    assert.equal((await reply("fixture/selected","selected")).code,0);
+  });
+  assert.equal(mutated.status.reason,"source_changed"); assert.equal(mutated.report,null);
+  git("restore","context.md");
   const denied = await exercise("mismatched-model", ["--mode","commit"], async (_p,reply) => {
     const submitted = await reply("fixture/selected","other");
     assert.equal(submitted.code,0,submitted.stderr);
