@@ -93,7 +93,7 @@ On a qualified POSIX Amp runtime, pass the observed child exit code and its isol
 
 On Linux or macOS, `autoreview --engine openclaw --native-handoff <fresh-exchange>` prepares all requests, validates pass results and publishes the report without a local reviewer CLI. Place the exchange below an owned private directory outside the checkout. The host owns model admission and inference. The compatible file transport writes a response spool beside the exchange and invokes `autoreview --native-submit <exchange> <response-spool>`. The binary checks the run, pass and prompt digest, commits the complete response and removes the owned spool. On Windows the current protocol reports that POSIX directory custody is required.
 
-The sandbox integration can start `autoreview guest run <fresh-directory> [review-options]`, read `autoreview guest request <directory> <pass>` and send its admitted response on stdin to `autoreview guest respond <directory> <pass>`. The owning command returns one bounded JSON object containing the exit code, report and status. It removes its private operation directory on completion.
+A sandbox plugin can use `autoreview guest verify <skill-directory>` to verify the installed skill and read its supported exchange protocol. The sandbox integration can start `autoreview guest run <fresh-directory> [review-options]`, read `autoreview guest request <directory> <pass>` and send its admitted response on stdin to `autoreview guest respond <directory> <pass>`. The owning command returns one bounded JSON object containing the exit code, report and status. It removes its private operation directory on completion.
 
 To test the native and released implementations together, build the development executable and run:
 

@@ -259,9 +259,21 @@ fn installed_skill_is_bound_to_its_binary_and_is_never_overwritten() {
     let verify = || autoreview(root.path(), &["skill", "verify", "--dir", dir]);
     assert!(export().status.success());
     assert_eq!(export().stdout, verify().stdout);
+    #[cfg(unix)]
+    {
+        let verified = autoreview(root.path(), &["guest", "verify", dir]);
+        assert!(verified.status.success());
+        assert_eq!(verified.stdout, b"autoreview-exec-v1");
+    }
     let saved = fs::read(dest.join("SKILL.md")).unwrap();
     fs::write(dest.join("SKILL.md"), b"obsolete instructions").unwrap();
     assert!(!verify().status.success());
+    #[cfg(unix)]
+    assert!(
+        !autoreview(root.path(), &["guest", "verify", dir])
+            .status
+            .success()
+    );
     assert!(!export().status.success());
     assert_eq!(
         fs::read(dest.join("SKILL.md")).unwrap(),

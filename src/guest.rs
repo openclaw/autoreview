@@ -188,6 +188,11 @@ pub fn command(args: &[String]) -> io::Result<u8> {
     if !path.is_absolute() {
         return Err(io::Error::other("guest directory must be absolute"));
     }
+    if action == "verify" && rest.is_empty() {
+        crate::skill::verify(path)?;
+        print!("autoreview-exec-v1");
+        return Ok(0);
+    }
     if action == "run" {
         return run(path, rest, reviewer::signals()?.as_ref());
     }
