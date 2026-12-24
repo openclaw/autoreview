@@ -63,15 +63,15 @@ fn env_name(name: &str, tracked: bool, last: bool) -> bool {
 }
 
 fn openssh_private_key(name: &str) -> bool {
-    let without_pub = name.strip_suffix(".pub").unwrap_or(name);
-    let (stem, ext) = match without_pub.rsplit_once('.') {
-        Some((stem, ext)) => (stem, Some(ext)),
-        None => (without_pub, None),
-    };
-    // Branch review still attaches a single-frame PNG, JPEG, or WebP.
-    if ext.is_some_and(|ext| matches!(ext, "png" | "jpg" | "jpeg" | "webp")) {
+    // Branch capture uses the same suffix test before it attaches an image.
+    if crate::images::Format::from_path(name).is_some() {
         return false;
     }
+    let without_pub = name.strip_suffix(".pub").unwrap_or(name);
+    let stem = without_pub
+        .rsplit_once('.')
+        .map(|(stem, _)| stem)
+        .unwrap_or(without_pub);
     let folded = stem.replace('-', "_");
     matches!(
         folded.as_str(),
@@ -80,11 +80,15 @@ fn openssh_private_key(name: &str) -> bool {
 }
 
 fn sensitive_name(name: &str, tracked: bool) -> bool {
+    classified_name(name, tracked, false)
+}
+
+fn classified_name(name: &str, tracked: bool, leaf: bool) -> bool {
     if env_name(name, tracked, true) || matches!(name, ".netrc" | ".git-credentials") {
         return true;
     }
-    // OpenSSH uses id_rsa and id-ed25519, including a text suffix or .pub.
-    if openssh_private_key(name)
+    // OpenSSH names apply to the file, not to a parent directory.
+    if (leaf && openssh_private_key(name))
         || name
             .rsplit_once('.')
             .is_some_and(|(_, s)| matches!(s, "pem" | "p12" | "pfx" | "key"))
@@ -143,7 +147,7 @@ fn document(parts: &[&str]) -> bool {
             )
             | ("specs", "rfcs", "0023-egress-proxy-credential-lifecycle")
     ) && file.ends_with(".md")
-        && !sensitive_name(&file.to_ascii_lowercase(), false)
+        && !classified_name(&file.to_ascii_lowercase(), false, true)
     {
         return true;
     }
@@ -279,7 +283,7 @@ pub fn sensitive(path: &str, tracked: bool, regular: bool) -> bool {
             return true;
         }
     }
-    if !dirs.iter().any(|d| env_name(d, tracked, false)) && !sensitive_name(name, tracked) {
+    if !dirs.iter().any(|d| env_name(d, tracked, false)) && !classified_name(name, tracked, true) {
         return false;
     }
     if parts.len() == 3
@@ -370,5 +374,8 @@ mod tests {
         assert!(sensitive(".github/workflows/id-ed25519.yaml", false, true));
         assert!(!sensitive(".github/workflows/secret-scan.yml", true, true));
         assert!(!sensitive(".github/workflows/ci.yml", true, true));
+        assert!(sensitive("id-rsa.png.pub", true, true));
+        assert!(!sensitive("fixtures/id-rsa/design-tokens.json", true, true));
+        assert!(sensitive("fixtures/id-rsa/id-ed25519.txt", true, true));
     }
 }

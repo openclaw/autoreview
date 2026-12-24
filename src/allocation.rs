@@ -92,7 +92,7 @@ impl Bundle {
         let head = &candidate.commit;
         if candidate.omitted != (0, 0) {
             return Err(io::Error::other(
-                "review-batches omitted a sensitive path from this assignment. Rename that file or take it out of the manifest.",
+                "review-batches omitted a sensitive path from this committed range. Remove that file from the commits and regenerate the manifest. Rename the file only when it is confirmed benign.",
             ));
         }
         if candidate.paths.is_empty() || !candidate.images.is_empty() {
