@@ -12,7 +12,7 @@
 
 * On POSIX, `--codex-route API_HOSTNAME` can select a unique configured endpoint with private bearer or command authentication. The host must match exactly and the configuration must be under trusted ownership.
 
-* Codex reviews can select a configured Responses provider with command authentication and a frozen model catalogue. The provider’s SSE idle interval and the absolute review timeout are enforced independently. Codex credential-store selection preserves the namespace of external keyring, auto and ephemeral logins.
+* Codex reviews can select a configured Responses provider with command authentication and a frozen model catalogue. The provider’s SSE idle interval and the absolute review timeout are enforced independently. Codex credential-store selection preserves the namespace of external keyring, auto and ephemeral logins. On Linux, keyring and auto reviews can reuse the operator’s unlocked Secret Service session.
 
 * Commit, branch and local reviews now capture changed submodule pins and their selected URLs. Auto mode recognizes pin-only changes. Dirty submodule contents stop a local review before inference.
 

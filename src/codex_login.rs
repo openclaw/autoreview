@@ -9,12 +9,48 @@ pub struct Login {
     source: PathBuf,
     linked: bool,
     policy: Policy,
+    #[cfg(target_os = "linux")]
+    keyring_env: Vec<(&'static str, std::ffi::OsString)>,
 }
 
 #[derive(PartialEq, Eq)]
 struct Policy {
     store: &'static str,
     restrictions: Vec<String>,
+}
+
+#[cfg(target_os = "linux")]
+fn keyring_environment(repo: &Repository) -> Vec<(&'static str, std::ffi::OsString)> {
+    use std::os::unix::fs::FileTypeExt;
+    use std::sync::LazyLock;
+    // Secret Service accepts one external Unix socket, optionally followed by its bus GUID.
+    static ADDRESS: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"^unix:path=([^,;%]+)(,guid=[a-fA-F0-9]+)?$").unwrap());
+    let resolve = |path: &Path| crate::codex_provider::check_ancestry(repo, path, |_| Ok(())).ok();
+    let mut values = Vec::new();
+    let socket_address = |address: String| {
+        let parts = ADDRESS.captures(&address)?;
+        let socket = resolve(Path::new(&parts[1]))?;
+        if !socket.metadata().ok()?.file_type().is_socket() {
+            return None;
+        }
+        let path = socket.to_str().filter(|p| !p.contains([',', ';', '%']))?;
+        let guid = parts.get(2).map_or("", |m| m.as_str());
+        Some(format!("unix:path={path}{guid}"))
+    };
+    if let Some(address) = std::env::var("DBUS_SESSION_BUS_ADDRESS")
+        .ok()
+        .and_then(socket_address)
+    {
+        values.push(("DBUS_SESSION_BUS_ADDRESS", address.into()));
+    }
+    if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR")
+        .and_then(|p| resolve(Path::new(&p)))
+        .filter(|p| p.is_dir())
+    {
+        values.push(("XDG_RUNTIME_DIR", dir.into_os_string()));
+    }
+    values
 }
 
 fn contents(path: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
@@ -126,12 +162,18 @@ impl Login {
             source: source.to_owned(),
             policy: policy(config)?,
             linked: false,
+            #[cfg(target_os = "linux")]
+            keyring_env: Vec::new(),
         };
         let original = source.join("auth.json");
         repo.require_external(&original)?;
         // Codex owns keyring lookup, auto's file fallback and the ephemeral
         // store. Only file mode reads and links auth.json into our private home.
         if login.policy.store != "file" {
+            #[cfg(target_os = "linux")]
+            if matches!(login.policy.store, "keyring" | "auto") {
+                login.keyring_env = keyring_environment(repo);
+            }
             return Ok(login);
         }
         login.linked = match fs::symlink_metadata(&original) {
@@ -177,6 +219,8 @@ impl Login {
             // probes and the workspace, state and logs retain their private roots.
             cmd.env("CODEX_HOME", &self.source);
         }
+        #[cfg(target_os = "linux")]
+        cmd.envs(self.keyring_env.iter().map(|(name, value)| (*name, value)));
         cmd.args([
             "-c",
             &format!("cli_auth_credentials_store=\"{}\"", self.policy.store),
@@ -187,6 +231,14 @@ impl Login {
     }
 
     pub fn verify(&self, repo: &Repository) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        if matches!(self.policy.store, "keyring" | "auto")
+            && keyring_environment(repo) != self.keyring_env
+        {
+            return Err(io::Error::other(
+                "Codex keyring session changed during review",
+            ));
+        }
         // Codex derives keyring namespaces from the resolved home. A directory
         // replaced by a symlink can select another account under identical TOML.
         if self.policy.store != "file" && self.source.canonicalize()? != self.source {

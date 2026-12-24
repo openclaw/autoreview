@@ -28,6 +28,9 @@ const input=process.argv.slice(2);
 const smoke=input[0]==="--installed-smoke";
 const compressedOnly=input[0]==="--compressed-smoke";
 const loginOnly=input[0]==="--login-smoke";
+const keyringOnly=input[0]==="--keyring-smoke";
+const coreOnly=input[0]==="--core-suite";
+const captureOnly=input[0]==="--capture-suite";
 const tabularOnly=input[0]==="--tabular-smoke";
 const streamOnly=input[0]==="--stream-smoke";
 const unbornOnly=input[0]==="--unborn-smoke";
@@ -44,7 +47,7 @@ const allocationOnly=input[0]==="--allocation-smoke";
 const imageOnly=input[0]==="--image-smoke";
 const binaryDeletionOnly=input[0]==="--binary-deletion-smoke";
 const omissionOnly=input[0]==="--omission-smoke";
-if (smoke || compressedOnly || loginOnly || tabularOnly || streamOnly || unbornOnly || identityOnly || omissionOnly || binaryDeletionOnly || imageOnly || allocationOnly || localBinaryOnly || gitlinkOnly || filterOnly || splitOnly) input.shift();
+if (smoke || compressedOnly || loginOnly || keyringOnly || coreOnly || captureOnly || tabularOnly || streamOnly || unbornOnly || identityOnly || omissionOnly || binaryDeletionOnly || imageOnly || allocationOnly || localBinaryOnly || gitlinkOnly || filterOnly || splitOnly) input.shift();
 const [nativeArg, vendorArg, gitArg, ...oracles] = input;
 const npmLauncher=nativeArg?.endsWith(".cjs");
 const releases = oracles.map(referenceRelease);
@@ -81,7 +84,7 @@ const server=createServer(async(req,res)=>{
       res.writeHead(401,{"Content-Type":"application/json"}).end(JSON.stringify({error:{message:"Authentication required",code:"invalid_api_key"}}));
       return;
     }
-    const bearer=loginCase==="login-file" ? "fixture-file" : loginCase==="login-subscription" ? "fixture-refreshed" : "fixture";
+    const bearer=loginCase.startsWith("os-keyring-") ? "fixture-os-keyring" : loginCase==="login-file" ? "fixture-file" : loginCase==="login-subscription" ? "fixture-refreshed" : "fixture";
     assert.equal(req.headers.authorization,"Bearer "+bearer);
     if(loginCase==="login-subscription") assert.equal(req.headers["chatgpt-account-id"],"fixture-workspace");
     const chunks=[]; let received=0;
@@ -295,6 +298,15 @@ try {
   const checkImages = () => qualifyBranchImages({root,runGit,review,requests:()=>requests,jsonPath,oracles,releases});
   const checkDeletedBinary = () => qualifyDeletedBinary({root,home,runGit,review,oracles,releases,requests:()=>requests,bind:ids=>{deletedBinaryIdentities=ids;}});
   const checkOmissions = () => qualifyOmittedText({root,home,runGit,review,oracles,releases,requests:()=>requests});
+  const checkCapture = async () => {
+    await checkCompressed();
+    await checkTabular();
+    await checkUnborn();
+    if (releases.includes("v0.12.0")) {
+      for (const check of [checkIdentity, checkOmissions, checkDeletedBinary, checkImages,
+        checkAllocation, checkLocalBinary, checkGitlinks, checkFilters, checkSplit]) await check();
+    }
+  };
   const stageArgs = (name) => {
     // The released sidecar deliberately refuses a world-writable ancestor.
     stageRoot ??= mkdtempSync(join(realpathSync(homedir()), ".autoreview-stage-qualification-"));
@@ -368,6 +380,42 @@ try {
       if(result && kind==="auth-terminal") assert.ok(result.stdout_text_read && !result.stdout_delivered_to_display);
       if(result && kind==="timeout") assert.ok(result.stdout_text_read && !result.stdout_delivered_to_display);
     }
+  } else if (captureOnly) {
+    await checkCapture();
+  } else if (keyringOnly) {
+    const external = join(home, ".codex");
+    mkdirSync(external, { mode: 0o700 });
+    const config = join(external, "config.toml");
+    const session = {};
+    if (process.platform === "linux") {
+      for (const key of ["DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR"]) {
+        assert.ok(process.env[key], "the Linux fixture needs a private Secret Service session");
+        session[key] = process.env[key];
+      }
+    }
+    delete env.CODEX_API_KEY;
+    const setup = { ...env, ...session, CODEX_HOME: external };
+    writeFileSync(config, 'cli_auth_credentials_store="keyring"\n');
+    execFileSync(vendor, ["login", "--with-api-key"], {
+      cwd: home, env: setup, input: "fixture-os-keyring\n", timeout: 15000, stdio: ["pipe","pipe","pipe"],
+    });
+    try {
+      writeFileSync(filename,source.replace(">= 100","> 100")); runGit("commit","-qam","exercise saved keyring login");
+      for (const store of ["keyring","auto"]) {
+        writeFileSync(config, `cli_auth_credentials_store="${store}"\n`);
+        assert.ok(!existsSync(join(external, "auth.json")), "unexpected file credential");
+        const before = requests;
+        const result = await review("os-keyring-" + store + "-saved", ["--expect-findings"], false, undefined, repo, session);
+        assert.equal(result.code, 0, result.diagnostic);
+        assert.equal(result.status.status, "findings");
+        assert.equal(requests, before + 1);
+        assert.deepEqual(JSON.parse(readFileSync(jsonPath)).findings[0].code_location, { file_path: "discount.js", line: 3 });
+      }
+    } finally {
+      writeFileSync(config, 'cli_auth_credentials_store="keyring"\n');
+      execFileSync(vendor, ["logout"], { cwd: home, env: setup, timeout: 15000, stdio: "pipe" });
+    }
+    console.log(JSON.stringify({ os_keyring: process.platform, stores: ["keyring","auto"], finding: "discount.js:3", logged_out: true }));
   } else if (tabularOnly) { await checkTabular(); } else if (compressedOnly) { await checkCompressed(); } else if(loginOnly) { await checkLogin(); } else {
   const elapsed=performance.now();
   let run=await review("clean");assert.equal(run.code,0,run.diagnostic);assert.equal(run.status.status,"scoped-clean");
@@ -567,10 +615,7 @@ with m['capture_storage'](Path.cwd()) if 'capture_storage' in m else nullcontext
   run=await review("large-commit",["--expect-findings","--max-prompt-bytes","1600","--max-review-passes","1"]);
   assert.equal(run.code,0,run.diagnostic);
   assert.equal(JSON.parse(readFileSync(jsonPath)).findings[0].code_location.line,253);
-  await checkCompressed();
-  await checkTabular();
-  await checkUnborn();
-  if (releases.includes("v0.12.0")) { await checkIdentity(); await checkOmissions(); await checkDeletedBinary(); await checkImages(); await checkAllocation(); await checkLocalBinary(); await checkGitlinks(); await checkFilters(); await checkSplit(); }
+  if (!coreOnly) await checkCapture();
   console.log(JSON.stringify({large_commit_comparison:true,multi_pass_staged:true,final_pass_missing:true,foreign_record_rejected:true,branch_merge_base:true,mixed_index:true,mixed_rejection:true,local_timeout:true,local_mutation:true,oracle_releases:releases,os:process.platform,arch:process.arch,vendor:basename(vendor),requests,clean_ms:cleanMs,findings_ms:findingsMs,clean_cli_maxrss_bytes:cleanRss,findings_cli_maxrss_bytes:findingsRss,
     clean:true,findings:"discount.js:3",scope:"incomplete",mutation:true,timeout:true,interrupt:true,python_on_path:false}));
   }}
