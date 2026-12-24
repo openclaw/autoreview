@@ -33,6 +33,7 @@ const git =
   process.platform === "darwin" && selectedGit === "/usr/bin/git"
     ? realpathSync(execFileSync("/usr/bin/xcrun", ["--find", "git"], { encoding: "utf8" }).trim())
     : selectedGit;
+
 const run = promisify(execFile);
 const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const nativeDigest = digest(readFileSync(candidate));
@@ -149,7 +150,7 @@ async function qualify(host) {
       ]),
     ].join(delimiter),
     GIT_CONFIG_NOSYSTEM: "1",
-    GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null",
+    GIT_CONFIG_GLOBAL: join(home, ".gitconfig"),
     AUTOREVIEW_GIT: git,
     CLAUDE_CONFIG_DIR: join(home, ".claude"),
     CODEX_HOME: join(home, ".codex"),
@@ -174,6 +175,7 @@ async function qualify(host) {
     for (const p of [home, temp, repo, config, env.CLAUDE_CONFIG_DIR, dirname(install)]) {
       mkdirSync(p, { recursive: true, mode: 0o700 });
     }
+    writeFileSync(env.GIT_CONFIG_GLOBAL, "", { mode: 0o600, flag: "wx" });
     const version = exec(host === "codex" ? codex : claude, ["--version"]).trim();
     exec(candidate, ["skill", "export", "--dir", install]);
     const receipt = JSON.parse(exec(candidate, ["skill", "verify", "--dir", install]));
@@ -449,6 +451,22 @@ async function qualify(host) {
           "ignore_default_excludes = true",
         ].join("\n") + "\n",
       );
+      if (process.platform === "win32") {
+        // Split read permissions require the vendor's elevated backend. Provisioning
+        // creates Windows sandbox accounts and firewall rules on the disposable VM.
+        assert.ok(
+          process.env.GITHUB_ACTIONS === "true" &&
+            process.env.RUNNER_ENVIRONMENT === "github-hosted",
+          "Windows Codex operator qualification requires a disposable GitHub-hosted runner",
+        );
+        const user = exec(join(env.SystemRoot, "System32", "whoami.exe"), []).trim();
+        assert.ok(user, "could not identify the Windows sandbox owner");
+        execFileSync(
+          codex,
+          ["sandbox", "setup", "--elevated", "--user", user, "--codex-home", config],
+          { cwd: repo, env, timeout: 120000, stdio: ["ignore", "pipe", "inherit"] },
+        );
+      }
     }
     let output;
     try {

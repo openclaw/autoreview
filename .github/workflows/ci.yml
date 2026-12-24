@@ -201,7 +201,10 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then claude+=.exe; fi
           git_bin=$(command -v git)
           if [[ "$RUNNER_OS" == Windows && "$git_bin" != *.exe ]]; then git_bin+=.exe; fi
-          node scripts/check-operator-skill.mjs "$install_root/autoreview/${native##*/}" "$codex_bin" "$claude" "$git_bin"
+          operator_git="$git_bin"
+          # Xcode Git links system libraries permitted by the actor’s minimal profile.
+          if [[ "$RUNNER_OS" == macOS ]]; then operator_git=$(/usr/bin/xcrun --find git); fi
+          node scripts/check-operator-skill.mjs "$install_root/autoreview/${native##*/}" "$codex_bin" "$claude" "$operator_git"
           node scripts/check-codex-provider.mjs "$install_root/autoreview/${native##*/}" "$codex_bin" "$(command -v git)"
           node scripts/check-codex-provider.mjs "$install_root/autoreview/${native##*/}" "$codex_bin" "$git_bin" --hostname-only
           node scripts/check-codex-provider.mjs "$install_root/autoreview/${native##*/}" "$codex_bin" "$git_bin" --auth-fallback
