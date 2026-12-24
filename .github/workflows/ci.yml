@@ -185,6 +185,9 @@ jobs:
       - name: Measure near-limit handoff RSS and elapsed time
         if: matrix.os == 'ubuntu-24.04'
         run: node scripts/measure-handoff.mjs target/release/autoreview
+      - name: Verify archive loading on Debian 12 and the OpenClaw sandbox base
+        if: runner.os == 'Linux'
+        run: bash scripts/check-linux-abi.sh target/distribution
       - name: Retain qualified artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

@@ -136,6 +136,8 @@ The fixture commits the regression inside the disposable guest, exercises both s
 
 ## Qualify distribution packages
 
+On each Linux architecture, run `bash scripts/check-linux-abi.sh target/distribution` after the package rehearsal. It checks the archive digest, starts the extracted executable with immediate symbol binding on Debian 12 and 13, and verifies the bundled guest skill and build identity. The pinned containers run read-only with networking disabled.
+
 On a development machine with Rust, Git, Node, npm and tar:
 
 ```sh
