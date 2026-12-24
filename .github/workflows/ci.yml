@@ -207,10 +207,35 @@ jobs:
           # Run the independent reviewer contracts even when an operator cannot launch.
           operator_exit=0
           node scripts/check-operator-skill.mjs "$install_root/autoreview/${native##*/}" "$codex_bin" "$claude" "$operator_git" || operator_exit=$?
+          keyring_args=("$install_root/autoreview/${native##*/}" "$codex_bin" "$git_bin")
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends gnome-keyring dbus-daemon
+            mkdir -m 700 "$install_root/keyring-home" "$install_root/keyring-runtime"
+            # Start a separate Secret Service collection. Keep Rust's installed
+            # toolchain reachable while the credential store uses its private HOME.
+            env RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" HOME="$install_root/keyring-home" \
+              XDG_RUNTIME_DIR="$install_root/keyring-runtime" dbus-run-session -- bash -ec '
+                printf %s fixture-collection | gnome-keyring-daemon --unlock --components=secrets >/dev/null
+                exec node scripts/check-native-review.mjs --keyring-smoke "$@"
+              ' fixture "${keyring_args[@]}" || operator_exit=$?
+          else
+            node scripts/check-native-review.mjs --keyring-smoke "${keyring_args[@]}" || operator_exit=$?
+          fi
           node scripts/check-codex-provider.mjs "$install_root/autoreview/${native##*/}" "$codex_bin" "$(command -v git)"
           node scripts/check-codex-provider.mjs "$install_root/autoreview/${native##*/}" "$codex_bin" "$git_bin" --hostname-only
           node scripts/check-codex-provider.mjs "$install_root/autoreview/${native##*/}" "$codex_bin" "$git_bin" --auth-fallback
-          node scripts/check-native-review.mjs "$install_root/autoreview/${native##*/}" "$codex_bin" "$(command -v git)" "$helper" target/qualification-current/skills/autoreview/scripts/autoreview
+          review_args=("$install_root/autoreview/${native##*/}" "$codex_bin" "$(command -v git)" "$helper" target/qualification-current/skills/autoreview/scripts/autoreview)
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            # Each process owns its fixture repositories, output and loopback server.
+            # Run both suites on the same runner and keep the archive until both exit.
+            node scripts/check-native-review.mjs --capture-suite "${review_args[@]}" &
+            capture_pid=$!
+            node scripts/check-native-review.mjs --core-suite "${review_args[@]}" || operator_exit=$?
+            wait "$capture_pid" || operator_exit=$?
+          else
+            node scripts/check-native-review.mjs "${review_args[@]}"
+          fi
           test "$operator_exit" -eq 0
       - name: Compare native and released POSIX guest review outcomes
         if: runner.os != 'Windows'

@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -123,6 +124,7 @@ function codexReply(res, item) {
 
 async function qualify(host) {
   const root = mkdtempSync(join(realpathSync(tmpdir()), "autoreview-operator-"));
+  let operatorError;
   const home = join(root, "home"),
     temp = join(root, "tmp"),
     repo = join(root, "repo");
@@ -427,6 +429,9 @@ async function qualify(host) {
           'model_provider = "fixture"',
           'approval_policy = "never"',
           'default_permissions = "fixture"',
+          // The legacy Windows backends require root read access. MXC can bind
+          // this same restricted profile and refuses launch when PSEC is unavailable.
+          ...(process.platform === "win32" ? ['windows.sandbox = "mxc"'] : []),
           "[model_providers.fixture]",
           'name = "Loopback"',
           'wire_api = "responses"',
@@ -451,22 +456,6 @@ async function qualify(host) {
           "ignore_default_excludes = true",
         ].join("\n") + "\n",
       );
-      if (process.platform === "win32") {
-        // Split read permissions require the vendor's elevated backend. Provisioning
-        // creates Windows sandbox accounts and firewall rules on the disposable VM.
-        assert.ok(
-          process.env.GITHUB_ACTIONS === "true" &&
-            process.env.RUNNER_ENVIRONMENT === "github-hosted",
-          "Windows Codex operator qualification requires a disposable GitHub-hosted runner",
-        );
-        const user = exec(join(env.SystemRoot, "System32", "whoami.exe"), []).trim();
-        assert.ok(user, "could not identify the Windows sandbox owner");
-        execFileSync(
-          codex,
-          ["sandbox", "setup", "--elevated", "--user", user, "--codex-home", config],
-          { cwd: repo, env, timeout: 120000, stdio: ["ignore", "pipe", "inherit"] },
-        );
-      }
     }
     let output;
     try {
@@ -502,6 +491,7 @@ async function qualify(host) {
     return {
       host,
       version,
+      ...(process.platform === "win32" && host === "codex" ? { windows_sandbox: "mxc" } : {}),
       selected_directory:
         host === "codex" ? ".agents/skills/autoreview" : ".claude/skills/autoreview",
       selected_body_sha256: digest(Buffer.from(body)),
@@ -513,12 +503,27 @@ async function qualify(host) {
       status: result.status,
       exit: result.exit_code,
     };
+  } catch (error) {
+    operatorError = error;
+    throw error;
   } finally {
     if (server) {
       server.closeAllConnections();
       await new Promise((done) => server.close(done));
     }
-    rmSync(root, { recursive: true, force: true });
+    try {
+      rmSync(root, { recursive: true, force: true });
+    } catch (cleanupError) {
+      // Keep the actor's result when a vendor writer outlives it. Report process
+      // names and fixture-relative entries without reading state or credentials.
+      const entries = existsSync(root) ? readdirSync(root, { recursive: true }).slice(0, 24) : [];
+      const writers = process.platform === "darwin" && entries.length
+        ? spawnSync("/usr/sbin/lsof", ["-Fpc", "+D", root], { encoding: "utf8", timeout: 3000 }).stdout
+        : "";
+      console.error(JSON.stringify({ host, cleanup: cleanupError.code, entries, writers: writers?.trim().slice(0, 300) }));
+      if (operatorError) throw new AggregateError([operatorError, cleanupError], host + " operator and cleanup failed");
+      throw cleanupError;
+    }
     assert.ok(!existsSync(root), "fixture root retained");
   }
 }
