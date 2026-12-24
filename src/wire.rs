@@ -4,7 +4,7 @@ use std::io::{self, Write};
 
 // Frozen guest envelopes and required-finding text both use json.dumps
 // with ASCII escaping and spaces after commas and colons.
-pub fn encode(value: &Value) -> Vec<u8> {
+pub fn encode(value: &impl Serialize) -> Vec<u8> {
     let mut bytes = Vec::new();
     value
         .serialize(&mut serde_json::Serializer::with_formatter(

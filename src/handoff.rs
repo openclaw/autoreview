@@ -151,7 +151,7 @@ pub fn submit(root: &Path, spool: &Path) -> io::Result<()> {
 }
 
 use crate::reviewer::{Failure, Settings, interrupted};
-use crate::{commit::Repository, plan::Plan};
+use crate::{commit::Repository, plan::ReviewPlan};
 use sha2::{Digest, Sha256};
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
@@ -201,7 +201,7 @@ impl Producer {
         repo: &Repository,
         settings: &Settings,
         timeout: Duration,
-        plan: &mut Plan,
+        plan: &mut ReviewPlan,
         signal: &AtomicUsize,
     ) -> io::Result<Self> {
         let root = std::path::absolute(root)?;
@@ -223,7 +223,7 @@ impl Producer {
         let model = (!settings.model.is_empty()).then(|| settings.model.clone());
         let thinking = (!settings.thinking.is_empty()).then(|| settings.thinking.clone());
         let timeout = (timeout != Duration::MAX).then_some(timeout.as_secs_f64());
-        let pass_count = plan.passes.len();
+        let pass_count = plan.len();
         let request = Request {
             run_id: &run_id,
             count: pass_count,

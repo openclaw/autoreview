@@ -153,6 +153,24 @@ fn document(parts: &[&str]) -> bool {
     !sensitive_name(&title, false)
 }
 
+// Supplied evidence always excludes private storage. Committed context may
+// use the tracked source-name exceptions, with exact blob pins handled by
+// the context reader for the three explicitly reviewed paths.
+pub fn evidence_sensitive(path: &str, committed: bool) -> bool {
+    if sensitive(path, committed, true) {
+        return true;
+    }
+    if !committed {
+        return false;
+    }
+    let lower = path.to_lowercase();
+    let parts: Vec<_> = lower.split('/').collect();
+    parts.iter().any(|p| matches!(*p, "private" | ".docker"))
+        || parts[..parts.len() - 1]
+            .iter()
+            .any(|p| STORE_NAME.is_match(p) && !matches!(*p, "token" | "tokens"))
+}
+
 pub fn sensitive(path: &str, tracked: bool, regular: bool) -> bool {
     let parts: Vec<_> = path.split('/').collect();
     let lower = path.to_lowercase();

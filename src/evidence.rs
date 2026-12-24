@@ -1,4 +1,4 @@
-use crate::commit::{Repository, credential_name};
+use crate::commit::Repository;
 use crate::spool::{Spool, TextKind, read_range};
 use sha2::{Digest, Sha256};
 use std::fs::{File, Metadata};
@@ -180,7 +180,7 @@ pub struct Evidence {
     files: Vec<Input>,
 }
 
-fn relative(repo: &Repository, raw: &str, prompt: bool) -> io::Result<String> {
+fn relative(repo: &Repository, raw: &str, prompt: bool, committed: bool) -> io::Result<String> {
     let path = Path::new(raw);
     if path.components().any(|c| c == Component::ParentDir) {
         return Err(io::Error::other(
@@ -213,18 +213,9 @@ fn relative(repo: &Repository, raw: &str, prompt: bool) -> io::Result<String> {
         }
     }
     let rel = parts.join("/");
-    let lower = rel.to_ascii_lowercase();
-    if parts.is_empty()
-        || credential_name(&rel)
-        || parts.iter().any(|p| {
-            (p.starts_with('.') && *p != ".github")
-                || p.contains([':', '\\'])
-                || p.chars().any(char::is_control)
-        })
-        || parts.iter().any(|p| p.eq_ignore_ascii_case("private"))
-        || [".pem", ".p12", ".pfx", ".key"]
-            .iter()
-            .any(|suffix| lower.ends_with(suffix))
+    if !crate::path_policy::canonical(&rel)
+        || rel.contains(':')
+        || crate::path_policy::evidence_sensitive(&rel, committed)
     {
         return Err(io::Error::other(
             "evidence path outside native text admission",
@@ -234,6 +225,40 @@ fn relative(repo: &Repository, raw: &str, prompt: bool) -> io::Result<String> {
 }
 
 impl Evidence {
+    pub(crate) fn manifest<T>(
+        repo: &Repository,
+        path: &str,
+        parse: impl FnOnce(File) -> io::Result<T>,
+    ) -> io::Result<(Self, T, String)> {
+        use std::io::Seek;
+        let evidence = Self::capture(repo, &[], &[path.to_owned()], 0)?;
+        let mut reader = evidence.spool.as_ref().unwrap().reader()?;
+        reader.rewind()?;
+        let manifest = parse(reader)?;
+        let digest = evidence.files[0].hash.clone();
+        Ok((evidence, manifest, digest))
+    }
+
+    pub(crate) fn context_record(
+        &self,
+        path: &str,
+    ) -> io::Result<(&str, &str, &str, Range<usize>)> {
+        let f = self
+            .files
+            .iter()
+            .find(|f| f.context.is_some() && f.path == path)
+            .ok_or_else(|| io::Error::other("missing allocated source context"))?;
+        let c = f.context.as_ref().unwrap();
+        Ok((&c.mode, &c.oid, &c.sha256, f.range.clone()))
+    }
+
+    pub(crate) fn context_reader(&self) -> io::Result<File> {
+        self.spool
+            .as_ref()
+            .ok_or_else(|| io::Error::other("missing context spool"))?
+            .reader()
+    }
+
     pub fn dataset_sizes(&self) -> io::Result<(usize, usize)> {
         self.files
             .iter()
@@ -260,7 +285,7 @@ impl Evidence {
         };
         for (prompt, paths) in [(true, prompts), (false, datasets)] {
             for raw in paths {
-                let path = relative(repo, raw, prompt)?;
+                let path = relative(repo, raw, prompt, false)?;
                 let opened = Opened::read(repo, &path)?;
                 if prompt && opened.stamp.len > budget as u64 {
                     return Err(io::Error::other(
@@ -316,7 +341,7 @@ impl Evidence {
                 let path = if pin.is_some() {
                     raw.clone()
                 } else {
-                    relative(repo, raw, false)?
+                    relative(repo, raw, false, true)?
                 };
                 let opened = Opened::read(repo, &path)?;
                 if let Some(prior) = self
@@ -626,7 +651,7 @@ mod tests {
             ".env.txt",
             "api_keys.txt",
         ] {
-            assert!(relative(&repo, name, false).is_err());
+            assert!(relative(&repo, name, false, false).is_err());
         }
         #[cfg(unix)]
         {

@@ -54,7 +54,7 @@ For changes to PNG, JPEG or WebP files, use branch mode with Codex. Added images
 
 For a branch containing legacy CSV or TSV text, use `--escape-non-utf8`. The review shows each invalid byte as `\xNN` and doubles literal backslashes in that file’s hunks. Findings use the original path and line. Binary additions and modifications are refused. A binary deletion carries its committed identity.
 
-For a regular-text branch, a successful `--dry-run` prints the merge base, head and SHA-256 of the released branch bundle. Preserve the base argument's original spelling when preparing an assignment manifest. Explicit `--review-batches` execution remains open.
+For a regular-text branch, a successful `--dry-run` prints the merge base, head and SHA-256 of the released branch bundle. Preserve the base argument's original spelling when preparing an assignment manifest. Pass a v1 allocation manifest with `--review-batches .review/batches.json`. Each assignment names its changed files, committed context files and obligations. All original changes and declared contexts must appear in at least one assignment. Multiple assignments require an integration assignment. Every assignment must fit one prompt. A finding outside that assignment makes the review incomplete. The JSON report includes the frozen unit offsets, digests and per-assignment completion. Use the same manifest with `--dry-run` to check the complete plan before inference. [Release-compatible manifest example](https://github.com/openclaw/agent-skills/blob/f81a09ec6fc064dbdd8e3fd0da4f95efd0578857/skills/autoreview/tests/test_review_batches.py#L418-L433)
 
 ## Run Pi or Claude Code
 

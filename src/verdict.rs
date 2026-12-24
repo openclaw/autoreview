@@ -253,6 +253,7 @@ fn missing_required(passes: &[(Value, bool)], required: &[String]) -> Vec<String
 
 pub fn finish(
     mut passes: Vec<(Value, bool)>,
+    labels: Option<&[&str]>,
     expect: bool,
     required: &[String],
     usage: &Value,
@@ -271,7 +272,10 @@ pub fn finish(
         let mut incorrect = false;
         let mut confidence = 1.0_f64;
         for (i, (report, _)) in passes.into_iter().enumerate() {
-            let label = format!("chunk {}/{}", i + 1, total);
+            let label = labels.map_or_else(
+                || format!("chunk {}/{}", i + 1, total),
+                |names| names[i].to_owned(),
+            );
             summary.push(format!(
                 "{label}: {} finding(s)",
                 report["findings"].as_array().unwrap().len()
@@ -401,7 +405,13 @@ mod tests {
         duplicate["title"] = json!(" threshold  CHANGED ");
         duplicate["body"] = json!("Second observation");
         let second = pass(duplicate, 0.6);
-        let (result, exit) = finish(vec![(first, true), (second, true)], true, &[], &Value::Null);
+        let (result, exit) = finish(
+            vec![(first, true), (second, true)],
+            None,
+            true,
+            &[],
+            &Value::Null,
+        );
         assert_eq!(exit, 0);
         assert_eq!(result["findings"].as_array().unwrap().len(), 1);
         assert_eq!(
@@ -433,7 +443,7 @@ mod tests {
                 &BTreeSet::new(),
                 &Default::default(),
             )
-            .map(|pass| finish(vec![pass], expect, &[], &Value::Null))
+            .map(|pass| finish(vec![pass], None, expect, &[], &Value::Null))
         };
         let (report, exit) = check(&input, "P0", false).unwrap();
         assert_eq!(report["review_status"], "filtered");

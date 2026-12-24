@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Branch reviews accept v1 allocation manifests. Each assignment binds its original Git hunks and selected committed context. Reports preserve per-assignment coverage, prompt identity and completion.
+
 * Codex branch reviews attach the committed PNG, JPEG and WebP versions on every pass. Add `--review-deleted-images` to include former pixels.
 
 * Committed binary deletions can be reviewed using their path, mode and object ID. Ordinary text capture verifies both blobs and spools the Git hunks directly.

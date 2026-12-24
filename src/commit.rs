@@ -10,6 +10,7 @@ use sha1::{Digest, Sha1};
 use sha2::Sha256;
 #[path = "compressed.rs"]
 mod compressed;
+pub(crate) use compressed::binary_paths;
 #[path = "tabular.rs"]
 mod tabular;
 #[path = "text_blob.rs"]
@@ -48,14 +49,14 @@ fn read_command<T>(
     Ok(value)
 }
 
-struct FrozenDiff<'a> {
+pub(crate) struct FrozenDiff<'a> {
     repo: &'a Repository,
     flags: Vec<OsString>,
     private_index: Option<tempfile::TempDir>,
 }
 
 impl<'a> FrozenDiff<'a> {
-    fn new(repo: &'a Repository, commit: &str) -> io::Result<Self> {
+    pub(crate) fn new(repo: &'a Repository, commit: &str) -> io::Result<Self> {
         let flag = format!("--attr-source={commit}");
         if repo.read(&[&flag, "version"], 256).is_ok() {
             return Ok(Self {
@@ -89,6 +90,37 @@ impl<'a> FrozenDiff<'a> {
             io::copy(&mut input, &mut io::sink())
         })?;
         Ok(view)
+    }
+
+    pub(crate) fn branch_diff<T>(
+        &self,
+        base: &str,
+        head: &str,
+        format: &[&str],
+        path: Option<&str>,
+        consume: impl FnOnce(std::process::ChildStdout) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let mut args = vec![
+            "-c",
+            "diff.suppressBlankEmpty=false",
+            "diff-tree",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--no-color",
+            "--no-abbrev",
+            "--submodule=short",
+            "--ignore-submodules=none",
+            "--root",
+            "--no-commit-id",
+            "-r",
+        ];
+        args.extend_from_slice(format);
+        args.extend(["--end-of-options", base, head]);
+        if let Some(path) = path {
+            args.extend(["--", path]);
+        }
+        self.stream(&args, consume)
     }
 
     fn stream<T>(
@@ -133,13 +165,7 @@ impl Candidate {
         base_label: &str,
         signal: &std::sync::atomic::AtomicUsize,
     ) -> io::Result<Option<serde_json::Value>> {
-        if self.omitted != (0, 0)
-            || self.files.iter().any(|file| file.projected_binary)
-            || self
-                .paths
-                .iter()
-                .any(|path| compressed::kind(path).is_some())
-        {
+        if self.omitted != (0, 0) || self.files.iter().any(|file| file.projected_binary) {
             return Ok(None);
         }
         let base = self
@@ -151,26 +177,7 @@ impl Candidate {
         digest.update(format!("# Branch Diff\n\nbase: {base_label}\n\n"));
         // Hash Git's byte stream directly so large diffs need no second spool.
         for format in ["--stat", "--patch"] {
-            let args = [
-                "-c",
-                "diff.suppressBlankEmpty=false",
-                "diff-tree",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--no-renames",
-                "--no-color",
-                "--no-abbrev",
-                "--submodule=short",
-                "--ignore-submodules=none",
-                "--root",
-                "--no-commit-id",
-                "-r",
-                format,
-                "--end-of-options",
-                base,
-                &self.commit,
-            ];
-            frozen.stream(&args, |mut input| {
+            frozen.branch_diff(base, &self.commit, &[format], None, |mut input| {
                 let mut block = [0_u8; 64 * 1024];
                 loop {
                     if signal.load(std::sync::atomic::Ordering::Relaxed) != 0 {
@@ -1101,23 +1108,4 @@ pub(crate) fn verify_object(kind: &str, bytes: &[u8], oid: &str) -> io::Result<(
     } else {
         Err(io::Error::other("Git object identity mismatch"))
     }
-}
-
-pub(crate) fn credential_name(path: &str) -> bool {
-    let name = path.to_ascii_lowercase();
-    let flat = name.replace(['-', '_'], "");
-    [
-        "secret",
-        "credential",
-        "token",
-        "serviceaccount",
-        "privatekey",
-        "apikey",
-        "id_rsa",
-        "id_dsa",
-        "id_ecdsa",
-        "id_ed25519",
-    ]
-    .iter()
-    .any(|word| flat.contains(word) || name.contains(word))
 }

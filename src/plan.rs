@@ -79,6 +79,26 @@ pub struct Pass {
     pub records: BTreeSet<String>,
     batch: usize,
 }
+pub enum ReviewPlan {
+    Automatic(Plan),
+    Assigned(Box<crate::allocation::Allocation>),
+}
+
+impl ReviewPlan {
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Automatic(plan) => plan.passes.len(),
+            Self::Assigned(plan) => plan.len(),
+        }
+    }
+    pub fn render(&mut self, index: usize) -> io::Result<String> {
+        match self {
+            Self::Automatic(plan) => plan.render(index),
+            Self::Assigned(plan) => plan.render(index),
+        }
+    }
+}
+
 pub struct Plan {
     pub passes: Vec<Pass>,
     prefix: String,

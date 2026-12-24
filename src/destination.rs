@@ -217,7 +217,7 @@ impl Outputs {
         Ok(())
     }
 }
-pub fn write(path: Option<&Path>, value: &serde_json::Value) -> io::Result<()> {
+pub fn write(path: Option<&Path>, value: &impl serde::Serialize) -> io::Result<()> {
     if let Some(path) = path {
         let mut f = NamedTempFile::new_in(path.parent().unwrap())?;
         serde_json::to_writer_pretty(f.as_file_mut(), value)?;

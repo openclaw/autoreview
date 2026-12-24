@@ -197,6 +197,7 @@ impl Budget {
             signal,
             deadline,
         };
+        span.projected_binary = true;
         let label = format!("compressed-{}", kind.to_ascii_lowercase());
         let mut provenance = String::new();
         for ((mode, oid), side) in sides.into_iter().zip(["before", "after"]) {

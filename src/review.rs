@@ -1,3 +1,4 @@
+use crate::plan::ReviewPlan;
 use crate::{
     commit::Repository,
     destination::{self, Outputs},
@@ -24,6 +25,7 @@ struct Options {
     dry: bool,
     escape_non_utf8: bool,
     review_deleted_images: bool,
+    review_batches: Option<String>,
     expect: bool,
     required: Vec<String>,
     prompt: Vec<String>,
@@ -79,6 +81,7 @@ impl Options {
             dry: false,
             escape_non_utf8: false,
             review_deleted_images: false,
+            review_batches: None,
             expect: false,
             required: vec![],
             prompt: vec![],
@@ -147,6 +150,7 @@ impl Options {
                 "--expect-findings" => opt.expect = true,
                 "--dry-run" => opt.dry = true,
                 "--review-deleted-images" => opt.review_deleted_images = true,
+                "--review-batches" => opt.review_batches = Some(nonblank()?.to_owned()),
                 "--escape-non-utf8" => opt.escape_non_utf8 = true,
                 "--codex-no-fallback" => no_codex_fallback = true,
                 "--codex-speed" => speed = Some(nonblank()?.to_owned()),
@@ -596,6 +600,17 @@ pub fn run(args: &[String], signal: &AtomicUsize, output: &mut dyn io::Write) ->
             opt.mode = "branch".into();
         }
     }
+    if opt.review_batches.is_some()
+        && (opt.mode != "branch"
+            || opt.escape_non_utf8
+            || opt.review_deleted_images
+            || !opt.datasets.is_empty()
+            || !opt.contexts.is_empty())
+    {
+        return Err(io::Error::other(
+            "--review-batches requires a committed branch without projections, --dataset or --source-context",
+        ));
+    }
     if opt.review_deleted_images && opt.mode != "branch" {
         return Err(io::Error::other(
             "--review-deleted-images requires a committed branch comparison",
@@ -728,14 +743,34 @@ pub fn run(args: &[String], signal: &AtomicUsize, output: &mut dyn io::Write) ->
         );
     }
     let limit = opt.max_passes.min(PASS_LIMIT);
-    let mut plan = Plan::with_evidence(&candidate, &repo, &evidence, prefix, opt.budget, limit)?;
+    let mut plan = match &opt.review_batches {
+        Some(path) => ReviewPlan::Assigned(Box::new(crate::allocation::Allocation::prepare(
+            &repo,
+            &candidate,
+            opt.base.as_deref().unwrap(),
+            path,
+            prefix,
+            (opt.budget, limit),
+            signal,
+        )?)),
+        None => ReviewPlan::Automatic(Plan::with_evidence(
+            &candidate, &repo, &evidence, prefix, opt.budget, limit,
+        )?),
+    };
+    let evidence_hash = match &plan {
+        ReviewPlan::Automatic(plan) => plan.evidence_hash,
+        ReviewPlan::Assigned(plan) => {
+            writeln!(output, "{}", plan.summary())?;
+            candidate.evidence.digest()
+        }
+    };
     eprintln!(
         "autoreview {} {}: {} changed files, {} frozen bytes, {} review pass(es)",
         opt.mode,
         candidate.commit,
         candidate.paths.len(),
         candidate.evidence.len(),
-        plan.passes.len()
+        plan.len()
     );
     let mut runner = match opt.handoff.as_deref() {
         None => Backend::Direct(Box::new(reviewer::Runner::new(
@@ -779,40 +814,44 @@ pub fn run(args: &[String], signal: &AtomicUsize, output: &mut dyn io::Write) ->
         }
         return status.failed(f, None);
     }
-    let check = |runner: &Backend<'_>, digest: &[u8; 32], check_worktree: bool| {
-        reviewer::interrupted(signal)?;
-        if runner.verify_config(&repo).is_err() {
-            return Err(reviewer::Failure::new("configuration_changed"));
-        }
-        if evidence.verify(&repo).is_err() {
+    let check =
+        |plan: &ReviewPlan, runner: &Backend<'_>, digest: &[u8; 32], check_worktree: bool| {
             reviewer::interrupted(signal)?;
-            return Err(reviewer::Failure::new("source_changed"));
-        }
-        check_source(
-            &repo,
-            &opt,
-            &candidate,
-            base_pin.as_deref(),
-            check_worktree.then_some(initial.as_slice()),
-            digest,
-            signal,
-        )
-    };
+            if runner.verify_config(&repo).is_err() {
+                return Err(reviewer::Failure::new("configuration_changed"));
+            }
+            if evidence.verify(&repo).is_err()
+                || matches!(plan, ReviewPlan::Assigned(a) if a.verify(&repo).is_err())
+            {
+                reviewer::interrupted(signal)?;
+                return Err(reviewer::Failure::new("source_changed"));
+            }
+            check_source(
+                &repo,
+                &opt,
+                &candidate,
+                base_pin.as_deref(),
+                check_worktree.then_some(initial.as_slice()),
+                digest,
+                signal,
+            )
+        };
     if opt.dry {
         let identity = if opt.mode == "branch" && !opt.escape_non_utf8 {
             candidate.plain_branch_identity(&repo, opt.base.as_deref().unwrap(), signal)?
         } else {
             None
         };
-        check(&runner, &plan.evidence_hash, true).map_err(|f| io::Error::other(f.reason))?;
+        check(&plan, &runner, &evidence_hash, true).map_err(|f| io::Error::other(f.reason))?;
         if let Some(identity) = identity {
             writeln!(output, "bundle identity: {identity}")?;
         }
         return Ok(0);
     }
-    let mut reports = Vec::with_capacity(plan.passes.len());
+    let mut reports = Vec::with_capacity(plan.len());
     let mut usage = Value::Null;
-    for i in 0..plan.passes.len() {
+    let empty_records = std::collections::BTreeSet::new();
+    for i in 0..plan.len() {
         let prompt = match plan.render(i) {
             Ok(prompt) => prompt,
             Err(_) => {
@@ -828,8 +867,9 @@ pub fn run(args: &[String], signal: &AtomicUsize, output: &mut dyn io::Write) ->
         let mut selected_model = opt.settings.model.as_str();
         let outcome = loop {
             if let Err(f) = check(
+                &plan,
                 &runner,
-                &plan.evidence_hash,
+                &evidence_hash,
                 i == 0 || opt.mode == "local" || selected_model != opt.settings.model,
             ) {
                 return status.failed(f, (!usage.is_null()).then_some(&usage));
@@ -874,13 +914,17 @@ pub fn run(args: &[String], signal: &AtomicUsize, output: &mut dyn io::Write) ->
                 return status.failed(f, (!usage.is_null()).then_some(&usage));
             }
         };
+        let (paths, records) = match &plan {
+            ReviewPlan::Automatic(plan) => (&candidate.paths, &plan.passes[i].records),
+            ReviewPlan::Assigned(plan) => (plan.paths(i), &empty_records),
+        };
         match verdict::classify(
             &payload,
             &repo.root,
-            &candidate.paths,
+            paths,
             &candidate.mixed,
             &opt.threshold,
-            &plan.passes[i].records,
+            records,
             &candidate.images,
         ) {
             Ok(report) => reports.push(report),
@@ -889,19 +933,45 @@ pub fn run(args: &[String], signal: &AtomicUsize, output: &mut dyn io::Write) ->
             }
         }
     }
-    let (mut report, exit) = verdict::finish(reports, opt.expect, &opt.required, &usage);
+    let complete: Vec<_> = reports.iter().map(|r| r.1).collect();
+    let labels = match &plan {
+        ReviewPlan::Assigned(a) => Some((0..a.len()).map(|i| a.name(i)).collect::<Vec<_>>()),
+        ReviewPlan::Automatic(_) => None,
+    };
+    let (mut report, exit) = verdict::finish(
+        reports,
+        labels.as_deref(),
+        opt.expect,
+        &opt.required,
+        &usage,
+    );
     runner.retire()?;
-    if let Err(f) = check(&runner, &plan.evidence_hash, true) {
+    if let Err(f) = check(&plan, &runner, &evidence_hash, true) {
         return status.failed(f, Some(&usage));
     }
     let redactor = crate::display::Redactor::from_env()?;
-    if engine == reviewer::Engine::Codex {
+    let redactor = if engine == reviewer::Engine::Codex {
         redactor.with_codex_credential()
     } else {
         redactor
+    };
+    redactor.redact_report(&mut report);
+    match &plan {
+        ReviewPlan::Assigned(plan) => {
+            #[derive(serde::Serialize)]
+            struct AllocatedReport<'a> {
+                #[serde(flatten)]
+                report: &'a Value,
+                review_allocation: Box<serde_json::value::RawValue>,
+            }
+            let published = AllocatedReport {
+                report: &report,
+                review_allocation: plan.receipt(&complete, &redactor)?,
+            };
+            destination::write(status.outputs.json.as_deref(), &published)?;
+        }
+        ReviewPlan::Automatic(_) => destination::write(status.outputs.json.as_deref(), &report)?,
     }
-    .redact_report(&mut report);
-    destination::write(status.outputs.json.as_deref(), &report)?;
     destination::render(status.outputs.human.as_deref(), output, |out| {
         crate::display::report(out, &report)
     })?;
@@ -919,7 +989,7 @@ pub fn run(args: &[String], signal: &AtomicUsize, output: &mut dyn io::Write) ->
         // The advisory is published after the authoritative verdict. Bind it
         // again to the clean frozen range; export failure preserves the result.
         let export = || -> io::Result<()> {
-            if crate::local::dirty(&repo)? || check(&runner, &plan.evidence_hash, true).is_err() {
+            if crate::local::dirty(&repo)? || check(&plan, &runner, &evidence_hash, true).is_err() {
                 return Err(io::Error::other("source changed before preflight export"));
             }
             let block = crate::preflight::block(

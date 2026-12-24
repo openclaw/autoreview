@@ -9,7 +9,8 @@ import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
-const [helper, binary] = process.argv.slice(2).map((p) => resolve(p));
+const [helper, binary] = process.argv.slice(2,4).map((p) => resolve(p));
+const allocationOnly = process.argv[4] === "--allocation-smoke";
 const python = process.env.PYTHON || "python3";
 const oracle = [python, "-I", "-B", helper];
 const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
@@ -129,6 +130,29 @@ async function review(base, scenario, producer, submitter, label) {
   }
 }
 
+async function qualifyAllocation(base, git) {
+  const getIdentity = "import json,runpy,sys\nfrom pathlib import Path\nm=runpy.run_path(sys.argv[1])\nwith m['capture_storage'](Path.cwd()):\n b=m['branch_bundle'](Path.cwd(),sys.argv[2]); print(m['text_digest'](b.text))";
+  const bundle = execFileSync(python,["-I","-B","-c",getIdentity,helper,base], {cwd:repo,env,encoding:"utf8"}).trim();
+  const directory=join(repo,".review");
+  mkdirSync(directory);
+  try {
+    const batches = ["owner","integration"].map(kind=>({name:kind,kind,changes:["shipping.js"],contexts:["policy.md"],obligations:[kind+" must verify the frozen threshold."]}));
+    writeFileSync(join(directory,"batches.json"),JSON.stringify({version:1,base,head:git("rev-parse","HEAD"),bundle_sha256:bundle,
+      contexts:[{path:"policy.md",mode:"100644",blob:git("rev-parse","HEAD:policy.md")}], batches}));
+    const scenario = {name:"allocated",options:["--review-batches",".review/batches.json"],code:0,status:"scoped-clean",report:clean};
+    const old = await review(base,scenario,oracle,[binary],"legacy-assignment");
+    const current = await review(base,scenario,[binary],oracle,"native-assignment");
+    const summaries = [old,current].map(result=>{
+      const receipt=result.report.review_allocation;
+      assert.deepEqual(receipt.batches.map(b=>b.prompt_sha256),result.prompts);
+      assert.deepEqual(receipt.batches.map(b=>b.review_completion),["complete","complete"]);
+      return {...receipt,batches:receipt.batches.map(({prompt_sha256,prompt_bytes,...fields})=>fields)};
+    });
+    assert.deepEqual(summaries[1],summaries[0]);
+    console.log("allocated guest: two owned prompts, both producer/submitter pairings, release-matched coverage");
+  } finally { rmSync(directory,{recursive:true,force:true}); }
+}
+
 try {
   mkdirSync(repo);
   mkdirSync(join(root,"native-bin"));
@@ -145,6 +169,8 @@ try {
   const base = git("rev-parse", "HEAD");
   writeFileSync(join(repo, "shipping.js"), "export const free = total => total > 100;\n");
   git("commit", "-qam", "change threshold");
+  if (referenceRelease(helper) === "v0.12.0") await qualifyAllocation(base,git);
+  if (!allocationOnly) {
   for(const scenario of [
     {name:"preflight",preflight:true,code:0,status:"scoped-clean",report:clean},
     {name:"preflight-incomplete",preflight:true,code:2,status:"incomplete",report:clean,options:["--require-finding","threshold"]},
@@ -182,6 +208,7 @@ try {
     assert.deepEqual(guest.report,legacy.report,scenario.name);
     assert.equal(guest.human,legacy.human,scenario.name);
     console.log(`${scenario.name}: ${native.prompts.length} passes, status ${native.status.status}, exit ${native.code}`);
+  }
   }
 } finally {
   rmSync(root, { recursive: true, force: true });

@@ -1,3 +1,4 @@
+import { allocationProvider, qualifyAllocation } from "./fixtures/branch-allocation.mjs";
 import { inspectBranchImages, qualifyBranchImages } from "./fixtures/branch-images.mjs";
 import { inspectDeletedBinary, qualifyDeletedBinary } from "./fixtures/binary-deletion.mjs";
 import { qualifyTabular, tabularReport } from "./fixtures/tabular-branch.mjs";
@@ -28,10 +29,12 @@ const streamOnly=input[0]==="--stream-smoke";
 const unbornOnly=input[0]==="--unborn-smoke";
 const identityOnly=input[0]==="--identity-smoke";
 let deletedBinaryIdentities = [];
+let allocatedState;
+const allocationOnly=input[0]==="--allocation-smoke";
 const imageOnly=input[0]==="--image-smoke";
 const binaryDeletionOnly=input[0]==="--binary-deletion-smoke";
 const omissionOnly=input[0]==="--omission-smoke";
-if (smoke || compressedOnly || loginOnly || tabularOnly || streamOnly || unbornOnly || identityOnly || omissionOnly || binaryDeletionOnly || imageOnly) input.shift();
+if (smoke || compressedOnly || loginOnly || tabularOnly || streamOnly || unbornOnly || identityOnly || omissionOnly || binaryDeletionOnly || imageOnly || allocationOnly) input.shift();
 const [nativeArg, vendorArg, gitArg, ...oracles] = input;
 const npmLauncher=nativeArg?.endsWith(".cjs");
 const releases = oracles.map(referenceRelease);
@@ -95,7 +98,7 @@ const server=createServer(async(req,res)=>{
     const final = multi && input.includes("final-source-sentinel");
     if (multi) observedPasses.push(final ? "other.js" : "discount.js");
     const emptyLocal=kind==="unborn-explicit-empty" || kind==="omission-only";
-    const checksDiscount=!emptyLocal && !final && !["binary-forced-commit","large-commit","compressed"].includes(kind) && !kind.startsWith("tabular") && !kind.startsWith("image-");
+    const checksDiscount=!emptyLocal && !final && !["binary-forced-commit","large-commit","compressed"].includes(kind) && !kind.startsWith("tabular") && !kind.startsWith("image-") && !kind.startsWith("allocated-");
     if (checksDiscount) assert.ok(input.includes("return total >= 100;"), "review prompt omitted committed source for "+kind);
     if (checksDiscount && kind!=="clean" && !kind.startsWith("login-")) {
       assert.ok(input.includes("return total > 100;"), "review prompt omitted new source for "+kind);
@@ -104,6 +107,7 @@ const server=createServer(async(req,res)=>{
     if (kind==="mutation") writeFileSync(filename,"changed during review\n");
     let report=kind==="clean"?good:kind==="scope"?{...bad,findings:[{...finding,code_location:{file_path:"unchanged.js",line:1}}]}:bad;
     if (kind.startsWith("login-")) report=good;
+    if (kind.startsWith("allocated-")) report=allocationProvider(allocatedState,kind,request,good,bad,finding);
     if (kind.startsWith("image-")) report=inspectBranchImages(kind,request,input,bad,finding);
     if (kind==="binary-deletion" || kind==="binary-forced-commit") {
       inspectDeletedBinary(input,deletedBinaryIdentities,kind==="binary-forced-commit");
@@ -258,6 +262,7 @@ try {
   const checkTabular = () => qualifyTabular({repo,runGit,review,jsonPath,oracles,releases,requests:()=>requests});
   const checkUnborn = () => qualifyUnborn({root,home,source,runGit,review,jsonPath,oracles,requests:()=>requests,bind:fn=>{changeUnborn=fn;}});
   const checkIdentity = () => qualifyBranchIdentity({root,home,runGit,review,oracles,releases,requests:()=>requests});
+  const checkAllocation = () => qualifyAllocation({root,runGit,review,requests:()=>requests,jsonPath,oracles,releases,setState:s=>{allocatedState=s;}});
   const checkImages = () => qualifyBranchImages({root,runGit,review,requests:()=>requests,jsonPath,oracles,releases});
   const checkDeletedBinary = () => qualifyDeletedBinary({root,home,runGit,review,oracles,releases,requests:()=>requests,bind:ids=>{deletedBinaryIdentities=ids;}});
   const checkOmissions = () => qualifyOmittedText({root,home,runGit,review,oracles,releases,requests:()=>requests});
@@ -321,7 +326,7 @@ try {
     assert.ok(performance.now()-started<11_000,"unread operator stdout blocked child cleanup");
     checkStage(args,"engine_timeout");
   }
-  if (imageOnly) { await checkImages(); } else if (binaryDeletionOnly) { await checkDeletedBinary(); } else if (omissionOnly) { await checkOmissions(); } else if (identityOnly) { await checkIdentity(); } else if (unbornOnly) { await checkUnborn(); } else if (streamOnly) {
+  if (allocationOnly) { await checkAllocation(); } else if (imageOnly) { await checkImages(); } else if (binaryDeletionOnly) { await checkDeletedBinary(); } else if (omissionOnly) { await checkOmissions(); } else if (identityOnly) { await checkIdentity(); } else if (unbornOnly) { await checkUnborn(); } else if (streamOnly) {
     writeFileSync(filename,source.replace(">= 100","> 100"));runGit("commit","-qam","streaming defect");
     await checkStream();
     await checkRetryStage();
@@ -536,7 +541,7 @@ with m['capture_storage'](Path.cwd()) if 'capture_storage' in m else nullcontext
   await checkCompressed();
   await checkTabular();
   await checkUnborn();
-  if (releases.includes("v0.12.0")) { await checkIdentity(); await checkOmissions(); await checkDeletedBinary(); await checkImages(); }
+  if (releases.includes("v0.12.0")) { await checkIdentity(); await checkOmissions(); await checkDeletedBinary(); await checkImages(); await checkAllocation(); }
   console.log(JSON.stringify({large_commit_comparison:true,multi_pass_staged:true,final_pass_missing:true,foreign_record_rejected:true,branch_merge_base:true,mixed_index:true,mixed_rejection:true,local_timeout:true,local_mutation:true,oracle_releases:releases,os:process.platform,arch:process.arch,vendor:basename(vendor),requests,clean_ms:cleanMs,findings_ms:findingsMs,clean_cli_maxrss_bytes:cleanRss,findings_cli_maxrss_bytes:findingsRss,
     clean:true,findings:"discount.js:3",scope:"incomplete",mutation:true,timeout:true,interrupt:true,python_on_path:false}));
   }}
