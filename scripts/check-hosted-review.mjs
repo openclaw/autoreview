@@ -5,8 +5,9 @@ import {tmpdir} from "node:os";
 import {join} from "node:path";
 
 const [nativeArg, engine, reviewerArg, model] = process.argv.slice(2);
-assert.ok(nativeArg && ["codex","claude","pi","openclaw"].includes(engine) && reviewerArg && model,
+assert.ok(nativeArg && ["codex","claude","pi","openclaw","amp"].includes(engine) && reviewerArg && model,
   "expected native binary, engine, installed reviewer binary and hosted model");
+if (["amp","openclaw"].includes(engine)) assert.notEqual(process.platform,"win32","this direct engine needs a POSIX host");
 const binary = realpathSync(nativeArg), cli = realpathSync(reviewerArg);
 const root = mkdtempSync(join(tmpdir(),"autoreview-hosted-"));
 try {
@@ -14,8 +15,9 @@ try {
   mkdirSync(repo); mkdirSync(home);
   const baseEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) =>
     ["path","systemroot","windir","tmp","temp","tmpdir","lang"].includes(k.toLowerCase())));
-  Object.assign(baseEnv,{HOME:home,USERPROFILE:home,GIT_CONFIG_NOSYSTEM:"1",
-    GIT_CONFIG_GLOBAL:process.platform === "win32" ? "NUL" : "/dev/null"});
+  const gitConfig = join(home,".gitconfig");
+  writeFileSync(gitConfig,"");
+  Object.assign(baseEnv,{HOME:home,USERPROFILE:home,GIT_CONFIG_NOSYSTEM:"1",GIT_CONFIG_GLOBAL:gitConfig});
   const git = (...args) => execFileSync("git",["-c","user.name=Fixture","-c","user.email=fixture@example.invalid",
     "-c","commit.gpgSign=false","-c","core.autocrlf=false",...args],{cwd:repo,env:baseEnv,stdio:"pipe"});
   git("init","--quiet","--template=");
@@ -25,7 +27,7 @@ try {
   writeFileSync(join(repo,"discount.js"),source.replace(">= 100","> 100"));
   git("commit","-qam","change discount calculation");
   const env = {...baseEnv};
-  const key = engine === "claude" ? "ANTHROPIC_API_KEY" : engine === "pi" || engine === "openclaw" ? "OPENAI_API_KEY" : "CODEX_API_KEY";
+  const key = {codex:"CODEX_API_KEY",claude:"ANTHROPIC_API_KEY",pi:"OPENAI_API_KEY",openclaw:"OPENAI_API_KEY",amp:"AMP_API_KEY"}[engine];
   env[key] = process.env[key] || (engine === "codex" ? process.env.OPENAI_API_KEY : "");
   assert.ok(env[key],"selected engine needs an explicit API identity for this hosted fixture");
   const report = join(root,"report.json"), status = join(root,"status.json");

@@ -68,7 +68,7 @@ Pi reads the selected external profile, receives the prompt on stdin and runs wi
 
 ## Run an Amp review on Linux or macOS
 
-Use `--engine amp` with a trusted Amp CLI and an explicit `AMP_API_KEY`. Select a provider-qualified model with `--model` and an effort with `--thinking`. Use `--amp-bin` to select a specific installation. Before sending the change, Auto Review checks the CLI options, verifies that the private runtime rejects an MCP probe, and checks that only its generated review plugin is active. Native Windows requires running this route in WSL. Hosted Amp inference still requires qualification.
+Use `--engine amp` with a trusted Amp CLI and an explicit `AMP_API_KEY`. Select a provider-qualified model with `--model` and an effort with `--thinking`. Use `--amp-bin` to select a specific installation. Before sending the change, Auto Review checks the CLI options, verifies that the private runtime rejects an MCP probe, and checks that only its generated review plugin is active. Native Windows requires running this route in WSL. To qualify an enrolled account, run `node scripts/check-hosted-review.mjs <autoreview> amp <amp-cli> <provider/model>` with its `AMP_API_KEY`. The fixture expects a finding at line 3 of a synthetic commit. Hosted Amp inference still requires qualification.
 
 ## Run a direct OpenClaw review
 
