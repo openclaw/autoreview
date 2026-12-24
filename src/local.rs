@@ -126,11 +126,24 @@ fn removed_lines(patch: &str, source: &Version) -> io::Result<BTreeMap<u64, Stri
 }
 
 struct Change {
+    binary_deletion: bool,
     old_mode: String,
     new_mode: String,
     before: String,
     after: String,
     patch: String,
+}
+
+impl Change {
+    fn deletion_identity(&self, spool: &mut crate::spool::Spool) -> io::Result<()> {
+        if self.binary_deletion {
+            spool.append(&format!(
+                "Deleted binary (mode {}, object {}). Review the removal using metadata only.\n",
+                self.old_mode, self.before
+            ))?;
+        }
+        Ok(())
+    }
 }
 
 fn changes(raw: &[u8], omitted: &mut BTreeSet<String>) -> io::Result<BTreeMap<String, Change>> {
@@ -173,8 +186,9 @@ fn changes(raw: &[u8], omitted: &mut BTreeSet<String>) -> io::Result<BTreeMap<St
         queue.push((
             path,
             sensitive,
-            *kind == "T",
+            *kind,
             Change {
+                binary_deletion: false,
                 old_mode: old.to_string(),
                 new_mode: new.to_string(),
                 before: before.to_string(),
@@ -184,19 +198,25 @@ fn changes(raw: &[u8], omitted: &mut BTreeSet<String>) -> io::Result<BTreeMap<St
         ));
     }
     let mut offset = 0;
-    for (path, sensitive, type_change, mut change) in queue {
+    for (path, sensitive, kind, mut change) in queue {
         let stats: Vec<_> = fields.next().ok_or_else(bad)?.splitn(3, '\t').collect();
+        let deletion = kind == "D"
+            && change.new_mode == "000000"
+            && change.old_mode != "000000"
+            && change.before.len() == change.after.len()
+            && change.before.bytes().any(|b| b != b'0')
+            && change.after.bytes().all(|b| b == b'0');
         if stats.len() != 3
             || stats[2] != path
             || !(stats[..2].iter().all(|n| n.parse::<u64>().is_ok())
-                || sensitive && change.new_mode == "000000" && stats[..2] == ["-", "-"])
+                || deletion && stats[..2] == ["-", "-"])
         {
             return Err(bad());
         }
         let start = offset;
         // Raw -z and numstat bind the name and order. A type change emits a
         // deletion and addition. Git prefixes hunk content, keeping headers distinct.
-        for _ in 0..if type_change { 2 } else { 1 } {
+        for _ in 0..if kind == "T" { 2 } else { 1 } {
             let rest = &patch[offset..];
             if !rest.starts_with("diff --git ") {
                 return Err(bad());
@@ -207,6 +227,17 @@ fn changes(raw: &[u8], omitted: &mut BTreeSet<String>) -> io::Result<BTreeMap<St
             omitted.insert(path.to_owned());
         } else {
             change.patch = patch[start..offset].to_owned();
+            change.binary_deletion = deletion && stats[..2] == ["-", "-"];
+            if change.binary_deletion
+                && change
+                    .patch
+                    .lines()
+                    .any(|row| row.starts_with("@@ ") || row == "GIT binary patch")
+            {
+                return Err(io::Error::other(
+                    "binary deletion must contain only Git metadata",
+                ));
+            }
             if result.insert(path.to_owned(), change).is_some() {
                 return Err(bad());
             }
@@ -501,6 +532,7 @@ pub fn capture(
         if let Some(c) = a {
             span.section(evidence.len(), "staged diff", true);
             evidence.append("\n# Staged Diff\n")?;
+            c.deletion_identity(&mut evidence)?;
             evidence.append(&c.patch)?;
         }
         let untracked_section;
@@ -538,15 +570,28 @@ pub fn capture(
                 !new,
             );
             evidence.append("\n# Unstaged Diff\n")?;
+            if let Some(change) = b {
+                change.deletion_identity(&mut evidence)?;
+            }
             evidence.append(patch)?;
         }
         if let (Some(c), Some(patch)) = (a, working_patch) {
-            let before = Version::blob(
-                repo,
-                &c.old_mode,
-                &c.before,
-                limit.saturating_sub(evidence.len()),
-            )?;
+            // Re-adding text after a staged binary removal still establishes
+            // distinct index and working identities. The removed binary has
+            // no textual lines that a reviewer can cite or reproduce.
+            let before = if c.binary_deletion {
+                Version {
+                    id: format!("git:{}:{}", c.before, c.old_mode),
+                    body: None,
+                }
+            } else {
+                Version::blob(
+                    repo,
+                    &c.old_mode,
+                    &c.before,
+                    limit.saturating_sub(evidence.len()),
+                )?
+            };
             let index = Version::blob(
                 repo,
                 &c.new_mode,

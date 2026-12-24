@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Local reviews now accept staged and unstaged binary deletions. A text replacement after staging the removal retains its independent source identity.
+
 * Branch reviews accept v1 allocation manifests. Each assignment binds its original Git hunks and selected committed context. Reports preserve per-assignment coverage, prompt identity and completion.
 
 * Codex branch reviews attach the committed PNG, JPEG and WebP versions on every pass. Add `--review-deleted-images` to include former pixels.
