@@ -16,7 +16,25 @@ brew tap-new openclaw/tap
 tap="$(brew --repository openclaw/tap)"
 formula="$tap/Formula/autoreview.rb"
 hold="$(mktemp -d)"
-trap 'rm -r -- "$hold"' EXIT
+core=""
+restore() {
+  if [[ -n "$core" ]]; then
+    if [[ -L "$core" && "$(readlink "$core")" == "$snapshot" ]]; then rm -- "$core"; fi
+    if [[ -e "$hold/core" || -L "$hold/core" ]]; then mv -- "$hold/core" "$core"; fi
+  fi
+  rm -r -- "$hold"
+}
+trap restore EXIT
+if [[ "$platform" == darwin-x64 ]]; then
+  test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+  snapshot="$(cd target/qualification-homebrew-core && pwd)"
+  test "$(git -C "$snapshot" rev-parse HEAD)" = 8a3038aacf8a4c991ec519f3f0f520ba17c56585
+  core="$(brew --repository homebrew/core)"
+  mkdir -p "$(dirname "$core")"
+  if [[ -e "$core" || -L "$core" ]]; then mv -- "$core" "$hold/core"; fi
+  ln -s "$snapshot" "$core"
+  export HOMEBREW_NO_INSTALL_FROM_API=1
+fi
 mkdir -p "$tap/Formula"
 curl --fail --silent --show-error --location \
   https://raw.githubusercontent.com/openclaw/homebrew-tap/e3517f5ce520495d75e4fac7d9d9aa3becfcf10c/Formula/autoreview.rb \
