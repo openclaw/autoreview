@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Branch reviews compare compressed SQL and JSON from the frozen Git range. Each review fragment binds both archive sides and attributes findings to decoded lines.
+
 * Native Codex uses the v0.12 model access fallback and service-tier controls, revalidates the candidate before retrying, stops on sustained authentication failure, and retains billed usage when the terminal stream is invalid.
 
 * Clean branch reviews export the OpenClaw v1 preflight block with the frozen range, executable identity and finding counts. Windows human reports use platform text line endings.

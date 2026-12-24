@@ -44,16 +44,17 @@ fn pass_header(index: usize, total: usize) -> String {
     }
 }
 
+#[derive(Clone)]
 pub struct FileSpan {
     pub path: String,
-    pub mixed_context: Option<usize>,
+    pub repeated_suffix: Option<usize>,
     sections: Vec<(usize, &'static str, bool)>,
 }
 impl FileSpan {
     pub fn new(path: &str, start: usize) -> Self {
         Self {
             path: path.into(),
-            mixed_context: None,
+            repeated_suffix: None,
             sections: vec![(start, "file metadata", false)],
         }
     }
@@ -64,6 +65,16 @@ impl FileSpan {
 
     pub fn start(&self) -> usize {
         self.sections[0].0
+    }
+
+    pub fn relocated(&self, offset: usize) -> Self {
+        let base = self.start();
+        let mut next = self.clone();
+        for (pos, _, _) in &mut next.sections {
+            *pos = offset + (*pos - base);
+        }
+        next.repeated_suffix = self.repeated_suffix.map(|pos| offset + (pos - base));
+        next
     }
 }
 
@@ -176,7 +187,7 @@ impl Builder<'_> {
         file_end: usize,
         record: Option<&String>,
     ) -> io::Result<()> {
-        let end = file.mixed_context.unwrap_or(file_end);
+        let end = file.repeated_suffix.unwrap_or(file_end);
         let suffix = end..file_end;
         for (i, &(start, source, diff)) in file.sections.iter().enumerate() {
             let end = file.sections.get(i + 1).map_or(end, |s| s.0).min(end);
@@ -459,13 +470,13 @@ mod tests {
     }
 
     #[test]
-    fn mixed_context_repeats_only_on_owning_fragments_and_must_fit() {
+    fn repeated_suffix_repeats_only_on_owning_fragments_and_must_fit() {
         let change = format!("{}\n{}\n", "-old\n".repeat(70), "+new\n".repeat(70));
         let context = "record_id=example\nindex source_id=original\nworking_tree source_id=fixed\n";
         let make = || {
             let mut file = FileSpan::new("mixed.js", 0);
             file.section(0, "staged diff", true);
-            file.mixed_context = Some(change.len());
+            file.repeated_suffix = Some(change.len());
             let mut c = candidate(format!("{change}{context}"), file);
             let version = || Version {
                 id: "test".into(),

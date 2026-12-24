@@ -577,7 +577,7 @@ pub fn run(args: &[String], signal: &AtomicUsize, output: &mut dyn io::Write) ->
         "branch" => {
             let head = repo.pin("HEAD")?;
             let parent = repo.merge_base(&head, base_pin.as_deref().unwrap())?;
-            repo.range(head, Some(parent), CAPTURE_LIMIT)?
+            repo.range(head, Some(parent), CAPTURE_LIMIT, Some(signal))?
         }
         _ => crate::local::capture(
             &repo,

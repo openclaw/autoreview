@@ -11,7 +11,11 @@ pub struct BlobIdentity {
     pub sha256: String,
 }
 
-fn verify_blob<D: Digest>(reader: impl Read, size: u64, oid: &str) -> io::Result<String> {
+pub(crate) fn verify_blob<D: Digest>(
+    reader: impl Read,
+    size: u64,
+    oid: &str,
+) -> io::Result<String> {
     let mut digest = D::new();
     digest.update(format!("blob {size}\0").as_bytes());
     // The manifest consumes only identity. Hash the same bytes for both

@@ -897,6 +897,7 @@ pub fn discovered_base(
 
 enum Output<'a> {
     Plain,
+    GitFile(&'a mut File, u64, bool),
     #[cfg(unix)]
     Diagnostic,
     EngineStream(&'static str),
@@ -907,6 +908,31 @@ enum Output<'a> {
     },
     Codex(&'a mut Option<Value>, &'a str),
     Config(&'a str),
+}
+
+pub(crate) fn capture_git_file(
+    cmd: Command,
+    file: &mut File,
+    limit: u64,
+    diff: bool,
+    runtime: &Path,
+    timeout: Duration,
+    signal: &AtomicUsize,
+) -> io::Result<()> {
+    supervise(
+        cmd,
+        runtime,
+        timeout,
+        signal,
+        Output::GitFile(file, limit, diff),
+    )
+    .map(|_| ())
+    .map_err(|f| {
+        io::Error::other(format!(
+            "compressed projection Git operation failed ({})",
+            f.reason
+        ))
+    })
 }
 
 #[derive(Default)]
@@ -968,9 +994,10 @@ fn supervise(
         .then(|| tempfile::NamedTempFile::new_in(runtime))
         .transpose()
         .map_err(problem)?;
-    let mut output = match &stream {
-        Some(f) => f.reopen().map_err(problem)?,
-        None => tempfile::tempfile_in(runtime).map_err(problem)?,
+    let (mut output, output_limit) = match (&mode, &stream) {
+        (Output::GitFile(file, limit, _), _) => (file.try_clone().map_err(problem)?, *limit),
+        (_, Some(f)) => (f.reopen().map_err(problem)?, 8_000_000),
+        _ => (tempfile::tempfile_in(runtime).map_err(problem)?, 8_000_000),
     };
     let mut stdout_cursor = LogCursor::default();
     let mut stderr_cursor = LogCursor::default();
@@ -1024,7 +1051,7 @@ fn supervise(
             }
         }
         match output.metadata() {
-            Ok(m) if m.len() > 8_000_000 => break Err(Failure::new("invalid_report")),
+            Ok(m) if m.len() > output_limit => break Err(Failure::new("invalid_report")),
             Ok(m) if stream.is_some() => {
                 let reader = stream.as_mut().unwrap().as_file_mut();
                 match stdout_cursor.visit(reader, m.len(), |row| {
@@ -1098,7 +1125,9 @@ fn supervise(
                 .ok_or_else(|| Failure::new("process_wait"))?;
             return Ok(());
         }
-        if status.success() {
+        if status.success()
+            || matches!(mode, Output::GitFile(_, _, true)) && status.code() == Some(1)
+        {
             Ok(())
         } else {
             eprintln!("reviewer process exited with {status}");
@@ -1120,6 +1149,14 @@ fn supervise(
             })
         }
     });
+    if let Output::GitFile(file, _, _) = mode {
+        outcome?;
+        if file.metadata().map_err(problem)?.len() > output_limit {
+            return Err(Failure::new("capture_limit"));
+        }
+        file.rewind().map_err(problem)?;
+        return Ok(Vec::new());
+    }
     let mut bytes = Vec::new();
     let read = output
         .rewind()

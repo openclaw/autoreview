@@ -545,7 +545,7 @@ pub fn capture(
             }
             hash.update(b"]");
             let id = hex::encode(hash.finalize());
-            span.mixed_context = Some(evidence.len());
+            span.repeated_suffix = Some(evidence.len());
             evidence.append(&format!(
                 "\nMixed source {} record_id={id}\n",
                 ascii_json(path)

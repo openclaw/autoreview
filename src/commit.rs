@@ -5,9 +5,11 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::spool::{Spool, TextKind, read_range};
+use crate::spool::{Spool, TextKind};
 use sha1::{Digest, Sha1};
 use sha2::Sha256;
+#[path = "compressed.rs"]
+mod compressed;
 
 pub struct Repository {
     pub root: PathBuf,
@@ -40,10 +42,22 @@ impl Candidate {
             let range = capture.start()..end;
             let mut next = crate::plan::FileSpan::new(&capture.path, frozen.len());
             // Multi-pass framing also consumes prompt bytes.
-            if range.len() <= capacity.saturating_sub(crate::plan::PASS_HEADER_BYTES) {
-                let mut bytes = Vec::with_capacity(range.len());
-                read_range(&mut original, range, &mut bytes)?;
-                frozen.append(std::str::from_utf8(&bytes).map_err(io::Error::other)?)?;
+            if capture.repeated_suffix.is_some()
+                || range.len() <= capacity.saturating_sub(crate::plan::PASS_HEADER_BYTES)
+            {
+                // A decoded projection must remain bound to its archive. Asking
+                // Git for a second, raw-text diff here would expose gzip bytes.
+                use std::io::{Seek, SeekFrom};
+                next = capture.relocated(frozen.len());
+                original.seek(SeekFrom::Start(range.start as u64))?;
+                if frozen.append_text(
+                    TextKind::Evidence,
+                    (&mut original).take(range.len() as u64),
+                    |_| {},
+                )? != range.len()
+                {
+                    return Err(io::Error::other("frozen change was truncated"));
+                }
             } else {
                 let mut args = vec![
                     "diff-tree",
@@ -592,7 +606,7 @@ impl Repository {
             }
             parent = Some(p.to_owned());
         }
-        self.range(commit, parent, limit)
+        self.range(commit, parent, limit, None)
     }
 
     pub fn merge_base(&self, head: &str, base: &str) -> io::Result<String> {
@@ -611,6 +625,7 @@ impl Repository {
         commit: String,
         parent: Option<String>,
         limit: usize,
+        branch_signal: Option<&std::sync::atomic::AtomicUsize>,
     ) -> io::Result<Candidate> {
         let mut args = vec![
             "diff-tree",
@@ -633,6 +648,8 @@ impl Repository {
         }
         args.push(&commit);
         let raw = self.read(&args, limit)?;
+        let mut projection = compressed::Budget::default();
+        let mut binary_paths = None;
         let records = if raw.is_empty() {
             &[][..]
         } else {
@@ -670,7 +687,8 @@ impl Repository {
                     "native commit review supports regular text files only",
                 ));
             }
-            if !admitted_path(path) {
+            let archive_kind = branch_signal.and_then(|_| compressed::kind(path));
+            if !(admitted_path(path) || archive_kind.is_some() && safe_path(path)) {
                 return Err(io::Error::other(
                     "candidate includes a path outside native text admission",
                 ));
@@ -678,7 +696,43 @@ impl Repository {
             if !paths.insert(path.to_owned()) {
                 return Err(io::Error::other("duplicate change path"));
             }
-            let span = crate::plan::FileSpan::new(path, evidence.len());
+            let mut span = crate::plan::FileSpan::new(path, evidence.len());
+            if let (Some(label), Some(signal)) = (archive_kind, branch_signal) {
+                if before == after && old != new {
+                    evidence.append(&format!(
+                        "Mode of {} changed from {old} to {new}; unchanged blob {before}.\n",
+                        serde_json::to_string(path)?
+                    ))?;
+                    files.push(span);
+                    continue;
+                }
+                if binary_paths.is_none() {
+                    let mut stat = args.clone();
+                    stat.splice(1..1, ["--no-textconv", "--no-ext-diff"]);
+                    let flag = stat.iter_mut().find(|v| **v == "--raw").unwrap();
+                    *flag = "--numstat";
+                    binary_paths = Some(compressed::binary_paths(&self.read(&stat, limit)?)?);
+                }
+                if binary_paths.as_ref().unwrap().contains(path) {
+                    if *kind == "D" {
+                        evidence.append(&format!(
+                            "Deleted binary archive {} ({before}, mode {old}).\n",
+                            serde_json::to_string(path)?
+                        ))?;
+                    } else {
+                        projection.append(
+                            self,
+                            signal,
+                            label,
+                            &mut span,
+                            &mut evidence,
+                            [(*old, *before), (*new, *after)],
+                        )?;
+                    }
+                    files.push(span);
+                    continue;
+                }
+            }
             evidence.append(&format!(
                 "\nfile {} mode {old} -> {new}\n",
                 serde_json::to_string(path)?
@@ -814,7 +868,11 @@ pub(crate) fn admitted_path(path: &str) -> bool {
             | "html"
             | "md"
             | "txt"
-    ) && path.split('/').all(|p| {
+    ) && safe_path(path)
+}
+
+fn safe_path(path: &str) -> bool {
+    path.split('/').all(|p| {
         !p.is_empty()
             && !p.starts_with('.')
             && p.bytes()

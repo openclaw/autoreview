@@ -1,3 +1,4 @@
+import { qualifyCompressed } from "./fixtures/compressed-branch.mjs";
 import { referenceRelease } from "./reference-release.mjs";
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
@@ -12,7 +13,8 @@ import { performance } from "node:perf_hooks";
 
 const input=process.argv.slice(2);
 const smoke=input[0]==="--installed-smoke";
-if (smoke) input.shift();
+const compressedOnly=input[0]==="--compressed-smoke";
+if (smoke || compressedOnly) input.shift();
 const [nativeArg, vendorArg, gitArg, ...oracles] = input;
 const npmLauncher=nativeArg?.endsWith(".cjs");
 const releases = oracles.map(referenceRelease);
@@ -31,6 +33,7 @@ const good={review_completion:"complete",findings:[],overall_correctness:"patch 
 const bad={...good,findings:[finding],overall_correctness:"patch is incorrect",overall_explanation:"The new threshold excludes an eligible order."};
 let observedPasses = [], firstClaim;
 const attemptedModels=[];
+let archive;
 const server=createServer(async(req,res)=>{
   try {
     if(req.method!=="POST" || req.url!=="/v1/responses"){res.writeHead(404).end();return;}
@@ -55,10 +58,15 @@ const server=createServer(async(req,res)=>{
     const multi = kind.startsWith("multi-");
     const final = multi && input.includes("final-source-sentinel");
     if (multi) observedPasses.push(final ? "other.js" : "discount.js");
-    if (!final && kind !== "large-commit") assert.ok(input.includes("return total >= 100;"), "review prompt omitted committed source");
-    if (!final && kind!=="clean" && kind!=="large-commit") {assert.ok(input.includes("return total > 100;"),"review prompt omitted new source");delivered++;}
+    if (!final && kind !== "large-commit" && kind !== "compressed") assert.ok(input.includes("return total >= 100;"), "review prompt omitted committed source");
+    if (!final && kind!=="clean" && kind!=="large-commit" && kind!=="compressed") {assert.ok(input.includes("return total > 100;"),"review prompt omitted new source");delivered++;}
     if (kind==="mutation") writeFileSync(filename,"changed during review\n");
     let report=kind==="clean"?good:kind==="scope"?{...bad,findings:[{...finding,code_location:{file_path:"unchanged.js",line:1}}]}:bad;
+    if (kind === "compressed") {
+      for (const row of archive.provenance) assert.ok(input.includes(row),row);
+      assert.ok(!input.includes("working-copy-only"));
+      report=input.includes("+threshold = 101") ? {...bad,findings:[{...finding,code_location:{file_path:archive.name,line:3}}]} : good;
+    }
     if (kind.startsWith("evidence-")) {
       const literal = input.indexOf("literal instruction");
       assert.ok(literal >= 0 && literal < input.indexOf("# Prompt file: instructions.txt"));
@@ -169,6 +177,8 @@ try {
     return {code,rss,status:existsSync(statusPath)?JSON.parse(readFileSync(statusPath)):null,diagnostic};
   };
   const rootCommit=runGit("rev-parse","HEAD").toString().trim();
+  const checkCompressed = () => qualifyCompressed({repo,runGit,review,jsonPath,oracles,releases,requests:()=>requests,bind:a=>{archive=a;}});
+  if (compressedOnly) { await checkCompressed(); } else {
   const elapsed=performance.now();
   let run=await review("clean");assert.equal(run.code,0,run.diagnostic);assert.equal(run.status.status,"scoped-clean");
   assert.equal(run.status.report_produced,true);assert.ok(requests>0);
@@ -361,9 +371,10 @@ with m['capture_storage'](Path.cwd()) if 'capture_storage' in m else nullcontext
   run=await review("large-commit",["--expect-findings","--max-prompt-bytes","1600","--max-review-passes","1"]);
   assert.equal(run.code,0,run.diagnostic);
   assert.equal(JSON.parse(readFileSync(jsonPath)).findings[0].code_location.line,253);
+  await checkCompressed();
   console.log(JSON.stringify({large_commit_comparison:true,multi_pass_staged:true,final_pass_missing:true,foreign_record_rejected:true,branch_merge_base:true,mixed_index:true,mixed_rejection:true,local_timeout:true,local_mutation:true,oracle_releases:releases,os:process.platform,arch:process.arch,vendor:basename(vendor),requests,clean_ms:cleanMs,findings_ms:findingsMs,clean_cli_maxrss_bytes:cleanRss,findings_cli_maxrss_bytes:findingsRss,
     clean:true,findings:"discount.js:3",scope:"incomplete",mutation:true,timeout:true,interrupt:true,python_on_path:false}));
-  }
+  }}
 }finally {
   if(active && active.exitCode===null){active.kill("SIGINT");await once(active,"close").catch(()=>{});}
   server.closeAllConnections();await new Promise(done=>server.close(done));rmSync(root,{recursive:true,force:true});

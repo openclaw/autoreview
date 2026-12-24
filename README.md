@@ -44,6 +44,8 @@ Use `--output ../review.txt` to archive the human-readable verdict printed to st
 
 For an advisory on a clean committed branch, add `--preflight-output ../preflight.md --preflight-repo OWNER/REPO`. The block records the reviewed merge base and head, the executable identity, completion and finding counts. A dirty branch clears the stale advisory and refuses export.
 
+Branch reviews can compare committed `.sql.gz` and `.json.gz` archives. Each side must contain one gzip member that decodes to UTF-8 text. Findings refer to the archive path and the line in the decoded text. Each affected pass carries the before and after Git object IDs, byte counts and content digests. Modified working-copy archives stay outside the branch comparison.
+
 ## Run Pi or Claude Code
 
 Use `--engine pi` with Pi 0.79.0 or newer, or `--engine claude` with Claude Code 2.1.169 or newer. Claude Fable requires 2.1.170. Select the binary with `--pi-bin` or `--claude-bin`. Both use the same native commit, branch and local capture and report paths as Codex.
