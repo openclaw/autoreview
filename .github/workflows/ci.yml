@@ -110,13 +110,21 @@ jobs:
         if: runner.os == 'Windows'
         run: node scripts/check-amp-contract.mjs target/release/autoreview.exe
       # Intel's rolling core catalog triggers source upgrades of legacy
-      # prerequisites. Qualify the actual predecessor against a bottled snapshot.
+      # prerequisites. The archived formula DSL must match its Brew runtime.
+      - name: Check out the Intel Homebrew runtime
+        if: matrix.os == 'macos-15-intel'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Homebrew/brew
+          ref: 92b5c0c1991e12f761bf6d65b696b7c21ea91890
+          path: target/qualification-homebrew
+          persist-credentials: false
       - name: Check out legacy Intel Homebrew dependencies
         if: matrix.os == 'macos-15-intel'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: Homebrew/homebrew-core
-          ref: 8a3038aacf8a4c991ec519f3f0f520ba17c56585
+          ref: 2881ed801408e20236ebd2d883ac7eaca3769485
           path: target/qualification-homebrew-core
           persist-credentials: false
       - name: Exercise published OpenClaw and Codex CLIs with loopback providers

@@ -11,30 +11,44 @@ sum="$(shasum -a 256 "$archive" | cut -d' ' -f1)"
 version="$("$artifacts/autoreview" --build-info | node -e 'process.stdout.write(JSON.parse(require("node:fs").readFileSync(0, "utf8")).version)')"
 platform="darwin-$(node -p process.arch)"
 export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1
-test ! -e "$(brew --repository openclaw/tap)"
-brew tap-new openclaw/tap
-tap="$(brew --repository openclaw/tap)"
-formula="$tap/Formula/autoreview.rb"
 hold="$(mktemp -d)"
-core=""
+launcher=""
 restore() {
-  if [[ -n "$core" ]]; then
-    if [[ -L "$core" && "$(readlink "$core")" == "$snapshot" ]]; then rm -- "$core"; fi
-    if [[ -e "$hold/core" || -L "$hold/core" ]]; then mv -- "$hold/core" "$core"; fi
+  if [[ -n "$launcher" && -L "$hold/runner-brew" ]]; then
+    if [[ -L "$launcher" && "$(readlink "$launcher")" == "$driver/bin/brew" ]]; then rm -- "$launcher"; fi
+    if [[ -e "$launcher" || -L "$launcher" ]]; then
+      echo "Intel qualification launcher changed unexpectedly" >&2
+      return 1
+    fi
+    mv -- "$hold/runner-brew" "$launcher"
   fi
   rm -r -- "$hold"
 }
 trap restore EXIT
 if [[ "$platform" == darwin-x64 ]]; then
   test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+  driver="$(cd target/qualification-homebrew && pwd)"
   snapshot="$(cd target/qualification-homebrew-core && pwd)"
-  test "$(git -C "$snapshot" rev-parse HEAD)" = 8a3038aacf8a4c991ec519f3f0f520ba17c56585
-  core="$(brew --repository homebrew/core)"
+  test "$(git -C "$driver" rev-parse HEAD)" = 92b5c0c1991e12f761bf6d65b696b7c21ea91890
+  test "$(git -C "$snapshot" rev-parse HEAD)" = 2881ed801408e20236ebd2d883ac7eaca3769485
+  launcher="$(command -v brew)"
+  test "$launcher" = /usr/local/bin/brew
+  test -L "$launcher"
+  mv -- "$launcher" "$hold/runner-brew"
+  ln -s "$driver/bin/brew" "$launcher"
+  test "$(brew --prefix)" = /usr/local
+  test "$(cd "$(brew --repository)" && pwd -P)" = "$(cd "$driver" && pwd -P)"
+  core="$driver/Library/Taps/homebrew/homebrew-core"
   mkdir -p "$(dirname "$core")"
-  if [[ -e "$core" || -L "$core" ]]; then mv -- "$core" "$hold/core"; fi
+  test ! -e "$core"
+  test ! -L "$core"
   ln -s "$snapshot" "$core"
   export HOMEBREW_NO_INSTALL_FROM_API=1
 fi
+test ! -e "$(brew --repository openclaw/tap)"
+brew tap-new openclaw/tap
+tap="$(brew --repository openclaw/tap)"
+formula="$tap/Formula/autoreview.rb"
 mkdir -p "$tap/Formula"
 curl --fail --silent --show-error --location \
   https://raw.githubusercontent.com/openclaw/homebrew-tap/e3517f5ce520495d75e4fac7d9d9aa3becfcf10c/Formula/autoreview.rb \
