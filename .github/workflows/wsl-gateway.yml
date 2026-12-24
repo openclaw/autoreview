@@ -25,8 +25,17 @@ jobs:
         with:
           repository: openclaw/openclaw
           ref: 1353680d7a6bea6f5aa40b98a9c4dcd5da9e98de
-          sparse-checkout: extensions/autoreview
+          sparse-checkout: |
+            extensions/autoreview
+            src/agents/sandbox
           path: plugin-source
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: openclaw/agent-skills
+          ref: f81a09ec6fc064dbdd8e3fd0da4f95efd0578857
+          sparse-checkout: skills/autoreview
+          path: legacy-source
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -49,6 +58,8 @@ jobs:
           [[ ${#archive[@]} == 1 && -f "${archive[0]}" ]]
           gh attestation verify "${archive[0]}" --repo "$GITHUB_REPOSITORY" \
             --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/ci.yml" --source-digest "$revision"
+          # Preserve the released helper's POSIX modes and LF shebang across NTFS.
+          git -C legacy-source archive --format=tar -o ../qualified/legacy-skill.tar HEAD skills/autoreview
           echo "QUALIFIED_REVISION=$revision" >> "$GITHUB_ENV"
       - name: Exercise the installed Gateway in disposable WSL2
         shell: pwsh
