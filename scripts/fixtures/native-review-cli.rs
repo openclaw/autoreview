@@ -232,11 +232,22 @@ fn main() {
     let mut cmd = vendor_command();
     cmd.args(["-c", &format!("openai_base_url=\"{}\"", env!("TEST_URL"))]);
     cmd.args(args);
+    if behavior == "stream" {
+        eprintln!("synthetic diagnostic canary: fixture-private-trace");
+        run(&mut cmd);
+    }
     let observed = cmd.stdin(std::process::Stdio::inherit()).output().unwrap();
     if behavior == "malformed-billed" {
         println!("invalid JSON before the CLI's billed completion");
     }
-    std::io::stdout().write_all(&observed.stdout).unwrap();
+    if behavior == "access-retry" && !observed.status.success() {
+        // Deliver the actual denied attempt's diagnostics only on stderr.
+        // The successful fallback has stdout, so its stage is distinguishable.
+        std::io::stderr().write_all(&observed.stdout).unwrap();
+        std::io::stderr().write_all(&observed.stderr).unwrap();
+    } else {
+        std::io::stdout().write_all(&observed.stdout).unwrap();
+    }
     let mut diagnostics = fs::File::create(env!("TEST_DIAG")).unwrap();
     diagnostics.write_all(&observed.stdout).unwrap();
     diagnostics.write_all(&observed.stderr).unwrap();

@@ -181,7 +181,7 @@ impl Redactor {
     }
 }
 
-fn escaped(text: &str, limit: usize, multiline: bool) -> String {
+pub(crate) fn escaped(text: &str, limit: usize, multiline: bool) -> String {
     use std::fmt::Write;
     let mut out = String::new();
     for c in text.chars() {

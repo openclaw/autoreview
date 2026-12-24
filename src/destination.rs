@@ -3,6 +3,54 @@ use std::io::{self, Seek, Write};
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 
+pub fn check_stage<'a>(
+    repo: &crate::commit::Repository,
+    raw: &Path,
+    preflight: Option<&'a Path>,
+    others: impl Iterator<Item = &'a PathBuf>,
+) -> io::Result<()> {
+    fn resolved(path: &Path) -> io::Result<PathBuf> {
+        let path = std::path::absolute(path)?;
+        let existing = path
+            .ancestors()
+            .find(|p| p.exists())
+            .ok_or_else(|| io::Error::other("unresolvable output destination"))?;
+        Ok(existing
+            .canonicalize()?
+            .join(path.strip_prefix(existing).unwrap()))
+    }
+    fn aliases(a: &Path, b: &Path) -> bool {
+        same_file::is_same_file(a, b).unwrap_or(false)
+            || caseless::canonical_caseless_match_str(&a.to_string_lossy(), &b.to_string_lossy())
+    }
+    let stage = resolved(raw)?;
+    repo.require_external(&stage)?;
+    if std::path::absolute(raw)?
+        .ancestors()
+        .any(|p| same_file::is_same_file(p, &repo.root).unwrap_or(false))
+    {
+        return Err(io::Error::other(
+            "--engine-stage-dir must be outside the reviewed repository",
+        ));
+    }
+    let reserved = [
+        stage.join("engine-stage.json"),
+        stage.join(".engine-stage.partial"),
+    ];
+    for path in others.map(PathBuf::as_path).chain(preflight) {
+        let dest = resolved(path)?;
+        if aliases(&stage, &dest)
+            || reserved.iter().any(|p| aliases(p, &dest))
+            || Some(path) == preflight && dest.ancestors().any(|p| aliases(p, &stage))
+        {
+            return Err(io::Error::other(
+                "review output conflicts with --engine-stage-dir",
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub struct Outputs {
     _locks: Vec<OutputLock>,
     pub preflight: Option<PathBuf>,

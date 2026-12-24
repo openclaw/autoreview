@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Codex displays streamed review progress and can export first-attempt local observations on private POSIX storage. Timeout, interruption and fallback retain distinct stage evidence.
+
 * Branch reviews accept `--escape-non-utf8` for legacy CSV and TSV. Review hunks distinguish invalid source bytes from literal backslashes and retain their committed line numbers.
 
 * Native Codex can use an external file login, preserve workspace-managed policy alongside an explicit API key, and retain refreshed credentials across isolated reviewer invocations.

@@ -66,6 +66,7 @@ impl Options {
                 fallback: String::new(),
                 codex_config: Vec::new(),
                 stream: false,
+                stage_dir: None,
                 claude_rules: vec![],
                 openclaw_config: None,
             },
@@ -128,6 +129,7 @@ impl Options {
                 "--openclaw-config" => opt.settings.openclaw_config = Some(nonblank()?.into()),
                 "--claude-allowed-tools" => rules = value()?.into(),
                 "--stream-engine-output" => opt.settings.stream = true,
+                "--engine-stage-dir" => opt.settings.stage_dir = Some(nonblank()?.into()),
                 "--no-tools" => tools = false,
                 "--no-web-search" => web = false,
                 "--engine-timeout-seconds" => timeout = Some(nonblank()?),
@@ -233,10 +235,18 @@ impl Options {
             return Err(io::Error::other("--no-tools is unsupported for Codex"));
         }
         if opt.settings.stream
-            && !matches!(selected, reviewer::Engine::Claude | reviewer::Engine::Amp)
+            && !matches!(
+                selected,
+                reviewer::Engine::Codex | reviewer::Engine::Claude | reviewer::Engine::Amp
+            )
         {
             return Err(io::Error::other(
-                "stream-engine-output requires native Claude or Amp",
+                "stream-engine-output requires native Codex, Claude or Amp",
+            ));
+        }
+        if selected == reviewer::Engine::OpenClaw && opt.settings.stage_dir.is_some() {
+            return Err(io::Error::other(
+                "--engine-stage-dir is unsupported for OpenClaw",
             ));
         }
         if selected == reviewer::Engine::Claude {
@@ -491,6 +501,18 @@ pub fn run(args: &[String], signal: &AtomicUsize, output: &mut dyn io::Write) ->
     let mut opt = Options::parse(args)?;
     let engine = opt.settings.engine;
     let repo = Repository::open(&env::current_dir()?)?;
+    if let Some(stage) = &opt.settings.stage_dir {
+        crate::destination::check_stage(
+            &repo,
+            stage,
+            opt.preflight.as_deref(),
+            opt.json
+                .iter()
+                .chain(opt.status.iter())
+                .chain(opt.human.iter())
+                .chain(opt.handoff.iter()),
+        )?;
+    }
     if let Some(raw) = &opt.handoff {
         let root = std::path::absolute(raw)?;
         repo.require_external(&root)?;

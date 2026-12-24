@@ -164,6 +164,7 @@ pub struct Settings {
     pub fallback: String,
     pub codex_config: Vec<String>,
     pub stream: bool,
+    pub stage_dir: Option<PathBuf>,
     pub claude_rules: Vec<String>,
     pub openclaw_config: Option<PathBuf>,
 }
@@ -176,11 +177,22 @@ pub struct Runner<'a> {
     settings: &'a Settings,
     profile: Option<PathBuf>,
     codex_login: Option<codex_login::FileLogin>,
+    first_stage: Option<Box<Value>>,
     openclaw: Option<crate::openclaw::Context>,
     openclaw_policy: Option<Value>,
     provider_keys: Vec<String>,
 }
 pub const SCHEMA: &str = include_str!("provider-schema.json");
+impl Drop for Runner<'_> {
+    fn drop(&mut self) {
+        // Publish the first attempt's frozen observations only after all
+        // attempts, output decisions and owned child cleanup have settled.
+        #[cfg(unix)]
+        if let (Some(dir), Some(stage)) = (&self.settings.stage_dir, &self.first_stage) {
+            let _ = crate::codex_stream::persist(dir, stage);
+        }
+    }
+}
 const PI_FLAGS: &[&str] = &[
     "--print",
     "--no-approve",
@@ -326,6 +338,7 @@ impl<'a> Runner<'a> {
             binary,
             path: repo.path.clone(),
             settings,
+            first_stage: None,
             profile,
             codex_login,
             provider_keys,
@@ -769,7 +782,7 @@ impl<'a> Runner<'a> {
     }
 
     pub fn run(
-        &self,
+        &mut self,
         prompt: &str,
         timeout: Duration,
         signal: &AtomicUsize,
@@ -836,13 +849,25 @@ impl<'a> Runner<'a> {
         .arg(&out)
         .arg("-")
         .stdin(stdin);
+        let mut display = self
+            .settings
+            .stream
+            .then(crate::codex_stream::Display::new)
+            .transpose()
+            .map_err(|_| Failure::new("runtime_error"))?;
         let events = supervise(
             cmd,
             self.runtime.path(),
             timeout,
             signal,
-            Output::Codex(observed_usage, model),
-        )?;
+            Output::Codex(observed_usage, model, display.as_mut()),
+        );
+        if let Some(display) = &display {
+            if self.settings.stage_dir.is_some() && self.first_stage.is_none() {
+                self.first_stage = Some(Box::new(display.finish(events.as_ref().err())));
+            }
+        }
+        let events = events?;
         let mut terminal = None;
         for line in events.split(|b| *b == b'\n').filter(|v| !v.is_empty()) {
             let event: Value =
@@ -943,7 +968,11 @@ enum Output<'a> {
         stream: bool,
         exit: &'a mut i32,
     },
-    Codex(&'a mut Option<Value>, &'a str),
+    Codex(
+        &'a mut Option<Value>,
+        &'a str,
+        Option<&'a mut crate::codex_stream::Display>,
+    ),
     Config(&'a str),
 }
 
@@ -982,9 +1011,10 @@ impl LogCursor {
         &mut self,
         reader: &mut File,
         end: u64,
-        mut stop: impl FnMut(&[u8]) -> bool,
+        eof: bool,
+        mut stop: impl FnMut(&[u8]) -> io::Result<bool>,
     ) -> io::Result<bool> {
-        if end <= self.offset {
+        if end <= self.offset && (!eof || self.partial.is_empty()) {
             return Ok(false);
         }
         let prior = self.partial.len();
@@ -993,17 +1023,44 @@ impl LogCursor {
             .read_to_end(&mut self.partial)? as u64;
         // Search only the appended bytes. A large partial JSON row may span
         // many polls and must not be parsed or rescanned on each write.
-        let Some(last) = self.partial[prior..].iter().rposition(|&b| b == b'\n') else {
+        let complete = if eof {
+            self.partial.len()
+        } else if let Some(last) = self.partial[prior..].iter().rposition(|&b| b == b'\n') {
+            prior + last + 1
+        } else {
             return Ok(false);
         };
-        let complete = prior + last + 1;
-        let stopped = self.partial[..complete]
-            .split(|&b| b == b'\n')
-            .filter(|s| !s.is_empty())
-            .any(&mut stop);
+        let mut stopped = false;
+        for row in self.partial[..complete].split_inclusive(|&b| b == b'\n') {
+            if stop(row.strip_suffix(b"\n").unwrap_or(row))? {
+                stopped = true;
+                break;
+            }
+        }
         self.partial.drain(..complete);
         Ok(stopped)
     }
+}
+
+fn codex_row(
+    mode: &mut Output<'_>,
+    auth: &mut crate::codex::AuthStop,
+    row: &[u8],
+    stderr: bool,
+) -> io::Result<bool> {
+    let Output::Codex(_, _, stream) = mode else {
+        unreachable!()
+    };
+    if let Some(stream) = stream {
+        stream.read(stderr);
+    }
+    let stopped = auth.observe(row, stderr, Instant::now());
+    if !stopped {
+        if let Some(stream) = stream {
+            stream.row(row, stderr)?;
+        }
+    }
+    Ok(stopped)
 }
 
 fn supervise(
@@ -1063,8 +1120,11 @@ fn supervise(
     wrapped.wrap(JobObject);
     let mut child = wrapped.spawn().map_err(problem)?;
     let mut mode = mode;
-    if let Output::Codex(out, _) = &mut mode {
+    if let Output::Codex(out, _, display) = &mut mode {
         **out = Some(usage(None, false));
+        if let Some(display) = display {
+            display.launched();
+        }
     }
     let start = Instant::now();
     let observed = loop {
@@ -1074,11 +1134,18 @@ fn supervise(
         if start.elapsed() >= timeout {
             break Err(Failure::new("timeout"));
         }
+        // Observe exit before reading the final captured bytes. A short-lived
+        // child can finish a last row between the preceding poll and its exit.
+        #[cfg(unix)]
+        let done = exited_without_reaping(child.id());
+        #[cfg(windows)]
+        let done = child.inner_mut().try_wait().map(|s| s.is_some());
+        let eof = matches!(done, Ok(true));
         if let Some(log) = &mut diagnostics {
             match log.as_file().metadata() {
                 Ok(m) if m.len() > 2_000_000 => break Err(Failure::new("invalid_report")),
-                Ok(m) => match stderr_cursor.visit(log.as_file_mut(), m.len(), |row| {
-                    auth_stop.observe(row, true, Instant::now())
+                Ok(m) => match stderr_cursor.visit(log.as_file_mut(), m.len(), eof, |row| {
+                    codex_row(&mut mode, &mut auth_stop, row, true)
                 }) {
                     Ok(true) => break Err(auth_failure()),
                     Ok(false) => (),
@@ -1091,9 +1158,9 @@ fn supervise(
             Ok(m) if m.len() > output_limit => break Err(Failure::new("invalid_report")),
             Ok(m) if stream.is_some() => {
                 let reader = stream.as_mut().unwrap().as_file_mut();
-                match stdout_cursor.visit(reader, m.len(), |row| {
+                match stdout_cursor.visit(reader, m.len(), eof, |row| {
                     if codex {
-                        return auth_stop.observe(row, false, Instant::now());
+                        return codex_row(&mut mode, &mut auth_stop, row, false);
                     }
                     if let (Some(engine), Ok(event)) =
                         (progress, serde_json::from_slice::<Value>(row))
@@ -1105,7 +1172,7 @@ fn supervise(
                             _ => (),
                         }
                     }
-                    false
+                    Ok(false)
                 }) {
                     Ok(true) => break Err(auth_failure()),
                     Ok(false) => (),
@@ -1115,10 +1182,6 @@ fn supervise(
             Err(e) => break Err(problem(e)),
             _ => (),
         }
-        #[cfg(unix)]
-        let done = exited_without_reaping(child.id());
-        #[cfg(windows)]
-        let done = child.inner_mut().try_wait().map(|s| s.is_some());
         match done {
             Ok(true) => break Ok(()),
             Ok(false) => thread::sleep(Duration::from_millis(20)),
@@ -1201,7 +1264,7 @@ fn supervise(
     // Usage can arrive after a malformed or failed row even on zero exit.
     // Record the last billable sample independently of report validation.
     if read.is_ok() && bytes.len() <= 8_000_000 {
-        if let Output::Codex(out, _) = &mut mode {
+        if let Output::Codex(out, _, _) = &mut mode {
             for line in bytes.split(|&b| b == b'\n').rev().filter(|l| !l.is_empty()) {
                 if let Ok(event) = serde_json::from_slice::<Value>(line) {
                     if event["type"] == "turn.completed" {
@@ -1227,7 +1290,7 @@ fn supervise(
                 return Ok(b"{}".to_vec());
             }
         }
-        if let Output::Codex(_, model) = mode {
+        if let Output::Codex(_, model, _) = mode {
             if failure.reason == "engine_error"
                 && failure.code.is_some()
                 && read.is_ok()

@@ -7,7 +7,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { basename, delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
@@ -19,7 +19,8 @@ const smoke=input[0]==="--installed-smoke";
 const compressedOnly=input[0]==="--compressed-smoke";
 const loginOnly=input[0]==="--login-smoke";
 const tabularOnly=input[0]==="--tabular-smoke";
-if (smoke || compressedOnly || loginOnly || tabularOnly) input.shift();
+const streamOnly=input[0]==="--stream-smoke";
+if (smoke || compressedOnly || loginOnly || tabularOnly || streamOnly) input.shift();
 const [nativeArg, vendorArg, gitArg, ...oracles] = input;
 const npmLauncher=nativeArg?.endsWith(".cjs");
 const releases = oracles.map(referenceRelease);
@@ -40,6 +41,7 @@ let observedPasses = [], firstClaim;
 const loginState={deny:false,refresh:0,policy:0};
 const attemptedModels=[];
 let archive;
+let stageRoot, streamTurnSeen = false;
 const server=createServer(async(req,res)=>{
   try {
     if (req.url==="/oauth/token" || req.url==="/backend-api/wham/config/bundle") {
@@ -59,9 +61,16 @@ const server=createServer(async(req,res)=>{
 
     requests++;
     const kind=readFileSync(behavior,"utf8");
+    if (kind==="stream") {
+      for(let i=0; i<200 && !streamTurnSeen; i++) await delay(25);
+      assert.ok(streamTurnSeen, "turn progress must reach the operator before the provider replies");
+    }
     if (kind.startsWith("access-")) {
       const chosen=request.model;
-      if(kind==="access-retry") assert.equal(request.service_tier,"flex",chosen);
+      if(kind==="access-retry") {
+        assert.equal(request.service_tier,"flex",chosen);
+        assert.equal(existsSync(join(stageRoot,"retry","engine-stage.json")),false,"first attempt was prematurely published");
+      }
       attemptedModels.push(chosen);
       if(chosen==="gpt-6.2-sol") {
         if(kind==="access-mutated") writeFileSync(filename,"changed between reviewer attempts\n");
@@ -173,6 +182,13 @@ try {
       {cwd:repo,env,stdio:["ignore","pipe","pipe"]});
     active=child;
     let diagnostic=""; for(const stream of [child.stdout,child.stderr]) stream.on("data",b=>{diagnostic=(diagnostic+b).slice(-3000);});
+    if (kind==="stream") {
+      let progress="";
+      child.stdout.on("data",b=>{
+        progress=(progress+b).slice(-1500);
+        streamTurnSeen ||= progress.includes("codex turn started");
+      });
+    }
     const ended=once(child,"close");
     if(interrupt && !win) {
       for(let i=0; i<400 && !existsSync(ready) && child.exitCode===null; i++) await delay(50);
@@ -197,7 +213,66 @@ try {
   const checkCompressed = () => qualifyCompressed({repo,runGit,review,jsonPath,oracles,releases,requests:()=>requests,bind:a=>{archive=a;}});
   const checkLogin = () => qualifyFileLogin({env,home,repo,review,jsonPath,state:loginState,requests:()=>requests});
   const checkTabular = () => qualifyTabular({repo,runGit,review,jsonPath,oracles,releases,requests:()=>requests});
-  if (tabularOnly) { await checkTabular(); } else if (compressedOnly) { await checkCompressed(); } else if(loginOnly) { await checkLogin(); } else {
+  const stageArgs = (name) => {
+    // The released sidecar deliberately refuses a world-writable ancestor.
+    stageRoot ??= mkdtempSync(join(realpathSync(homedir()), ".autoreview-stage-qualification-"));
+    const dir=join(stageRoot,name);
+    mkdirSync(dir,{mode:0o700});
+    return ["--stream-engine-output","--engine-stage-dir",dir];
+  };
+  function checkStage(args, terminal) {
+    const path=join(args[2],"engine-stage.json");
+    if(win) { assert.equal(existsSync(path),false); return; }
+    const raw=readFileSync(path,"utf8"), stage=JSON.parse(raw);
+    assert.deepEqual([stage.terminal,stage.schema_version,stage.observation_kind,stage.spoofable,stage.provider_receipt,stage.acceptance],
+      [terminal,1,"helper_local_stage",true,false,false]);
+    assert.ok(stage.launch_returned);
+    assert.equal(Object.keys(stage).length,15);
+    assert.ok(raw.length<=4096 && raw.endsWith("\n"));
+    assert.ok(!raw.includes("fixture") && !raw.includes("discount"));
+    assert.ok(!existsSync(join(args[2],".engine-stage.partial")));
+    return stage;
+  }
+  const checkStream = async () => {
+    streamTurnSeen=false;
+    const args=stageArgs("first-turn");
+    const run=await review("stream",[...args,"--expect-findings"]);
+    assert.equal(run.code,0,run.diagnostic);
+    assert.equal(run.status.status,"findings");
+    assert.ok(run.diagnostic.includes("codex usage: input_tokens=10"));
+    assert.ok(!run.diagnostic.includes("fixture-private-trace"));
+    const stage=checkStage(args,"returned");
+    if (stage) {
+      assert.ok(stage.stdout_text_read && stage.stderr_text_read && stage.stdout_delivered_to_display &&
+        stage.stderr_delivered_to_display && stage.stdout_json_object_seen && stage.stdout_stage_type_seen);
+      assert.equal(stage.stage_display_generated_streams,"stdout");
+      assert.equal(stage.stage_display_flushed_streams,"none");
+    }
+    console.log(JSON.stringify({codex_progress_before_response:true,first_stage:win?"unsupported":"returned"}));
+  };
+  const checkRetryStage = async () => {
+    const stage=stageArgs("retry");
+    attemptedModels.length=0;
+    const run=await review("access-retry",[...stage,"--codex-speed","flex","--expect-findings"]);
+    assert.deepEqual(attemptedModels,["gpt-6.2-sol","gpt-6.1-sol"],run.diagnostic);
+    assert.equal(run.code,0,run.diagnostic);
+    assert.equal(run.status.usage.attempts,2);
+    assert.equal(run.status.status,"findings");
+    const observed=checkStage(stage,"returned");
+    if(observed) assert.ok(!observed.stdout_text_read && observed.stderr_text_read);
+  };
+  if (streamOnly) {
+    writeFileSync(filename,source.replace(">= 100","> 100"));runGit("commit","-qam","streaming defect");
+    await checkStream();
+    await checkRetryStage();
+    for (const kind of ["timeout","interrupt","auth-terminal"]) {
+      const args=stageArgs(kind);
+      const run=await review(kind,args,kind==="interrupt");
+      assert.equal(run.code,kind==="interrupt"?130:1,run.diagnostic);
+      const result=checkStage(args,kind==="timeout"?"engine_timeout":kind==="interrupt"?"interrupted":"returned");
+      if(result && kind==="auth-terminal") assert.ok(result.stdout_text_read && !result.stdout_delivered_to_display);
+    }
+  } else if (tabularOnly) { await checkTabular(); } else if (compressedOnly) { await checkCompressed(); } else if(loginOnly) { await checkLogin(); } else {
   const elapsed=performance.now();
   let run=await review("clean");assert.equal(run.code,0,run.diagnostic);assert.equal(run.status.status,"scoped-clean");
   assert.equal(run.status.report_produced,true);assert.ok(requests>0);
@@ -214,6 +289,7 @@ try {
     console.log(JSON.stringify({installed_entry:true,provider:"loopback",reviews:requests,
       clean:true,findings:"discount.js:3",python_on_path:false}));
   } else {
+  await checkStream();
   run=await review("scope");assert.equal(run.code,2,run.diagnostic);assert.equal(run.status.status,"incomplete");
   writeFileSync(join(repo,"excluded.js"), "read-only dataset\n");
   writeFileSync(join(repo,"instructions.txt"), "file instruction\n");
@@ -228,8 +304,8 @@ try {
   assert.deepEqual(readFileSync(jsonPath),scoped);
   rmSync(join(repo,"excluded.js"));
   rmSync(join(repo,"instructions.txt"));
+  await checkRetryStage();
   for (const [kind,args,expected,status] of [
-    ["access-retry",["--codex-speed","flex","--expect-findings"],["gpt-6.2-sol","gpt-6.1-sol"],"findings"],
     ["access-disabled",["--codex-no-fallback"],["gpt-6.2-sol"],"reviewer_unavailable"],
     ["access-credential",[],["gpt-6.2-sol"],"reviewer_unavailable"],
     ["access-mutated",[],["gpt-6.2-sol"],"reviewer_unavailable"],
@@ -237,7 +313,6 @@ try {
     attemptedModels.length=0;
     run=await review(kind,args);assert.deepEqual(attemptedModels,expected,run.diagnostic);
     assert.equal(run.status.status,status,run.diagnostic);
-    if(kind==="access-retry") { assert.equal(run.code,0);assert.equal(run.status.usage.attempts,2); }
     if(kind==="access-mutated") assert.equal(run.status.reason,"source_changed");
     writeFileSync(filename,"dirty working copy stays out of the review\n");
   }
@@ -272,8 +347,11 @@ try {
     }
   }
   run=await review("mutation");assert.equal(run.code,1,run.diagnostic);assert.equal(run.status.report_produced,false);assert.equal(run.status.reason,"source_changed");assert.deepEqual(readFileSync(jsonPath),prior);
-  run=await review("timeout");assert.equal(run.code,1,run.diagnostic);assert.equal(run.status.timed_out,true);assert.ok(existsSync(ready),"timeout fixture did not start its descendant");assert.deepEqual(readFileSync(jsonPath),prior);
-  run=await review("interrupt",[],true);assert.equal(run.code,130,run.diagnostic);assert.equal(run.status.status,"interrupted");assert.deepEqual(readFileSync(jsonPath),prior);
+  const timeoutStage=stageArgs("timeout"), interruptStage=stageArgs("interrupt");
+  run=await review("timeout",timeoutStage);assert.equal(run.code,1,run.diagnostic);assert.equal(run.status.timed_out,true);assert.ok(existsSync(ready),"timeout fixture did not start its descendant");assert.deepEqual(readFileSync(jsonPath),prior);
+  checkStage(timeoutStage,"engine_timeout");
+  run=await review("interrupt",interruptStage,true);assert.equal(run.code,130,run.diagnostic);assert.equal(run.status.status,"interrupted");assert.deepEqual(readFileSync(jsonPath),prior);
+  checkStage(interruptStage,"interrupted");
   await delay(4200);assert.ok(!existsSync(orphan),"reviewer descendant survived termination");
   runGit("restore","--worktree","discount.js");
   runGit("checkout","-q","-b","upstream",rootCommit);
@@ -399,4 +477,5 @@ with m['capture_storage'](Path.cwd()) if 'capture_storage' in m else nullcontext
 }finally {
   if(active && active.exitCode===null){active.kill("SIGINT");await once(active,"close").catch(()=>{});}
   server.closeAllConnections();await new Promise(done=>server.close(done));rmSync(root,{recursive:true,force:true});
+  if(stageRoot) rmSync(stageRoot,{recursive:true,force:true});
 }
