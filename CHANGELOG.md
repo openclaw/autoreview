@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Release qualification assembles and inspects one six-target candidate. The tag workflow verifies its CI provenance and signs the release manifest with Sigstore. Explicit promotion verifies published GitHub, Cargo and npm bytes and public archive/npm selection before advancing a stable npm tag.
+
 * Native archives include the matching agent skill. A binary from Cargo, npm or a release archive can export a version-bound copy or linked installation and verify its receipt offline. Windows includes a PowerShell launcher. Package qualification installs the npm wrapper by name and exercises the published Python Homebrew formula upgrade and rollback on disposable runners.
 
 * Direct OpenClaw reviews on Linux and macOS supervise restricted agent execution with private stdin. The status records the effective model and publication rechecks the external config and included files. The engine timeout now accepts fractional seconds and honors `AUTOREVIEW_ENGINE_TIMEOUT_SECONDS`.

@@ -114,8 +114,16 @@ cargo package --locked
 node scripts/qualify-packages.mjs target/release/autoreview target/distribution
 ```
 
-On Windows, use `target/release/autoreview.exe`. Choose a new output directory on each run. The rehearsal packs and extracts the native archive, installs the platform-specific npm package and wrapper offline, then installs the extracted Cargo crate with its lockfile and captures a committed file with that executable. CI also exercises a temporary Homebrew formula on macOS. Successful main-branch qualification signs the development artifacts with GitHub build-provenance attestations and verifies each executable against its source commit.
+On Windows, use `target/release/autoreview.exe`. Choose a new output directory on each run. The rehearsal packs and extracts the native archive, installs the npm wrapper by name and resolves its matching platform package offline, then installs the extracted Cargo crate with its lockfile and captures a committed file with that executable. CI also exercises a temporary Homebrew formula on macOS. Successful main-branch qualification signs the development artifacts with GitHub build-provenance attestations and verifies each executable against its source commit.
 
 `--build-info` reports the Rust target triple, executable digest and source revision. Cargo registry builds read the revision from the crate's VCS metadata. CI sets `AUTOREVIEW_BUILD_REVISION` when building a checkout. A locally built dirty crate or a checkout build without that input reports a null revision.
 
 Use the current Python release for production reviews until the parity gates in the specification pass. Development packages are available as artifacts of qualified CI runs.
+
+## Qualify and promote a release
+
+Main CI assembles all six native builds into one candidate, verifies embedded executable and skill bytes, and attests the result. The designated Linux x64 builder supplies the crate and common npm wrapper. The release manifest identifies each target, its qualified OS and its ABI.
+
+Once the migration acceptance gates pass, create a signed annotated version tag on the exact successful main commit. Dispatch the Signed release candidate workflow **on that tag** with its main qualification run ID. The workflow checks the tag object, source, run attempt, manifest and CI provenance, then signs with the release workflow's Sigstore identity and verifies on a separate runner. A signing rehearsal leaves public registries untouched.
+
+Select publication only for an admitted release. The workflow verifies GitHub asset readback, the published crate and all seven npm tarballs. It tests public archive and npm installs on six runners before promoting a stable wrapper. For the first crate use the authorized initial publisher in the `crates-io` environment, then enroll the workflow for trusted publishing. Each npm name needs scope creation or trusted publisher enrollment. The `npm-stable` environment owns dist-tag access. The signed `autoreview.rb` asset is the input for the separate tap migration. Keep the previous formula and release available for rollback. [Cargo publishing](https://crates.io/docs/trusted-publishing) · [npm trusted publishing](https://docs.npmjs.com/trusted-publishers/)

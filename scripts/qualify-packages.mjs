@@ -153,6 +153,13 @@ try {
   const artifacts = [archive, platformTar, wrapperTar, join(destination, crateName)];
   copyFileSync(native, join(destination, exe));
   artifacts.push(join(destination, exe));
+  const descriptor = file=>({filename:basename(file),sha256:sha(file)});
+  const qualification = join(destination,"qualification.json");
+  writeFileSync(qualification,JSON.stringify({schema_version:1,source_revision:commit,version,platform,target:info.target,
+    lock_sha256:sha(join(root,"Cargo.lock")),executable:descriptor(join(destination,exe)),
+    archive:descriptor(archive),npm_platform:descriptor(platformTar),npm_wrapper:descriptor(wrapperTar),
+    crate:descriptor(cratePath),skill},null,2)+"\n");
+  artifacts.push(qualification);
   writeFileSync(join(destination, "SHA256SUMS"), artifacts.map((file)=>sha(file)+"  "+basename(file)).join("\n")+"\n");
   console.log(`qualified ${platform}: native archive, offline npm exec, and installed Cargo package ${version} from ${commit}`);
 } finally {

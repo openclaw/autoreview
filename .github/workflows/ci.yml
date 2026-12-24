@@ -167,6 +167,9 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: packages-*
@@ -177,11 +180,20 @@ jobs:
           for directory in qualified/packages-*; do
             (cd "$directory" && sha256sum --check --strict SHA256SUMS)
           done
+      - name: Assemble one release candidate from the qualified builds
+        shell: bash
+        run: |
+          version=$(node -p 'require("./qualified/packages-ubuntu-24.04/qualification.json").version')
+          lock=$(sha256sum Cargo.lock | cut -d' ' -f1)
+          node scripts/release/manifest.mjs assemble qualified candidate "$GITHUB_SHA" "$version" "$lock"
+          node scripts/release/check-manifest.mjs qualified candidate "$GITHUB_SHA" "$version" "$lock"
       - name: Attest executables, packages and checksum manifests
         id: provenance
         uses: actions/attest-build-provenance@43d14bc2b83dec42d39ecae14e916627a18bb661 # v3
         with:
-          subject-path: 'qualified/packages-*/*'
+          subject-path: |
+            qualified/packages-*/*
+            candidate/*
       - name: Independently verify each downloaded binary
         env:
           GH_TOKEN: ${{ github.token }}
@@ -199,5 +211,16 @@ jobs:
         with:
           name: qualification-provenance
           path: ${{ steps.provenance.outputs.bundle-path }}
+          if-no-files-found: error
+          retention-days: 7
+      - name: Retain the exact promotion input
+        shell: bash
+        env:
+          BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
+        run: cp -- "$BUNDLE" candidate/ci-provenance.jsonl
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-candidate-${{ github.run_attempt }}
+          path: candidate/*
           if-no-files-found: error
           retention-days: 7

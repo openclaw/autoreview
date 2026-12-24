@@ -1,0 +1,306 @@
+name: Signed release candidate
+on:
+  workflow_dispatch:
+    inputs:
+      qualification_run:
+        description: Successful main qualification run for the signed version tag
+        required: true
+        type: string
+      publish:
+        description: Promote the qualified tag to public GitHub, Cargo and npm candidate channels
+        type: boolean
+        default: false
+      cargo_bootstrap:
+        description: Use the release environment initial-publish token for a new crate
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: autoreview-release
+  cancel-in-progress: false
+
+jobs:
+  sign:
+    if: github.repository == 'openclaw/autoreview' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+      attestations: read
+      id-token: write
+    outputs:
+      revision: ${{ steps.source.outputs.revision }}
+      version: ${{ steps.source.outputs.version }}
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      tag_object: ${{ steps.source.outputs.tag_object }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Bind the signed tag to its green main qualification
+        id: source
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.qualification_run }}
+        run: |
+          set -euo pipefail
+          [[ "$RUN_ID" =~ ^[1-9][0-9]*$ ]]
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?$ ]]
+          ref=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME")
+          test "$(jq -r .object.type <<<"$ref")" = tag
+          tag=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$(jq -r .object.sha <<<"$ref")")
+          jq -e --arg tag "$GITHUB_REF_NAME" '.tag==$tag and .verification.verified==true and .object.type=="commit"' <<<"$tag" >/dev/null
+          revision=$(jq -r .object.sha <<<"$tag")
+          test "$revision" = "$(git rev-parse HEAD)"
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID")
+          jq -e --arg sha "$revision" --arg repo "$GITHUB_REPOSITORY" \
+            '.head_sha==$sha and .head_repository.full_name==$repo and .head_branch=="main" and .path==".github/workflows/ci.yml" and .event=="push" and .status=="completed" and .conclusion=="success"' <<<"$run" >/dev/null
+          attempt=$(jq -r .run_attempt <<<"$run")
+          {
+            echo "revision=$revision"
+            echo "version=${GITHUB_REF_NAME#v}"
+            echo "artifact=release-candidate-$attempt"
+            echo "attempt=$attempt"
+            echo "tag_object=$(jq -r .object.sha <<<"$ref")"
+          } >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ steps.source.outputs.artifact }}
+          path: candidate
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.qualification_run }}
+      - name: Verify the downloaded source, artifacts and CI signing identity
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVISION: ${{ steps.source.outputs.revision }}
+          VERSION: ${{ steps.source.outputs.version }}
+          TAG_OBJECT: ${{ steps.source.outputs.tag_object }}
+          RUN_ID: ${{ inputs.qualification_run }}
+          ATTEMPT: ${{ steps.source.outputs.attempt }}
+        run: |
+          node scripts/release/manifest.mjs verify candidate "$REVISION" "$VERSION"
+          test "$(sha256sum Cargo.lock | cut -d' ' -f1)" = "$(jq -r .lock_sha256 candidate/release-manifest.json)"
+          gh attestation verify candidate/release-manifest.json --bundle candidate/ci-provenance.jsonl \
+            --repo "$GITHUB_REPOSITORY" --source-ref refs/heads/main --source-digest "$REVISION" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/ci.yml" --deny-self-hosted-runners
+          node scripts/release/manifest.mjs bind-tag candidate "$REVISION" "$VERSION" "$TAG_OBJECT" "$RUN_ID" "$ATTEMPT"
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.7
+      - name: Sign the verified release manifest
+        run: cosign sign-blob --yes --bundle candidate/release-manifest.sigstore.json candidate/release-manifest.json
+      - id: upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: signed-candidate-${{ github.run_attempt }}
+          path: candidate/*
+          if-no-files-found: error
+          retention-days: 14
+
+  verify:
+    needs: sign
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.sign.outputs.artifact_id }}
+          merge-multiple: true
+          path: candidate
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.7
+      - name: Independently verify the bundle, tag identity and every release digest
+        env:
+          REVISION: ${{ needs.sign.outputs.revision }}
+          VERSION: ${{ needs.sign.outputs.version }}
+        run: |
+          issuer=https://token.actions.githubusercontent.com
+          identity="https://github.com/$GITHUB_REPOSITORY/.github/workflows/release.yml@$GITHUB_REF"
+          bundle=candidate/release-manifest.sigstore.json
+          manifest=candidate/release-manifest.json
+          cosign verify-blob --bundle "$bundle" --certificate-oidc-issuer "$issuer" --certificate-identity "$identity" "$manifest"
+          node scripts/release/manifest.mjs verify candidate "$REVISION" "$VERSION"
+          if cosign verify-blob --bundle "$bundle" --certificate-oidc-issuer "$issuer" --certificate-identity "$identity-unrelated" "$manifest"; then exit 1; fi
+          cp "$manifest" altered-manifest.json
+          echo altered >> altered-manifest.json
+          if cosign verify-blob --bundle "$bundle" --certificate-oidc-issuer "$issuer" --certificate-identity "$identity" altered-manifest.json; then exit 1; fi
+
+  github-release:
+    needs: [sign, verify]
+    if: inputs.publish
+    environment: github-release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          artifact-ids: ${{ needs.sign.outputs.artifact_id }}
+          merge-multiple: true
+          path: candidate
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab
+        with:
+          cosign-release: v3.1.7
+      - name: Publish and read back immutable release assets
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          REVISION: ${{ needs.sign.outputs.revision }}
+          VERSION: ${{ needs.sign.outputs.version }}
+        run: node scripts/release/promote.mjs github candidate "$REVISION" "$VERSION"
+
+  cargo:
+    needs: [sign, github-release]
+    environment: crates-io
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          artifact-ids: ${{ needs.sign.outputs.artifact_id }}
+          merge-multiple: true
+          path: candidate
+      - name: Obtain trusted Cargo publishing token
+        if: ${{ !inputs.cargo_bootstrap }}
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1
+      - name: Publish and verify the canonical crate
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ inputs.cargo_bootstrap && secrets.INITIAL_CRATES_IO_TOKEN || steps.auth.outputs.token }}
+          GITHUB_TOKEN: ${{ github.token }}
+          REVISION: ${{ needs.sign.outputs.revision }}
+          VERSION: ${{ needs.sign.outputs.version }}
+        run: |
+          candidate=$(realpath candidate)
+          mkdir -p target
+          mv "$candidate" target/signed-candidate
+          node scripts/release/promote.mjs cargo target/signed-candidate "$REVISION" "$VERSION"
+          install_root=$(mktemp -d)
+          trap 'rm -r -- "$install_root"' EXIT
+          cargo install --locked --version "=$VERSION" openclaw-autoreview --root "$install_root"
+          "$install_root/bin/autoreview" --build-info | jq -e --arg sha "$REVISION" '.source_revision==$sha'
+          "$install_root/bin/autoreview" skill export --dir "$install_root/skill"
+
+  npm:
+    needs: [sign, cargo]
+    environment: npm
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          artifact-ids: ${{ needs.sign.outputs.artifact_id }}
+          merge-multiple: true
+          path: candidate
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: 26.15.1
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - name: Publish the six native packages then the npm wrapper
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          NODE_AUTH_TOKEN: ${{ secrets.INITIAL_NPM_TOKEN }}
+          REVISION: ${{ needs.sign.outputs.revision }}
+          VERSION: ${{ needs.sign.outputs.version }}
+        run: node scripts/release/promote.mjs npm candidate "$REVISION" "$VERSION"
+      - name: Install the published wrapper and run offline
+        env:
+          VERSION: ${{ needs.sign.outputs.version }}
+          REVISION: ${{ needs.sign.outputs.revision }}
+        run: |
+          install_root=$(mktemp -d)
+          trap 'rm -r -- "$install_root"' EXIT
+          cd "$install_root"
+          npm install --no-audit --no-fund --ignore-scripts "@openclaw/autoreview@$VERSION"
+          npm exec --offline -- autoreview --build-info | jq -e --arg sha "$REVISION" '.source_revision==$sha'
+          npm exec --offline -- autoreview skill export --dir "$install_root/skill"
+
+  public-install:
+    needs: [sign, npm]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-2022, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: 26.15.1
+          package-manager-cache: false
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab
+        with:
+          cosign-release: v3.1.7
+      - name: Install the public npm and signed archive selections on this host
+        shell: bash
+        env:
+          VERSION: ${{ needs.sign.outputs.version }}
+          REVISION: ${{ needs.sign.outputs.revision }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          platform=$(node -p 'process.platform+"-"+process.arch')
+          archive="autoreview-$VERSION-$platform.tar.gz"
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --pattern "$archive" --pattern release-manifest.json --pattern release-manifest.sigstore.json
+          cosign verify-blob --bundle release-manifest.sigstore.json --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity "https://github.com/$GITHUB_REPOSITORY/.github/workflows/release.yml@$GITHUB_REF" release-manifest.json
+          node -e 'const fs=require("node:fs"),h=require("node:crypto"),m=require("./release-manifest.json"),t=m.targets.find(t=>t.platform===process.argv[1]);require("node:assert/strict").equal(h.createHash("sha256").update(fs.readFileSync(t.archive.filename)).digest("hex"),t.archive.sha256)' "$platform"
+          mkdir unpacked
+          tar -xzf "$archive" -C unpacked
+          exe=autoreview
+          if [[ "$RUNNER_OS" == Windows ]]; then exe=autoreview.exe; fi
+          "./unpacked/$exe" skill verify --dir "$(pwd)/unpacked/skills/autoreview"
+          npm install --no-audit --no-fund --ignore-scripts "@openclaw/autoreview@$VERSION"
+          npm exec --offline -- autoreview --build-info > npm-build.json
+          "./unpacked/$exe" --build-info > archive-build.json
+          node -e 'const a=require("node:assert/strict");a.deepEqual(require("./npm-build.json"),require("./archive-build.json"));a.equal(require("./npm-build.json").source_revision,process.argv[1])' "$REVISION"
+
+  npm-stable:
+    needs: [sign, public-install]
+    if: ${{ !contains(needs.sign.outputs.version, '-') }}
+    environment: npm-stable
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: 26.15.1
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - name: Promote the verified wrapper
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_DIST_TAG_TOKEN }}
+          VERSION: ${{ needs.sign.outputs.version }}
+          TAG_OBJECT: ${{ needs.sign.outputs.tag_object }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME" --jq .object.sha)" = "$TAG_OBJECT"
+          npm view @openclaw/autoreview dist-tags --json > tags.json
+          node -e 'const tags=require("./tags.json"),v=process.argv[1],a=require("node:assert/strict");a.equal(tags.candidate,v);if(tags.latest){a.match(tags.latest,/^[0-9]+\.[0-9]+\.[0-9]+$/);const now=tags.latest.split(".").map(BigInt),next=v.split(".").map(BigInt),i=now.findIndex((n,i)=>n!==next[i]);a.ok(i<0||next[i]>now[i],"newer stable wrapper already selected");}' "$VERSION"
+          npm dist-tag add "@openclaw/autoreview@$VERSION" latest
+          test "$(npm view @openclaw/autoreview@latest version)" = "$VERSION"
