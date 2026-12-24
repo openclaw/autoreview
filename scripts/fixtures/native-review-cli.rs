@@ -117,7 +117,9 @@ fn main() {
                 }
             );
         } else if args.first().is_some_and(|a| a == "--help") {
-            println!("--safe-mode --setting-sources --strict-mcp-config --disallowedTools --tools --thinking --print --no-approve --no-session --no-context-files --no-extensions --no-skills --no-prompt-templates --no-themes --no-tools");
+            println!(
+                "--safe-mode --setting-sources --strict-mcp-config --disallowedTools --tools --thinking --print --no-approve --no-session --no-context-files --no-extensions --no-skills --no-prompt-templates --no-themes --no-tools"
+            );
         } else {
             fs::write(env!("TEST_READY"), "started").unwrap();
             if kind == "print-timeout" {
@@ -165,6 +167,21 @@ fn main() {
             .all(|p| !d.join(p).exists())
     }));
     let behavior = fs::read_to_string(env!("TEST_BEHAVIOR")).unwrap();
+    if behavior == "access-retry" {
+        assert!(args.iter().any(|a| a == "service_tier=\"flex\""));
+    }
+    if behavior == "auth-terminal" || behavior == "auth-repeated" {
+        if behavior == "auth-terminal" {
+            print!(r#"{{"type":"error","message":"invalid "#);
+            io::stdout().flush().unwrap();
+            thread::sleep(Duration::from_millis(100));
+            println!(r#"API key"}}"#);
+        } else {
+            for _ in 0..3 { eprintln!("401 Unauthorized"); }
+        }
+        thread::sleep(Duration::from_secs(60));
+        return;
+    }
     if behavior == "timeout" || behavior == "interrupt" {
         io::stdin().read_to_end(&mut Vec::new()).unwrap();
         Command::new(&exe).arg("descendant").spawn().unwrap();
@@ -190,6 +207,9 @@ fn main() {
     cmd.args(["-c", &format!("openai_base_url=\"{}\"", env!("TEST_URL"))]);
     cmd.args(args);
     let observed = cmd.stdin(std::process::Stdio::inherit()).output().unwrap();
+    if behavior == "malformed-billed" {
+        println!("invalid JSON before the CLI's billed completion");
+    }
     std::io::stdout().write_all(&observed.stdout).unwrap();
     let mut diagnostics = fs::File::create(env!("TEST_DIAG")).unwrap();
     diagnostics.write_all(&observed.stdout).unwrap();

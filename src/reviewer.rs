@@ -160,6 +160,7 @@ pub struct Settings {
     pub model: String,
     pub thinking: String,
     pub fallback: String,
+    pub codex_config: Vec<String>,
     pub stream: bool,
     pub claude_rules: Vec<String>,
     pub openclaw_config: Option<PathBuf>,
@@ -746,6 +747,7 @@ impl<'a> Runner<'a> {
         signal: &AtomicUsize,
         observed_usage: &mut Option<Value>,
         models: &mut Vec<String>,
+        model: &str,
     ) -> Result<Vec<u8>, Failure> {
         #[cfg(unix)]
         if self.settings.engine == Engine::Amp {
@@ -754,7 +756,6 @@ impl<'a> Runner<'a> {
         if self.settings.engine != Engine::Codex {
             return self.run_print_cli(prompt, timeout, signal, models);
         }
-        let model = &self.settings.model;
         let key = env::var_os("CODEX_API_KEY")
             .filter(|k| !k.is_empty())
             .ok_or_else(|| Failure::new("authentication"))?;
@@ -770,11 +771,11 @@ impl<'a> Runner<'a> {
             .map_err(|_| Failure::new("runtime_error"))?;
         let mut cmd = self.command();
         cmd.env("CODEX_API_KEY", key);
+        cmd.args(["--ask-for-approval", "never", "--model", model]);
+        for override_value in &self.settings.codex_config {
+            cmd.args(["-c", override_value]);
+        }
         cmd.args([
-            "--ask-for-approval",
-            "never",
-            "--model",
-            model,
             "-c",
             &format!(
                 "model_reasoning_effort={}",
@@ -803,7 +804,7 @@ impl<'a> Runner<'a> {
             self.runtime.path(),
             timeout,
             signal,
-            Output::Codex(observed_usage),
+            Output::Codex(observed_usage, model),
         )?;
         let mut terminal = None;
         for line in events.split(|b| *b == b'\n').filter(|v| !v.is_empty()) {
@@ -811,10 +812,6 @@ impl<'a> Runner<'a> {
                 serde_json::from_slice(line).map_err(|_| Failure::new("invalid_report"))?;
             match event["type"].as_str() {
                 Some("turn.completed") => {
-                    let sample = usage(Some(&event["usage"]), false);
-                    if !sample["tokens"].is_null() {
-                        *observed_usage = Some(sample);
-                    }
                     terminal = Some(event["usage"].clone());
                 }
                 // Codex emits an error event during a recoverable transport retry.
@@ -908,8 +905,42 @@ enum Output<'a> {
         stream: bool,
         exit: &'a mut i32,
     },
-    Codex(&'a mut Option<Value>),
+    Codex(&'a mut Option<Value>, &'a str),
     Config(&'a str),
+}
+
+#[derive(Default)]
+struct LogCursor {
+    offset: u64,
+    partial: Vec<u8>,
+}
+impl LogCursor {
+    fn visit(
+        &mut self,
+        reader: &mut File,
+        end: u64,
+        mut stop: impl FnMut(&[u8]) -> bool,
+    ) -> io::Result<bool> {
+        if end <= self.offset {
+            return Ok(false);
+        }
+        let prior = self.partial.len();
+        self.offset += reader
+            .take(end - self.offset)
+            .read_to_end(&mut self.partial)? as u64;
+        // Search only the appended bytes. A large partial JSON row may span
+        // many polls and must not be parsed or rescanned on each write.
+        let Some(last) = self.partial[prior..].iter().rposition(|&b| b == b'\n') else {
+            return Ok(false);
+        };
+        let complete = prior + last + 1;
+        let stopped = self.partial[..complete]
+            .split(|&b| b == b'\n')
+            .filter(|s| !s.is_empty())
+            .any(&mut stop);
+        self.partial.drain(..complete);
+        Ok(stopped)
+    }
 }
 
 fn supervise(
@@ -932,8 +963,8 @@ fn supervise(
         Output::Amp { stream: true, .. } => Some("amp"),
         _ => None,
     };
-    let mut stream = progress
-        .is_some()
+    let codex = matches!(mode, Output::Codex(..));
+    let mut stream = (progress.is_some() || codex)
         .then(|| tempfile::NamedTempFile::new_in(runtime))
         .transpose()
         .map_err(problem)?;
@@ -941,13 +972,25 @@ fn supervise(
         Some(f) => f.reopen().map_err(problem)?,
         None => tempfile::tempfile_in(runtime).map_err(problem)?,
     };
-    let mut position = 0;
-    let mut incomplete = vec![];
+    let mut stdout_cursor = LogCursor::default();
+    let mut stderr_cursor = LogCursor::default();
+    let mut auth_stop = crate::codex::AuthStop::default();
+    let auth_failure = || Failure {
+        code: Some(1),
+        ..Failure::new("engine_failed")
+    };
     cmd.stdout(output.try_clone().map_err(problem)?);
     #[cfg(unix)]
     if matches!(mode, Output::Diagnostic) {
         cmd.stdout(Stdio::null())
             .stderr(output.try_clone().map_err(problem)?);
+    }
+    let mut diagnostics = codex
+        .then(|| tempfile::NamedTempFile::new_in(runtime))
+        .transpose()
+        .map_err(problem)?;
+    if let Some(log) = &diagnostics {
+        cmd.stderr(log.reopen().map_err(problem)?);
     }
     let mut wrapped = StdCommandWrap::from(cmd);
     #[cfg(unix)]
@@ -956,7 +999,7 @@ fn supervise(
     wrapped.wrap(JobObject);
     let mut child = wrapped.spawn().map_err(problem)?;
     let mut mode = mode;
-    if let Output::Codex(out) = &mut mode {
+    if let Output::Codex(out, _) = &mut mode {
         **out = Some(usage(None, false));
     }
     let start = Instant::now();
@@ -967,34 +1010,42 @@ fn supervise(
         if start.elapsed() >= timeout {
             break Err(Failure::new("timeout"));
         }
+        if let Some(log) = &mut diagnostics {
+            match log.as_file().metadata() {
+                Ok(m) if m.len() > 2_000_000 => break Err(Failure::new("invalid_report")),
+                Ok(m) => match stderr_cursor.visit(log.as_file_mut(), m.len(), |row| {
+                    auth_stop.observe(row, true, Instant::now())
+                }) {
+                    Ok(true) => break Err(auth_failure()),
+                    Ok(false) => (),
+                    Err(e) => break Err(problem(e)),
+                },
+                Err(e) => break Err(problem(e)),
+            }
+        }
         match output.metadata() {
             Ok(m) if m.len() > 8_000_000 => break Err(Failure::new("invalid_report")),
-            Ok(m) if stream.is_some() && m.len() > position => {
+            Ok(m) if stream.is_some() => {
                 let reader = stream.as_mut().unwrap().as_file_mut();
-                let engine = progress.unwrap();
-                match reader.take(m.len() - position).read_to_end(&mut incomplete) {
-                    Err(err) => break Err(problem(err)),
-                    Ok(n) => position += n as u64,
-                }
-                // Read on a separate descriptor. Partial JSON records stay
-                // buffered for the next poll and never authorize the result.
-                if let Some(end) = incomplete.iter().rposition(|&b| b == b'\n') {
-                    for row in incomplete[..=end]
-                        .split(|&b| b == b'\n')
-                        .filter(|r| !r.is_empty())
+                match stdout_cursor.visit(reader, m.len(), |row| {
+                    if codex {
+                        return auth_stop.observe(row, false, Instant::now());
+                    }
+                    if let (Some(engine), Ok(event)) =
+                        (progress, serde_json::from_slice::<Value>(row))
                     {
-                        if let Ok(event) = serde_json::from_slice::<Value>(row) {
-                            match event["type"].as_str() {
-                                Some("system") => eprintln!("{engine} turn started"),
-                                Some("assistant") => {
-                                    eprintln!("{engine} assistant message received")
-                                }
-                                Some("result") => eprintln!("{engine} result received"),
-                                _ => (),
-                            }
+                        match event["type"].as_str() {
+                            Some("system") => eprintln!("{engine} turn started"),
+                            Some("assistant") => eprintln!("{engine} assistant message received"),
+                            Some("result") => eprintln!("{engine} result received"),
+                            _ => (),
                         }
                     }
-                    incomplete.drain(..=end);
+                    false
+                }) {
+                    Ok(true) => break Err(auth_failure()),
+                    Ok(false) => (),
+                    Err(e) => break Err(problem(e)),
                 }
             }
             Err(e) => break Err(problem(e)),
@@ -1073,7 +1124,24 @@ fn supervise(
     let read = output
         .rewind()
         .and_then(|()| output.take(8_000_001).read_to_end(&mut bytes));
-    if let Err(failure) = outcome {
+    // Usage can arrive after a malformed or failed row even on zero exit.
+    // Record the last billable sample independently of report validation.
+    if read.is_ok() && bytes.len() <= 8_000_000 {
+        if let Output::Codex(out, _) = &mut mode {
+            for line in bytes.split(|&b| b == b'\n').rev().filter(|l| !l.is_empty()) {
+                if let Ok(event) = serde_json::from_slice::<Value>(line) {
+                    if event["type"] == "turn.completed" {
+                        let sample = usage(Some(&event["usage"]), false);
+                        if !sample["tokens"].is_null() {
+                            **out = Some(sample);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Err(mut failure) = outcome {
         // A CLI can emit billable usage before failing or being interrupted.
         // Keep the last valid sample without authorizing its terminal result.
         if let Output::Config(section) = mode {
@@ -1085,18 +1153,22 @@ fn supervise(
                 return Ok(b"{}".to_vec());
             }
         }
-        if let Output::Codex(out) = mode {
-            if read.is_ok() && bytes.len() <= 8_000_000 {
-                for line in bytes.split(|&b| b == b'\n').rev().filter(|l| !l.is_empty()) {
-                    if let Ok(event) = serde_json::from_slice::<Value>(line) {
-                        if event["type"] == "turn.completed" {
-                            let sample = usage(Some(&event["usage"]), false);
-                            if !sample["tokens"].is_null() {
-                                *out = Some(sample);
-                                break;
-                            }
-                        }
-                    }
+        if let Output::Codex(_, model) = mode {
+            if failure.reason == "engine_error"
+                && failure.code.is_some()
+                && read.is_ok()
+                && bytes.len() <= 8_000_000
+            {
+                let log = diagnostics.as_mut().unwrap().as_file_mut();
+                let mut errors = Vec::new();
+                if log
+                    .rewind()
+                    .and_then(|()| log.take(2_000_001).read_to_end(&mut errors))
+                    .is_ok()
+                    && errors.len() <= 2_000_000
+                    && crate::codex::model_access_failure(&bytes, &errors, model)
+                {
+                    failure.reason = "model_access";
                 }
             }
         }

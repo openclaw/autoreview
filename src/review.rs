@@ -47,6 +47,9 @@ impl Options {
         let mut thinking = Overrides::default();
         let mut fallback = Overrides::default();
         let mut bins = std::collections::BTreeMap::new();
+        let mut speed = None;
+        let mut codex_config = Vec::new();
+        let mut no_codex_fallback = false;
         let mut tools = true;
         let mut web = true;
         let mut rules = env::var("AUTOREVIEW_CLAUDE_TOOLS").unwrap_or_else(|_| "WebSearch".into());
@@ -60,6 +63,7 @@ impl Options {
                 model: String::new(),
                 thinking: String::new(),
                 fallback: String::new(),
+                codex_config: Vec::new(),
                 stream: false,
                 claude_rules: vec![],
                 openclaw_config: None,
@@ -136,7 +140,9 @@ impl Options {
                 "--require-finding" => opt.required.push(nonblank()?.into()),
                 "--expect-findings" => opt.expect = true,
                 "--dry-run" => opt.dry = true,
-                "--codex-no-fallback" => (),
+                "--codex-no-fallback" => no_codex_fallback = true,
+                "--codex-speed" => speed = Some(nonblank()?.to_owned()),
+                "--codex-config" => codex_config.push(nonblank()?.to_owned()),
                 _ => {
                     return Err(io::Error::other(format!(
                         "unsupported native review option {flag}"
@@ -196,10 +202,12 @@ impl Options {
                 env::var_os("AUTOREVIEW_OPENCLAW_CONFIG").map(PathBuf::from);
         }
         let env_name = engine.to_ascii_uppercase();
-        opt.settings.model = model.value(&engine, "MODEL").unwrap_or_else(|| {
+        let explicit_model = model.value(&engine, "MODEL");
+        let defaulted = explicit_model.is_none();
+        opt.settings.model = explicit_model.unwrap_or_else(|| {
             match selected {
                 reviewer::Engine::Amp => "openai/gpt-5.6-sol",
-                reviewer::Engine::Codex => "gpt-6.1-sol",
+                reviewer::Engine::Codex => "gpt-6.2-sol",
                 reviewer::Engine::Claude => "claude-fable-5",
                 reviewer::Engine::Pi | reviewer::Engine::OpenClaw => "",
             }
@@ -235,6 +243,28 @@ impl Options {
         } else if !fallback.0.is_empty() {
             return Err(io::Error::other(
                 "explicit fallback models are qualified for native Claude only",
+            ));
+        }
+        if selected == reviewer::Engine::Codex {
+            if !no_codex_fallback {
+                opt.settings.fallback =
+                    crate::codex::fallback(&opt.settings.model, defaulted).to_owned();
+            }
+            if codex_config.is_empty() {
+                if let Ok(raw) = env::var("AUTOREVIEW_CODEX_CONFIG") {
+                    codex_config.extend(raw.split(';').map(str::to_owned));
+                }
+            }
+            let speed = speed.or_else(|| {
+                env::var("AUTOREVIEW_CODEX_SPEED")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            });
+            opt.settings.codex_config =
+                crate::codex::tuning(&codex_config, speed.as_deref(), &opt.settings.model)?;
+        } else if speed.is_some() || no_codex_fallback || !codex_config.is_empty() {
+            return Err(io::Error::other(
+                "Codex speed and fallback controls require --engine codex",
             ));
         }
         if tools && selected == reviewer::Engine::Claude {
@@ -438,9 +468,10 @@ impl Backend<'_> {
         signal: &AtomicUsize,
         usage: &mut Option<Value>,
         models: &mut Vec<String>,
+        model: &str,
     ) -> Result<Vec<u8>, reviewer::Failure> {
         match self {
-            Self::Direct(r) => r.run(prompt, timeout, signal, usage, models),
+            Self::Direct(r) => r.run(prompt, timeout, signal, usage, models, model),
             #[cfg(unix)]
             Self::Guest(g) => g.run(prompt, signal, models),
         }
@@ -725,22 +756,41 @@ pub fn run(args: &[String], signal: &AtomicUsize, output: &mut dyn io::Write) ->
         // A commit or branch pass reads only frozen Git objects. Check its
         // refs on every pass and the full operator tree before delivery and
         // publication. Local evidence remains mutable between deliveries.
-        if let Err(f) = check(&runner, &plan.evidence_hash, i == 0 || opt.mode == "local") {
-            return status.failed(f, (!usage.is_null()).then_some(&usage));
-        }
-        let mut attempt = None;
-        let outcome = runner.run(
-            &prompt,
-            opt.timeout,
-            signal,
-            &mut attempt,
-            &mut status.effective_models,
-        );
-        if let Some(attempt) = attempt {
-            if let Err(f) = reviewer::add_usage(&mut usage, &attempt) {
-                return status.failed(f, None);
+        let mut selected_model = opt.settings.model.as_str();
+        let outcome = loop {
+            if let Err(f) = check(
+                &runner,
+                &plan.evidence_hash,
+                i == 0 || opt.mode == "local" || selected_model != opt.settings.model,
+            ) {
+                return status.failed(f, (!usage.is_null()).then_some(&usage));
             }
-        }
+            let mut attempt = None;
+            let outcome = runner.run(
+                &prompt,
+                opt.timeout,
+                signal,
+                &mut attempt,
+                &mut status.effective_models,
+                selected_model,
+            );
+            if let Some(attempt) = attempt {
+                if let Err(f) = reviewer::add_usage(&mut usage, &attempt) {
+                    return status.failed(f, None);
+                }
+            }
+            if outcome.as_ref().is_err_and(|f| f.reason == "model_access")
+                && engine == reviewer::Engine::Codex
+                && selected_model == opt.settings.model
+                && !opt.settings.fallback.is_empty()
+                && selected_model != opt.settings.fallback
+            {
+                selected_model = &opt.settings.fallback;
+                eprintln!("retrying with the configured Codex access fallback");
+            } else {
+                break outcome;
+            }
+        };
         let payload = match outcome {
             Ok(v) => v,
             Err(f) if engine == reviewer::Engine::Amp && f.reason == "isolation_failed" => {
@@ -748,7 +798,12 @@ pub fn run(args: &[String], signal: &AtomicUsize, output: &mut dyn io::Write) ->
                     "Amp isolation verification failed before launch",
                 ));
             }
-            Err(f) => return status.failed(f, (!usage.is_null()).then_some(&usage)),
+            Err(mut f) => {
+                if f.reason == "model_access" {
+                    f.reason = "engine_failed";
+                }
+                return status.failed(f, (!usage.is_null()).then_some(&usage));
+            }
         };
         match verdict::classify(
             &payload,

@@ -30,15 +30,28 @@ const finding={title:"Restore the inclusive threshold",body:"An order of exactly
 const good={review_completion:"complete",findings:[],overall_correctness:"patch is correct",overall_explanation:"The selected threshold is inclusive.",overall_confidence:1};
 const bad={...good,findings:[finding],overall_correctness:"patch is incorrect",overall_explanation:"The new threshold excludes an eligible order."};
 let observedPasses = [], firstClaim;
+const attemptedModels=[];
 const server=createServer(async(req,res)=>{
   try {
     if(req.method!=="POST" || req.url!=="/v1/responses"){res.writeHead(404).end();return;}
     assert.equal(req.headers.authorization,"Bearer fixture");
     let body=""; for await(const chunk of req){body+=chunk;assert.ok(body.length<4_000_000);}
-    const input=JSON.stringify(JSON.parse(body).input);
+    const request=JSON.parse(body);
+    const input=JSON.stringify(request.input);
 
     requests++;
     const kind=readFileSync(behavior,"utf8");
+    if (kind.startsWith("access-")) {
+      const chosen=request.model;
+      if(kind==="access-retry") assert.equal(request.service_tier,"flex",chosen);
+      attemptedModels.push(chosen);
+      if(chosen==="gpt-6.2-sol") {
+        if(kind==="access-mutated") writeFileSync(filename,"changed between reviewer attempts\n");
+        const message=kind==="access-credential" ? "invalid API key; do not have access to "+chosen :
+          "The model "+chosen+" does not exist or you do not have access to it.";
+        res.writeHead(403,{"Content-Type":"application/json"});res.end(JSON.stringify({error:{type:"invalid_request_error",code:"model_not_found",message}}));return;
+      }
+    }
     const multi = kind.startsWith("multi-");
     const final = multi && input.includes("final-source-sentinel");
     if (multi) observedPasses.push(final ? "other.js" : "discount.js");
@@ -130,7 +143,7 @@ try {
     const exe=npmLauncher?process.execPath:consoleInterrupt || (win && measured)?shim:measured?"/usr/bin/time":native;
     const measureArgs=win?["measure-native",native]:process.platform==="darwin"?["-l",native]:["-f","native_maxrss_kib=%M",native];
     const prefix=npmLauncher?[native]:consoleInterrupt?["interrupt-console",native]:measured?measureArgs:[];
-    const child=spawn(exe,[...prefix,...target,"--engine","codex","--codex-bin",shim,"--model","gpt-6.1-sol",
+    const child=spawn(exe,[...prefix,...target,"--engine","codex","--codex-bin",shim,...(kind.startsWith("access-") ? [] : ["--model","gpt-6.1-sol"]),
       "--max-priority","P3","--engine-timeout-seconds",kind==="timeout"?"2":"45","--json-output",jsonPath,"--status-output",statusPath,...extra],
       {cwd:repo,env,stdio:["ignore","pipe","pipe"]});
     active=child;
@@ -185,8 +198,36 @@ try {
   assert.deepEqual(readFileSync(jsonPath),scoped);
   rmSync(join(repo,"excluded.js"));
   rmSync(join(repo,"instructions.txt"));
+  for (const [kind,args,expected,status] of [
+    ["access-retry",["--codex-speed","flex","--expect-findings"],["gpt-6.2-sol","gpt-6.1-sol"],"findings"],
+    ["access-disabled",["--codex-no-fallback"],["gpt-6.2-sol"],"reviewer_unavailable"],
+    ["access-credential",[],["gpt-6.2-sol"],"reviewer_unavailable"],
+    ["access-mutated",[],["gpt-6.2-sol"],"reviewer_unavailable"],
+  ]) {
+    attemptedModels.length=0;
+    run=await review(kind,args);assert.deepEqual(attemptedModels,expected,run.diagnostic);
+    assert.equal(run.status.status,status,run.diagnostic);
+    if(kind==="access-retry") { assert.equal(run.code,0);assert.equal(run.status.usage.attempts,2); }
+    if(kind==="access-mutated") assert.equal(run.status.reason,"source_changed");
+    writeFileSync(filename,"dirty working copy stays out of the review\n");
+  }
   run=await review("clean",["--commit",rootCommit]);assert.equal(run.code,0,run.diagnostic);
   const prior=readFileSync(jsonPath);assert.equal(JSON.parse(prior).review_status,"scoped-clean");
+  run=await review("malformed-billed");
+  assert.equal(run.code,1,run.diagnostic);
+  assert.equal(run.status.reason,"invalid_report");
+  assert.equal(run.status.usage.partial_attempts,1);
+  assert.equal(run.status.usage.tokens.output_tokens,20);
+  assert.deepEqual(readFileSync(jsonPath),prior);
+  for (const kind of ["auth-terminal","auth-repeated"]) {
+    run=await review(kind,["--engine-timeout-seconds","20"]);
+    assert.equal(run.code,1,run.diagnostic);
+    assert.equal(run.status.reason,"engine_failed");
+    assert.equal(run.status.reviewer_exit_code,1);
+    assert.equal(run.status.timed_out,false);
+    assert.equal(run.status.usage.attempts,1);
+    assert.deepEqual(readFileSync(jsonPath),prior);
+  }
   for (const engine of ["pi","claude"]) {
     const args = ["--engine",engine,"--"+engine+"-bin",join(bin,engine+"-probe"+suffix)];
     for (const kind of ["print-old","print-exit","print-timeout"]) {
