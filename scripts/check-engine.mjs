@@ -337,10 +337,11 @@ try {
   git("commit","-qam","change discount calculation");
   const extra = fixture ? await configureFixture() : values.model ? ["--model",values.model] : [];
   const statusPath = join(root,"status.json"), reportPath = join(root,"report.json"), marker = join(root,"native-decoded");
+  const humanPath=join(root,"review.txt");
   const python = process.env.PYTHON || (process.platform === "win32" ? "python" : "python3");
   const args = ["-I","-B","-c",bridge,helper,native,marker,fixture?"loopback":"configured","--mode","commit","--engine",engine,
     "--max-priority","P3","--expect-findings","--engine-timeout-seconds",String(timeout),
-    "--json-output",reportPath,"--status-output",statusPath,...extra];
+    "--output",humanPath,"--json-output",reportPath,"--status-output",statusPath,...extra];
   if (values.bin) args.push("--" + engine + "-bin",resolve(values.bin));
   if (values.stream) args.push("--stream-engine-output");
   if (engine === "claude") {
@@ -398,7 +399,8 @@ try {
       }
       const start = requests;
       delivered = false;
-      rmSync(statusPath); rmSync(reportPath);
+      const human=readFileSync(humanPath);
+      rmSync(statusPath); rmSync(reportPath); rmSync(humanPath);
       const directEnv = Object.fromEntries(Object.entries(env).filter(([k])=>k.toLowerCase() !== "path"));
       const direct = spawn(native,args.slice(args.indexOf("--mode")),
         {cwd:repo,env:{...directEnv,PATH:path},stdio:["ignore","pipe","pipe"],timeout:(timeout*4+60)*1000});
@@ -410,6 +412,7 @@ try {
       assert.equal(exit,0,detail);
       if (values.stream) assert.match(detail,/claude (?:turn started|assistant message received|result received)/);
       assert.ok(requests > start && delivered, "native review failed to deliver the changed line");
+      assert.deepEqual(readFileSync(humanPath),human,"operator report bytes must match the tagged helper");
       assert.deepEqual(JSON.parse(readFileSync(reportPath)),actual);
       assert.deepEqual(JSON.parse(readFileSync(statusPath)),status);
       console.log(JSON.stringify({engine,native_owner:true,provider:"loopback",python_on_path:false,

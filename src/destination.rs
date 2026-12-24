@@ -5,6 +5,7 @@ use tempfile::NamedTempFile;
 
 pub struct Outputs {
     _locks: Vec<OutputLock>,
+    pub preflight: Option<PathBuf>,
     pub human: Option<PathBuf>,
     pub json: Option<PathBuf>,
     pub status: Option<PathBuf>,
@@ -39,6 +40,7 @@ impl Drop for OutputLock {
 impl Outputs {
     pub fn prepare(
         repo: &Path,
+        preflight: Option<&Path>,
         human: Option<&Path>,
         json: Option<&Path>,
         status: Option<&Path>,
@@ -79,10 +81,14 @@ impl Outputs {
             NamedTempFile::new_in(&parent)?.close()?;
             Ok(path)
         }
+        let preflight = preflight.map(|p| checked(p, repo)).transpose()?;
         let human = human.map(|p| checked(p, repo)).transpose()?;
         let json = json.map(|p| checked(p, repo)).transpose()?;
         let status = status.map(|p| checked(p, repo)).transpose()?;
-        let destinations: Vec<_> = [&json, &status, &human].into_iter().flatten().collect();
+        let destinations: Vec<_> = [&json, &status, &human, &preflight]
+            .into_iter()
+            .flatten()
+            .collect();
         for (i, a) in destinations.iter().enumerate() {
             for b in &destinations[i + 1..] {
                 // Resolve aliases under the actual destination filesystem's name
@@ -149,11 +155,12 @@ impl Outputs {
             json,
             status,
             human,
+            preflight,
             _locks: locks,
         })
     }
     pub fn clear_status(&self) -> io::Result<()> {
-        if let Some(path) = &self.status {
+        for path in [&self.status, &self.preflight].into_iter().flatten() {
             match fs::remove_file(path) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => (),
                 r => r?,
@@ -173,11 +180,35 @@ pub fn write(path: Option<&Path>, value: &serde_json::Value) -> io::Result<()> {
     Ok(())
 }
 
+// The tagged helper opens human and advisory output in platform text mode.
+#[cfg(windows)]
+struct WindowsText<'a>(&'a mut dyn Write);
+
+#[cfg(windows)]
+impl Write for WindowsText<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        for part in bytes.split_inclusive(|&b| b == b'\n') {
+            if let Some(line) = part.strip_suffix(b"\n") {
+                self.0.write_all(line)?;
+                self.0.write_all(b"\r\n")?;
+            } else {
+                self.0.write_all(part)?;
+            }
+        }
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
 pub fn render(
     path: Option<&Path>,
     out: &mut dyn Write,
     report: impl FnOnce(&mut dyn Write) -> io::Result<()>,
 ) -> io::Result<()> {
+    #[cfg(windows)]
+    let report = |writer: &mut dyn Write| report(&mut WindowsText(writer));
     let Some(path) = path else {
         return report(out);
     };

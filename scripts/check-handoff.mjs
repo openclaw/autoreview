@@ -2,7 +2,7 @@ import { referenceRelease } from "./reference-release.mjs";
 // Exercise both producers and submitters. Each producer owns its frozen
 // prompts; both submitters must preserve its exact public outcome.
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -47,8 +47,10 @@ async function review(base, scenario, producer, submitter, label) {
   const handoff = join(parent, "exchange");
   const reportPath = join(parent, "report.json");
   const statusPath = join(parent, "status.json");
+  const advisory=join(parent,"preflight.md");
+  const preflight=scenario.preflight ? ["--preflight-output",advisory,"--preflight-repo","example/repo"] : [];
   const scope=scenario.auto ? [] : ["--mode","branch","--base",base];
-  const child = spawn(producer[0], [...producer.slice(1), ...scope,
+  const child = spawn(producer[0], [...producer.slice(1), ...scope,...preflight,
     "--engine", "openclaw", "--model", "fixture/reviewer", "--native-handoff", handoff,
     "--output", join(parent,"review.txt"), "--json-output", reportPath, "--status-output", statusPath, ...(scenario.options ?? [])],
     { cwd: repo, env:producer[0]===binary ? {...env,PATH:join(root,"native-bin")} : env, stdio: ["ignore", "pipe", "pipe"], timeout: 30000 });
@@ -102,13 +104,25 @@ async function review(base, scenario, producer, submitter, label) {
     assert.equal(status.report_produced, existsSync(reportPath));
     assert.equal(status.report_produced, scenario.status !== "reviewer_unavailable");
     const report = existsSync(reportPath) ? JSON.parse(readFileSync(reportPath)) : null;
-    assert.deepEqual(readdirSync(parent).sort(), report ? ["report.json", "review.txt", "status.json"] : ["status.json"]);
+    const artifacts=report ? ["report.json","review.txt","status.json"] : ["status.json"];
+    let advisoryText=null;
+    if(scenario.preflight) {
+      artifacts.push("preflight.md");
+      const text=readFileSync(advisory,"utf8");
+      const version="source-"+digest(readFileSync(producer[0]===binary ? binary : helper)).slice(0,12);
+      assert.ok(text.startsWith("<!-- openclaw-preflight:v1\n") && text.endsWith("\n-->"));
+      const block=JSON.parse(text.split("\n")[1]);
+      assert.equal(block.base,base);assert.equal(block.repo,"example/repo");assert.equal(block.tool.version,version);
+      assert.equal(block.completion,scenario.status==="incomplete"?"partial":"complete");
+      advisoryText=text.replace(version,"source-<qualified-producer>");
+    }
+    assert.deepEqual(readdirSync(parent).sort(),artifacts.sort());
     const human = report ? readFileSync(join(parent,"review.txt"),"utf8") : null;
     if (scenario.name === "render-and-redact") {
       assert.ok(!JSON.stringify(report).includes("synthetic-pass"));
       assert.match(human,/\\u202e/); assert.match(human,/\\x09with \[REDACTED\]/);
     }
-    return { code, prompts, status, report, human };
+    return { code, prompts, status, report, human, advisoryText };
   } finally {
     if (child.exitCode === null && child.signalCode === null) child.kill();
     await closed;
@@ -131,9 +145,23 @@ try {
   const base = git("rev-parse", "HEAD");
   writeFileSync(join(repo, "shipping.js"), "export const free = total => total > 100;\n");
   git("commit", "-qam", "change threshold");
+  for(const scenario of [
+    {name:"preflight",preflight:true,code:0,status:"scoped-clean",report:clean},
+    {name:"preflight-incomplete",preflight:true,code:2,status:"incomplete",report:clean,options:["--require-finding","threshold"]},
+  ]) {
+    const reference=await review(base,scenario,oracle,oracle,"legacy-export");
+    const candidate=await review(base,scenario,[binary],[binary],"native-export");
+    assert.equal(candidate.advisoryText,reference.advisoryText);
+  }
   writeFileSync(join(repo, "policy.md"), "uncommitted replacement policy with different length\n");
   writeFileSync(join(repo, "examples.txt"), Array.from({ length: 2000 }, (_, i) =>
     `Example ${i}: totals exactly equal to 100 qualify.\n`).join(""));
+  for(const producer of [oracle,[binary]]) {
+    const advisory=join(root,"dirty-export.md");writeFileSync(advisory,"stale");
+    const proof=spawnSync(producer[0],[...producer.slice(1),"--mode","branch","--base",base,"--engine","openclaw","--native-handoff",join(root,"dirty-exchange"),"--preflight-output",advisory,"--preflight-repo","example/repo"],{cwd:repo,env,encoding:"utf8",timeout:10000});
+    assert.notEqual(proof.status,0);assert.equal(existsSync(advisory),false,proof.stderr);
+    assert.equal(existsSync(join(root,"dirty-exchange")),false);
+  }
   const localCase = {name:"auto-local",auto:true,code:0,status:"scoped-clean",report:clean};
   // Only the staged version contains the defect; the working copy restores
   // the old threshold. Omitted mode must prepare the local review.

@@ -29,6 +29,8 @@ struct Options {
     datasets: Vec<String>,
     contexts: Vec<String>,
     context_files: Vec<String>,
+    preflight: Option<PathBuf>,
+    preflight_repo: Option<String>,
     human: Option<PathBuf>,
     json: Option<PathBuf>,
     status: Option<PathBuf>,
@@ -75,6 +77,8 @@ impl Options {
             datasets: vec![],
             contexts: vec![],
             context_files: vec![],
+            preflight: None,
+            preflight_repo: None,
             human: None,
             json: None,
             status: None,
@@ -124,6 +128,8 @@ impl Options {
                 "--max-review-passes" => requested_passes = Some(value()?),
 
                 "--max-prompt-bytes" => opt.budget = value()?.parse().map_err(io::Error::other)?,
+                "--preflight-output" => opt.preflight = Some(nonblank()?.into()),
+                "--preflight-repo" => opt.preflight_repo = Some(nonblank()?.to_owned()),
                 "--output" => opt.human = Some(nonblank()?.into()),
                 "--json-output" => opt.json = Some(nonblank()?.into()),
                 "--status-output" => opt.status = Some(nonblank()?.into()),
@@ -154,6 +160,21 @@ impl Options {
         if let Some(raw) = timeout {
             opt.timeout = Duration::try_from_secs_f64(raw.parse().map_err(io::Error::other)?)
                 .map_err(io::Error::other)?;
+        }
+        if opt.preflight.is_some() != opt.preflight_repo.is_some() {
+            return Err(io::Error::other(
+                "--preflight-output and --preflight-repo must be used together",
+            ));
+        }
+        if let Some(repo) = &opt.preflight_repo {
+            if !matches!(mode, "auto" | "branch") || opt.dry {
+                return Err(io::Error::other(
+                    "preflight export requires a real branch review",
+                ));
+            }
+            if !crate::preflight::valid_repo(repo) {
+                return Err(io::Error::other("preflight repository must be owner/repo"));
+            }
         }
         let selected = reviewer::Engine::parse(&engine)?;
         if opt.handoff.is_some()
@@ -456,6 +477,7 @@ pub fn run(args: &[String], signal: &AtomicUsize, output: &mut dyn io::Write) ->
             .iter()
             .chain(opt.status.iter())
             .chain(opt.human.iter())
+            .chain(opt.preflight.iter())
         {
             let dest = std::path::absolute(output)?;
             if dest.starts_with(&root)
@@ -477,6 +499,7 @@ pub fn run(args: &[String], signal: &AtomicUsize, output: &mut dyn io::Write) ->
     }
     let outputs = Outputs::prepare(
         &repo.root,
+        opt.preflight.as_deref(),
         opt.human.as_deref(),
         opt.json.as_deref(),
         opt.status.as_deref(),
@@ -512,6 +535,11 @@ pub fn run(args: &[String], signal: &AtomicUsize, output: &mut dyn io::Write) ->
     if opt.mode == "branch" && opt.base.is_none() {
         opt.base = Some(repo.branch_base(signal)?);
     }
+    if opt.preflight.is_some() && (opt.mode != "branch" || crate::local::dirty(&repo)?) {
+        return Err(io::Error::other(
+            "preflight export requires a clean committed branch",
+        ));
+    }
     let base_pin = opt.base.as_deref().map(|r| repo.pin(r)).transpose()?;
     let mut candidate = match opt.mode.as_str() {
         "commit" => repo.capture(opt.revision.as_deref().unwrap_or("HEAD"), CAPTURE_LIMIT)?,
@@ -529,6 +557,20 @@ pub fn run(args: &[String], signal: &AtomicUsize, output: &mut dyn io::Write) ->
             opt.base.is_some(),
             CAPTURE_LIMIT,
         )?,
+    };
+    let preflight_version = if opt.preflight.is_some() {
+        if candidate.paths.is_empty()
+            || candidate.commit.len() != 40
+            || candidate.parent.as_ref().is_none_or(|p| p.len() != 40)
+            || repo.pin("HEAD")? != candidate.commit
+        {
+            return Err(io::Error::other(
+                "preflight export requires a nonempty frozen 40-hex branch range",
+            ));
+        }
+        Some(crate::preflight::version()?)
+    } else {
+        None
     };
     let scope = match opt.mode.as_str() {
         "local" => format!(
@@ -738,5 +780,32 @@ pub fn run(args: &[String], signal: &AtomicUsize, output: &mut dyn io::Write) ->
         None,
         Some(&usage),
     )?;
+    if let (Some(path), Some(repository), Some(version)) = (
+        &status.outputs.preflight,
+        &opt.preflight_repo,
+        preflight_version,
+    ) {
+        // The advisory is published after the authoritative verdict. Bind it
+        // again to the clean frozen range; export failure preserves the result.
+        let export = || -> io::Result<()> {
+            if crate::local::dirty(&repo)? || check(&runner, &plan.evidence_hash, true).is_err() {
+                return Err(io::Error::other("source changed before preflight export"));
+            }
+            let block = crate::preflight::block(
+                repository,
+                candidate.parent.as_deref().unwrap(),
+                &candidate.commit,
+                &version,
+                &opt.threshold,
+                &report,
+            )?;
+            destination::render(Some(path), &mut io::sink(), |out| {
+                out.write_all(block.as_bytes())
+            })
+        };
+        if let Err(err) = export() {
+            eprintln!("preflight export failed: {err}; native review outcome preserved");
+        }
+    }
     Ok(exit)
 }

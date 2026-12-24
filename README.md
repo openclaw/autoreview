@@ -38,6 +38,8 @@ Use `--prompt` for additional instructions and `--prompt-file instructions.md` f
 
 Use `--output ../review.txt` to archive the human-readable verdict printed to stdout. Use `--require-finding TEXT` more than once to require multiple accepted findings or phrases. A missing phrase makes the review incomplete and returns exit 2, including when `--expect-findings` is set.
 
+For an advisory on a clean committed branch, add `--preflight-output ../preflight.md --preflight-repo OWNER/REPO`. The block records the reviewed merge base and head, the executable identity, completion and finding counts. A dirty branch clears the stale advisory and refuses export.
+
 ## Run Pi or Claude Code
 
 Use `--engine pi` with Pi 0.79.0 or newer, or `--engine claude` with Claude Code 2.1.169 or newer. Claude Fable requires 2.1.170. Select the binary with `--pi-bin` or `--claude-bin`. Both use the same native commit, branch and local capture and report paths as Codex.

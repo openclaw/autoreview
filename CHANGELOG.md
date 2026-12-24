@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Clean branch reviews export the OpenClaw v1 preflight block with the frozen range, executable identity and finding counts. Windows human reports use platform text line endings.
+
 * `--output` archives the operator report, including filtered findings and incomplete provider observations. Repeated `--require-finding` arguments check accepted findings before merge and can make a review incomplete. Proxy credentials are redacted from the published report.
 
 * Native Amp reviews on Linux and macOS verify the CLI, isolated plugin inventory and MCP denial before exposing review content. Execution checks the private result, outer stream and observed exit code before publishing.
