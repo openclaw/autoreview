@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import {execFileSync} from "node:child_process";
 import {createHash} from "node:crypto";
-import {createWriteStream, mkdtempSync, rmSync, statSync} from "node:fs";
+import {copyFileSync, createReadStream, createWriteStream, existsSync, mkdirSync, mkdtempSync, rmSync, statSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join, resolve} from "node:path";
-import {Readable, Transform} from "node:stream";
+import {Readable} from "node:stream";
 import {pipeline} from "node:stream/promises";
 
 // Pinned release artifacts from the first CLI line with --no-approve.
@@ -37,14 +37,34 @@ const url = pi ? "https://github.com/earendil-works/pi/releases/download/v0.79.0
 const dir = mkdtempSync(join(tmpdir(),"autoreview-engine-package-"));
 try {
   const archive = join(dir,name);
-  const response = await fetch(url,
-    {signal:AbortSignal.timeout(120000)});
-  assert.ok(response.ok && response.body, "failed to fetch pinned CLI archive: " + response.status);
+  const cache = process.env.AUTOREVIEW_QUALIFICATION_CACHE;
+  const cached = cache && join(cache,name);
+  if (cached && existsSync(cached)) {
+    copyFileSync(cached,archive);
+  } else {
+    // Retry an idempotent GET once when the vendor connection fails. A
+    // non-success HTTP response or a digest mismatch remains a hard failure.
+    for (let attempt=0; ; attempt++) {
+      try {
+        const response = await fetch(url,{signal:AbortSignal.timeout(120000)});
+        assert.ok(response.ok && response.body,"failed to fetch pinned CLI archive: "+response.status);
+        await pipeline(Readable.fromWeb(response.body),createWriteStream(archive,{flags:"wx",mode:0o600}));
+        break;
+      } catch (error) {
+        const code = error.cause?.code ?? error.code;
+        if (attempt || !["UND_ERR_CONNECT_TIMEOUT","ECONNRESET","EAI_AGAIN","ETIMEDOUT","UND_ERR_SOCKET"].includes(code)) throw error;
+        rmSync(archive,{force:true});
+        console.error("retrying pinned CLI download after",code);
+      }
+    }
+  }
   const digest = createHash(pi ? "sha256" : "sha512");
-  await pipeline(Readable.fromWeb(response.body),new Transform({transform(data, _, callback) {
-    digest.update(data); callback(null,data);
-  }}),createWriteStream(archive,{flags:"wx",mode:0o600}));
+  for await (const part of createReadStream(archive)) digest.update(part);
   assert.equal(digest.digest(pi ? "hex" : "base64"),expected);
+  if (cached && !existsSync(cached)) {
+    mkdirSync(cache,{recursive:true});
+    copyFileSync(archive,cached);
+  }
   const tar = windows ? join(process.env.SystemRoot,"System32","tar.exe") : "tar";
   const entries = execFileSync(tar,["-tf",archive],{encoding:"utf8"}).split(/\r?\n/);
   execFileSync(tar,["-xf",archive,"-C",dir]);

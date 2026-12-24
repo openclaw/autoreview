@@ -73,8 +73,15 @@ jobs:
       - name: Measure the released helper on the native scale runner
         if: matrix.os == 'ubuntu-24.04'
         run: python3 -I -B target/qualification-current/skills/autoreview/scripts/measure_capture.py --sizes-mib 1 4 8 16 32 64
+      - name: Restore pinned reviewer archives
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ${{ runner.temp }}/autoreview-reviewer-archives
+          key: pinned-reviewers-v1-${{ matrix.os }}-${{ hashFiles('scripts/check-engine-package.mjs') }}
       - name: Exercise installed Pi and Claude Code with loopback providers
         shell: bash
+        env:
+          AUTOREVIEW_QUALIFICATION_CACHE: ${{ runner.temp }}/autoreview-reviewer-archives
         run: |
           native=target/release/autoreview
           if [[ "$RUNNER_OS" == Windows ]]; then native+=.exe; fi
