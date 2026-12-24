@@ -36,12 +36,7 @@ pub fn selector(settings: &[String]) -> io::Result<Option<&str>> {
             return Err(invalid("select one bare or quoted provider identifier"));
         }
     }
-    if selected.is_some()
-        && settings.iter().any(|s| {
-            s.split_once('=')
-                .is_some_and(|(key, _)| CONTEXT.contains(&key))
-        })
-    {
+    if selected.is_some() && context_override(settings) {
         return Err(invalid(
             "context overrides would split the selected inference route",
         ));
@@ -49,13 +44,15 @@ pub fn selector(settings: &[String]) -> io::Result<Option<&str>> {
     Ok(selected)
 }
 
+pub(crate) fn context_override(settings: &[String]) -> bool {
+    settings.iter().any(|s| {
+        s.split_once('=')
+            .is_some_and(|(key, _)| CONTEXT.contains(&key))
+    })
+}
+
 pub fn check_hostname_overrides(settings: &[String]) -> io::Result<()> {
-    if selector(settings)?.is_some()
-        || settings.iter().any(|s| {
-            s.split_once('=')
-                .is_some_and(|(key, _)| CONTEXT.contains(&key))
-        })
-    {
+    if selector(settings)?.is_some() || context_override(settings) {
         return Err(invalid(
             "hostname selection cannot be combined with provider or context overrides",
         ));
@@ -311,6 +308,9 @@ impl Route {
             .is_some_and(|t| flags.iter().any(|s| s.contains(t)))
         {
             return Err(invalid("bearer overlaps public route settings"));
+        }
+        if !by_host {
+            flags.extend(crate::reviewer::codex_login::constraints(config)?);
         }
         Ok(Self { flags })
     }

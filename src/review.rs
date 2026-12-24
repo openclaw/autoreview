@@ -69,6 +69,7 @@ impl Options {
                 fallback: String::new(),
                 codex_config: Vec::new(),
                 codex_route: None,
+                codex_auth_fallback: false,
                 stream: false,
                 stage_dir: None,
                 claude_rules: vec![],
@@ -274,6 +275,7 @@ impl Options {
         }
         if selected == reviewer::Engine::Codex {
             if !no_codex_fallback {
+                opt.settings.codex_auth_fallback = true;
                 opt.settings.fallback =
                     crate::codex::fallback(&opt.settings.model, defaulted).to_owned();
             }
@@ -480,7 +482,14 @@ enum Backend<'a> {
     #[cfg(unix)]
     Guest(crate::handoff::Producer),
 }
-impl Backend<'_> {
+impl<'a> Backend<'a> {
+    fn direct(&mut self) -> Option<&mut reviewer::Runner<'a>> {
+        match self {
+            Self::Direct(r) => Some(r),
+            #[cfg(unix)]
+            Self::Guest(_) => None,
+        }
+    }
     fn preflight(
         &mut self,
         repo: &Repository,
@@ -862,6 +871,11 @@ pub fn run(args: &[String], signal: &AtomicUsize, output: &mut dyn io::Write) ->
         }
         return Ok(0);
     }
+    if let Some(r) = runner.direct() {
+        if let Err(f) = r.select_logged_out_route(signal) {
+            return status.failed(f, None);
+        }
+    }
     let mut reports = Vec::with_capacity(plan.len());
     let mut usage = Value::Null;
     let empty_records = std::collections::BTreeSet::new();
@@ -879,12 +893,13 @@ pub fn run(args: &[String], signal: &AtomicUsize, output: &mut dyn io::Write) ->
         // refs on every pass and the full operator tree before delivery and
         // publication. Local evidence remains mutable between deliveries.
         let mut selected_model = opt.settings.model.as_str();
+        let mut retrying = false;
         let outcome = loop {
             if let Err(f) = check(
                 &plan,
                 &runner,
                 &evidence_hash,
-                i == 0 || opt.mode == "local" || selected_model != opt.settings.model,
+                i == 0 || opt.mode == "local" || retrying,
             ) {
                 return status.failed(f, (!usage.is_null()).then_some(&usage));
             }
@@ -902,7 +917,13 @@ pub fn run(args: &[String], signal: &AtomicUsize, output: &mut dyn io::Write) ->
                     return status.failed(f, None);
                 }
             }
-            if outcome.as_ref().is_err_and(|f| f.reason == "model_access")
+            if outcome.as_ref().is_err_and(|f| f.codex_route_failure)
+                && runner
+                    .direct()
+                    .is_some_and(reviewer::Runner::activate_codex_fallback)
+            {
+                eprintln!("retrying the same Codex model with the configured provider");
+            } else if outcome.as_ref().is_err_and(|f| f.reason == "model_access")
                 && engine == reviewer::Engine::Codex
                 && selected_model == opt.settings.model
                 && !opt.settings.fallback.is_empty()
@@ -913,6 +934,7 @@ pub fn run(args: &[String], signal: &AtomicUsize, output: &mut dyn io::Write) ->
             } else {
                 break outcome;
             }
+            retrying = true;
         };
         let payload = match outcome {
             Ok(v) => v,

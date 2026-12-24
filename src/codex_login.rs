@@ -66,8 +66,7 @@ pub(crate) fn read_config(repo: &Repository, source: &Path) -> io::Result<toml::
         .ok_or_else(|| io::Error::other("invalid external Codex configuration"))
 }
 
-fn policy(repo: &Repository, source: &Path) -> io::Result<Policy> {
-    let config = read_config(repo, source)?;
+fn policy(config: &toml::Table) -> io::Result<Policy> {
     let store = match config
         .get("cli_auth_credentials_store")
         .map(toml::Value::as_str)
@@ -80,7 +79,7 @@ fn policy(repo: &Repository, source: &Path) -> io::Result<Policy> {
     };
     Ok(Policy {
         store,
-        restrictions: constraints(&config)?,
+        restrictions: constraints(config)?,
     })
 }
 
@@ -117,10 +116,15 @@ pub(crate) fn constraints(config: &toml::Table) -> io::Result<Vec<String>> {
 }
 
 impl Login {
-    pub fn stage(repo: &Repository, source: &Path, private_home: &Path) -> io::Result<Self> {
+    pub fn stage(
+        repo: &Repository,
+        source: &Path,
+        private_home: &Path,
+        config: &toml::Table,
+    ) -> io::Result<Self> {
         let mut login = Self {
             source: source.to_owned(),
-            policy: policy(repo, source)?,
+            policy: policy(config)?,
             linked: false,
         };
         let original = source.join("auth.json");
@@ -192,7 +196,7 @@ impl Login {
         }
         // A refresh intentionally changes auth.json, including its inode.
         // The operator's login constraints still bind each admitted attempt.
-        if policy(repo, &self.source)? != self.policy {
+        if policy(&read_config(repo, &self.source)?)? != self.policy {
             return Err(io::Error::other("Codex login policy changed during review"));
         }
         let original = self.source.join("auth.json");
@@ -238,7 +242,8 @@ mod tests {
             "cli_auth_credentials_store='keyring'\n",
         )
         .unwrap();
-        let login = Login::stage(&repo, &source, &base.join("private")).unwrap();
+        let config = read_config(&repo, &source).unwrap();
+        let login = Login::stage(&repo, &source, &base.join("private"), &config).unwrap();
         login.verify(&repo).unwrap();
         fs::rename(&source, &moved).unwrap();
         std::os::unix::fs::symlink(&moved, &source).unwrap();

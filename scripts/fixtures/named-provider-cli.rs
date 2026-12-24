@@ -115,7 +115,13 @@ fn main() {
 
     let profile = fs::canonicalize(env::var_os("CODEX_HOME").unwrap()).unwrap();
     assert_ne!(profile, fs::canonicalize(home.join(".codex")).unwrap());
-    assert!(!profile.join("auth.json").exists());
+    let fallback = env!("ROUTE_TEST_MODE") == "--auth-fallback";
+    let exec = args.iter().any(|a| a == "exec");
+    let login_status = args.windows(2).any(|a| a == ["login", "status"]);
+    let provider = args.iter().any(|a| a.starts_with("model_provider="));
+    if !fallback || provider || (!exec && !login_status) {
+        assert!(!profile.join("auth.json").exists());
+    }
     assert_ne!(
         fs::canonicalize(env::var_os("HOME").unwrap()).unwrap(),
         fs::canonicalize(&home).unwrap()
@@ -125,7 +131,35 @@ fn main() {
         fs::canonicalize(root.join("repo")).unwrap()
     );
     let mut vendor = Command::new(env!("ROUTE_TEST_CODEX"));
-    if args.iter().any(|arg| arg == "exec") {
+    if fallback && login_status {
+        record("login-status");
+        if fs::read_to_string(root.join("scenario")).unwrap() == "unknown-status" {
+            eprintln!("Error checking login status: Not logged in could not be verified");
+            std::process::exit(1);
+        }
+    } else if fallback && exec && !provider {
+        assert!(profile.join("auth.json").is_file());
+        record("subscription");
+        fs::write(
+            home.join(".codex/config.toml"),
+            "model_provider='discarded'\n",
+        )
+        .unwrap();
+        // The genuine CLI owns the actual HTTP failure. Add a billable sample
+        // separately to exercise usage arriving before that terminal failure.
+        println!(
+            r#"{{"type":"turn.completed","usage":{{"input_tokens":11,"cached_input_tokens":1,"output_tokens":3,"reasoning_output_tokens":1}}}}"#
+        );
+        std::io::stdout().flush().unwrap();
+        vendor.env("CODEX_CA_CERTIFICATE", root.join("ca.pem"));
+        vendor.args([
+            "-c",
+            &format!(
+                "openai_base_url=\"{}/subscription\"",
+                env!("ROUTE_TEST_URL")
+            ),
+        ]);
+    } else if exec {
         let staged = fs::read_to_string(profile.join("config.toml")).unwrap_or_default();
         let projection = format!("{}\n{staged}", args.join("\n"));
         assert!(projection.contains(env!("ROUTE_TEST_URL")));

@@ -17,15 +17,17 @@ import { createServer } from "node:https";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { zstdDecompressSync } from "node:zlib";
 
 const args = process.argv.slice(2);
 assert.ok(
   args.length === 3 || args.length === 4,
-  "usage: node scripts/check-codex-provider.mjs <native> <installed Codex 0.179.0> <git> [--named-only|--hostname-only]",
+  "usage: node scripts/check-codex-provider.mjs <native> <installed Codex 0.179.0> <git> [--named-only|--hostname-only|--auth-fallback]",
 );
 const mode = args[3] ?? "--named-only";
-assert.ok(["--named-only", "--hostname-only"].includes(mode));
+assert.ok(["--named-only", "--hostname-only", "--auth-fallback"].includes(mode));
 const hostnameOnly = mode === "--hostname-only";
+const fallbackOnly = mode === "--auth-fallback";
 const windows = process.platform === "win32";
 const [native, vendor, git] = args
   .slice(0, 3)
@@ -68,6 +70,7 @@ let server,
   providerError,
   contacts = 0,
   reviews = 0,
+  subscriptionReviews = 0,
   behavior = "complete";
 async function startProvider() {
   const tlsConfig = join(root, "openssl.cnf");
@@ -136,12 +139,13 @@ async function startProvider() {
     async (req, res) => {
       contacts++;
       try {
-        if (req.method !== "POST" || req.url !== "/v1/responses") {
+        const subscription = fallbackOnly && req.url === "/v1/subscription/responses";
+        if (req.method !== "POST" || (!subscription && req.url !== "/v1/responses")) {
           res.writeHead(404).end();
           return;
         }
         assert.ok(
-          req.headers.authorization === "Bearer " + (hostnameOnly ? hostnameToken : secret),
+          req.headers.authorization === "Bearer " + (subscription ? "unselected-auth-marker" : hostnameOnly ? hostnameToken : secret),
           "provider did not receive the selected synthetic token",
         );
         let bytes = 0;
@@ -151,7 +155,8 @@ async function startProvider() {
           assert.ok(bytes < 4_000_000, "review request exceeded fixture budget");
           chunks.push(chunk);
         }
-        const body = JSON.parse(Buffer.concat(chunks));
+        const data = Buffer.concat(chunks);
+        const body = JSON.parse(req.headers["content-encoding"] === "zstd" ? zstdDecompressSync(data, {maxOutputLength: 4_000_000}) : data);
         assert.equal(body.stream, true);
         assert.equal(body.model, "gpt-6.1-sol");
         const source = JSON.stringify(body.input);
@@ -168,6 +173,17 @@ async function startProvider() {
           assert.ok(!source.includes(forbidden), "provider received out-of-scope input");
         }
         reviews++;
+        if (subscription) subscriptionReviews++;
+        const firstBatch = subscription && behavior === "mutation" && subscriptionReviews === 1;
+        if ((subscription && !firstBatch) || (fallbackOnly && behavior === "both-denied")) {
+          if (subscription && behavior === "mutation") writeFileSync(join(repo, "discount.js"), "changed during second pass\n");
+          const message = behavior === "unsupported"
+            ? "The 'gpt-6.1-sol' model is not supported when using Codex with a ChatGPT account."
+            : ["unknown-status", "unrelated"].includes(behavior) ? "Fixture rejected unrelated request settings." : "Invalid API key";
+          res.writeHead(400, {"Content-Type": "application/json"})
+            .end(JSON.stringify({error: {type: "invalid_request_error", message}}));
+          return;
+        }
         res.writeHead(200, { "Content-Type": "text/event-stream" });
         const event = (data) =>
           res.write("event: " + data.type + "\ndata: " + JSON.stringify(data) + "\n\n");
@@ -175,7 +191,7 @@ async function startProvider() {
         event({ type: "response.created", response });
         // Leave the first socket open and idle. The installed CLI must retry
         // using the projected idle interval before the outer review deadline.
-        if (!hostnameOnly && reviews === 1) return;
+        if (!hostnameOnly && !fallbackOnly && reviews === 1) return;
         // Codex measures idle time between SSE events. The outer review deadline
         // must still terminate a stream that keeps producing activity.
         const heartbeat = setInterval(() => event({ type: "response.in_progress", response }), 200);
@@ -197,7 +213,7 @@ async function startProvider() {
             });
             res.end();
           },
-          hostnameOnly ? 0 : behavior === "deadline" ? 45_000 : 2_600,
+          hostnameOnly || fallbackOnly ? 0 : behavior === "deadline" ? 45_000 : 2_600,
         );
         res.once("close", () => {
           clearInterval(heartbeat);
@@ -361,7 +377,7 @@ try {
         ...selectors,
         "--model",
         "gpt-6.1-sol",
-        "--codex-no-fallback",
+        ...(fallbackOnly ? [] : ["--codex-no-fallback"]),
         "--max-priority",
         "P3",
         "--expect-findings",
@@ -414,7 +430,61 @@ try {
     return bytes;
   }
 
-  if (hostnameOnly) {
+  if (fallbackOnly) {
+    const login = join(profile, "auth.json");
+    const scenario = async (name, selectors = [], config = routeConfig(url)) => {
+      behavior = name;
+      subscriptionReviews = 0;
+      writeFileSync(join(root, "scenario"), name);
+      rmSync(events, {force:true});
+      const result = await run(selectors, 45, config);
+      const observed = existsSync(events) ? readFileSync(events, "utf8").trim().split("\n") : [];
+      const launches = observed.filter(e => e !== "auth");
+      return {result, launches, usedHelper: observed.includes("auth"), status: JSON.parse(readFileSync(status))};
+    };
+    rmSync(login);
+    // Codex login status checks saved authentication independently of an exec
+    // API key. The selected provider must receive only its own credential.
+    env.CODEX_API_KEY = "synthetic-unselected-key";
+    const loggedOut = await scenario("logged-out");
+    completed(loggedOut.result);
+    assert.deepEqual(loggedOut.launches, ["login-status", "exec"]);
+    assert.equal(loggedOut.usedHelper, true);
+    assert.equal(loggedOut.status.usage.attempts, 1);
+    delete env.CODEX_API_KEY;
+    writeFileSync(login, JSON.stringify({OPENAI_API_KEY:"unselected-auth-marker"}), {mode:0o600});
+    for (const name of ["auth-denied","unsupported"]) {
+      const switched = await scenario(name);
+      completed(switched.result);
+      assert.deepEqual(switched.launches, ["login-status", "subscription", "exec"]);
+      assert.equal(switched.usedHelper, true);
+      assert.equal(switched.status.usage.attempts, 2);
+      assert.equal(switched.status.usage.partial_attempts, 1);
+      assert.equal(switched.status.usage.tokens.input_tokens, 131);
+      assert.equal(switched.status.usage.tokens.output_tokens, 43);
+    }
+    const prior = readFileSync(report);
+    writeFileSync(join(repo, "batch-notes.txt"), Array.from({length:1000}, (_,i) => `fixture row ${i} ${"x".repeat(48)}\n`).join(""));
+    for (const [name, selectors, config, expected] of [
+      ["unrelated", [], routeConfig(url), ["login-status", "subscription"]],
+      ["unknown-status", [], routeConfig(url), ["login-status", "subscription"]],
+      ["pinned", ["--codex-no-fallback"], routeConfig(url), ["subscription"]],
+      ["invalid-route", [], routeConfig(url).replace("stream_idle_timeout_ms = 1200","unqualified_field = true"), ["subscription"]],
+      ["both-denied", [], routeConfig(url), ["login-status", "subscription", "exec"]],
+      ["mutation", ["--dataset","batch-notes.txt","--max-prompt-bytes","20000"], routeConfig(url),
+        ["login-status", "subscription", "subscription"]],
+    ]) {
+      const attempt = await scenario(name, selectors, config);
+      assert.notEqual(attempt.result.code, 0, name);
+      assert.deepEqual(attempt.launches, expected, name);
+      assert.equal(attempt.usedHelper, name === "both-denied", name);
+      assert.equal(attempt.status.usage.attempts, ["both-denied","mutation"].includes(name) ? 2 : 1);
+      assert.equal(attempt.status.usage.tokens.input_tokens, name === "mutation" ? 131 : 11);
+      if (name === "mutation") assert.equal(attempt.status.reason, "source_changed");
+      assert.deepEqual(readFileSync(report), prior);
+    }
+    console.log("Codex login status, same-model provider retry, billed attempts, source revalidation, and fallback refusals passed.");
+  } else if (hostnameOnly) {
     const route = ["--codex-route", "127.0.0.1"];
     if (windows) {
       refused(await run(route, 45, hostnameConfig(url)), "Windows hostname selection");

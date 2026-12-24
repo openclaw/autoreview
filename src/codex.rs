@@ -179,9 +179,48 @@ pub fn model_access_failure(stdout: &[u8], stderr: &[u8], model: &str) -> bool {
     denied
 }
 
+pub fn auth_route_failure(stdout: &[u8], stderr: &[u8]) -> bool {
+    [(stderr, true), (stdout, false)]
+        .into_iter()
+        .any(|(bytes, plain)| {
+            bytes.split(|&b| b == b'\n').any(|row| {
+                any_diagnostic(row, plain, |message| {
+                    let lower = message.to_ascii_lowercase();
+                    lower.contains("not supported when using codex with a chatgpt account")
+                        || AUTH_TRANSIENT
+                            .iter()
+                            .chain(AUTH_TERMINAL.iter())
+                            .any(|s| lower.contains(s))
+                })
+            })
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_authentication_and_subscription_refusals_authorize_a_provider_change() {
+        let subscription = "The model is not supported when using Codex with a ChatGPT account.";
+        let event = |kind: &str, message: &str| {
+            serde_json::json!({"type":kind,"message":message}).to_string()
+        };
+        assert!(auth_route_failure(
+            event("error", subscription).as_bytes(),
+            b""
+        ));
+        assert!(auth_route_failure(b"", b"HTTP 401"));
+        assert!(!auth_route_failure(
+            event("item.completed", subscription).as_bytes(),
+            b""
+        ));
+        assert!(!auth_route_failure(b"invalid api key", b""));
+        assert!(!auth_route_failure(
+            event("error", "model does not exist or you do not have access").as_bytes(),
+            b""
+        ));
+    }
 
     #[test]
     fn authentication_recovery_counts_complete_diagnostics_in_a_rolling_minute() {

@@ -23,6 +23,7 @@ pub struct Failure {
     pub code: Option<i32>,
     pub signal: usize,
     pub timed_out: bool,
+    pub codex_route_failure: bool,
 }
 impl Failure {
     pub fn new(reason: &'static str) -> Self {
@@ -31,6 +32,7 @@ impl Failure {
             code: None,
             signal: 0,
             timed_out: reason == "timeout",
+            codex_route_failure: false,
         }
     }
 }
@@ -57,10 +59,8 @@ pub fn interrupted(signal: &AtomicUsize) -> Result<(), Failure> {
         Ok(())
     } else {
         Err(Failure {
-            reason: "interrupted",
-            code: None,
             signal: s,
-            timed_out: false,
+            ..Failure::new("interrupted")
         })
     }
 }
@@ -164,6 +164,7 @@ pub struct Settings {
     pub fallback: String,
     pub codex_config: Vec<String>,
     pub codex_route: Option<String>,
+    pub codex_auth_fallback: bool,
     pub stream: bool,
     pub stage_dir: Option<PathBuf>,
     pub claude_rules: Vec<String>,
@@ -180,6 +181,7 @@ pub struct Runner<'a> {
     profile: Option<PathBuf>,
     codex_login: Option<codex_login::Login>,
     codex_provider: Option<crate::codex_provider::Route>,
+    pending_codex_provider: Option<crate::codex_provider::Route>,
     first_stage: Option<Box<Value>>,
     openclaw: Option<crate::openclaw::Context>,
     openclaw_policy: Option<Value>,
@@ -267,6 +269,7 @@ impl<'a> Runner<'a> {
             "workspace",
             "home",
             "codex",
+            "provider-home",
             "state",
             "log",
             "config",
@@ -295,41 +298,56 @@ impl<'a> Runner<'a> {
             Engine::OpenClaw | Engine::Amp => None,
         };
         let named = crate::codex_provider::selector(&settings.codex_config)?;
-        let codex_provider = if named.is_some() || settings.codex_route.is_some() {
-            let source = profile.as_deref().ok_or_else(|| {
-                io::Error::other("selected Codex provider requires an external configuration")
-            })?;
+        let mut codex_provider = None;
+        let mut codex_login = None;
+        let mut pending_codex_provider = None;
+        if let Some(source) = profile
+            .as_deref()
+            .filter(|_| settings.engine == Engine::Codex)
+        {
             if settings.codex_route.is_some() {
                 crate::codex_hostname::trusted_config(repo, source)?;
             }
             let config = codex_login::read_config(repo, source)?;
             let id = match &settings.codex_route {
-                Some(host) => crate::codex_hostname::provider(&config, host)?,
-                None => named.unwrap(),
+                Some(host) => Some(crate::codex_hostname::provider(&config, host)?),
+                None => named,
             };
-            let mut route = crate::codex_provider::Route::stage(
-                repo,
-                source,
-                runtime.path(),
-                id,
-                &config,
-                settings.codex_route.is_some(),
-            )?;
-            if settings.codex_route.is_none() {
-                route.flags.extend(codex_login::constraints(&config)?);
+            let stage = |id, by_host| {
+                crate::codex_provider::Route::stage(
+                    repo,
+                    source,
+                    runtime.path(),
+                    id,
+                    &config,
+                    by_host,
+                )
+            };
+            if let Some(id) = id {
+                codex_provider = Some(stage(id, settings.codex_route.is_some())?);
+            } else {
+                codex_login = Some(codex_login::Login::stage(
+                    repo,
+                    source,
+                    &runtime.path().join("codex"),
+                    &config,
+                )?);
+                // The optional route and login policy come from one snapshot.
+                // Invalid optional providers leave the subscription route intact.
+                if settings.codex_auth_fallback
+                    && !crate::codex_provider::context_override(&settings.codex_config)
+                {
+                    pending_codex_provider = config
+                        .get("model_provider")
+                        .and_then(toml::Value::as_str)
+                        .and_then(|id| stage(id, false).ok());
+                }
             }
-            Some(route)
-        } else {
-            None
-        };
-        let codex_login = if settings.engine == Engine::Codex && codex_provider.is_none() {
-            profile
-                .as_deref()
-                .map(|p| codex_login::Login::stage(repo, p, &runtime.path().join("codex")))
-                .transpose()?
-        } else {
-            None
-        };
+        } else if named.is_some() || settings.codex_route.is_some() {
+            return Err(io::Error::other(
+                "selected Codex provider requires an external configuration",
+            ));
+        }
         let mut provider_keys = vec![];
         if settings.engine == Engine::Pi {
             for k in env::var("AUTOREVIEW_PROVIDER_ENV_ALLOW")
@@ -377,6 +395,7 @@ impl<'a> Runner<'a> {
             profile,
             codex_login,
             codex_provider,
+            pending_codex_provider,
             provider_keys,
         })
     }
@@ -479,6 +498,44 @@ impl<'a> Runner<'a> {
         }
         if let Some(context) = &self.openclaw {
             context.verify(repo)?;
+        }
+        Ok(())
+    }
+
+    pub fn activate_codex_fallback(&mut self) -> bool {
+        let Some(route) = self.pending_codex_provider.take() else {
+            return false;
+        };
+        self.codex_provider = Some(route);
+        self.codex_login = None;
+        true
+    }
+
+    pub fn select_logged_out_route(&mut self, signal: &AtomicUsize) -> Result<(), Failure> {
+        if self.pending_codex_provider.is_none() {
+            return Ok(());
+        }
+        let mut cmd = self.command();
+        self.isolation(&mut cmd);
+        if let Some(login) = &self.codex_login {
+            login.configure_exec(&mut cmd);
+        }
+        cmd.args(["login", "status"]);
+        let mut missing = false;
+        match supervise(
+            cmd,
+            self.runtime.path(),
+            Duration::from_secs(10),
+            signal,
+            Output::LoginStatus(&mut missing),
+        ) {
+            Ok(_) if missing && self.activate_codex_fallback() => {
+                eprintln!("Codex is logged out; using the configured provider");
+            }
+            Err(f) if f.signal != 0 || matches!(f.reason, "process_cleanup" | "process_wait") => {
+                return Err(f);
+            }
+            _ => (),
         }
         Ok(())
     }
@@ -837,6 +894,7 @@ impl<'a> Runner<'a> {
             env::var_os("CODEX_API_KEY").filter(|k| !k.is_empty() && self.codex_provider.is_none());
         if key.is_none()
             && self.codex_provider.is_none()
+            && self.pending_codex_provider.is_none()
             && !self
                 .codex_login
                 .as_ref()
@@ -879,6 +937,11 @@ impl<'a> Runner<'a> {
         if let Some(login) = &self.codex_login {
             login.configure_exec(&mut cmd);
         } else {
+            if self.codex_provider.is_some() {
+                // A route switch must never inherit the subscription auth.json
+                // already linked into the original private Codex home.
+                cmd.env("CODEX_HOME", r.join("provider-home"));
+            }
             cmd.args(["-c", "cli_auth_credentials_store=\"file\""]);
         }
         cmd.args([
@@ -1031,6 +1094,7 @@ enum Output<'a> {
         Option<&'a mut crate::codex_stream::Display>,
     ),
     Config(&'a str),
+    LoginStatus(&'a mut bool),
 }
 
 pub(crate) fn capture_git_file(
@@ -1158,6 +1222,7 @@ fn supervise(
         .map_err(problem)?;
     let (mut output, output_limit) = match (&mode, &stream) {
         (Output::GitFile(file, limit, _), _) => (file.try_clone().map_err(problem)?, *limit),
+        (Output::LoginStatus(_), _) => (tempfile::tempfile_in(runtime).map_err(problem)?, 4096),
         (_, Some(f)) => (f.reopen().map_err(problem)?, 8_000_000),
         _ => (tempfile::tempfile_in(runtime).map_err(problem)?, 8_000_000),
     };
@@ -1166,9 +1231,13 @@ fn supervise(
     let mut auth_stop = crate::codex::AuthStop::default();
     let auth_failure = || Failure {
         code: Some(1),
+        codex_route_failure: true,
         ..Failure::new("engine_failed")
     };
     cmd.stdout(output.try_clone().map_err(problem)?);
+    if matches!(mode, Output::LoginStatus(_)) {
+        cmd.stderr(output.try_clone().map_err(problem)?);
+    }
     #[cfg(unix)]
     if matches!(mode, Output::Diagnostic) {
         cmd.stdout(Stdio::null())
@@ -1305,6 +1374,21 @@ fn supervise(
         }
     }
     let status = child.inner_mut().wait().map_err(problem)?;
+    if let Output::LoginStatus(missing) = mode {
+        interrupted(signal)?;
+        observed?;
+        if status.code() == Some(1) && output.metadata().map_err(problem)?.len() <= output_limit {
+            output.rewind().map_err(problem)?;
+            let mut bytes = Vec::new();
+            output
+                .take(output_limit + 1)
+                .read_to_end(&mut bytes)
+                .map_err(problem)?;
+            let diagnostic = bytes.trim_ascii();
+            *missing = diagnostic.is_empty() || diagnostic.eq_ignore_ascii_case(b"Not logged in");
+        }
+        return Ok(Vec::new());
+    }
     let outcome = interrupted(signal).and(observed).and_then(|()| {
         #[cfg(unix)]
         if let Output::Amp { exit, .. } = &mut mode {
@@ -1324,7 +1408,6 @@ fn supervise(
         } else {
             eprintln!("reviewer process exited with {status}");
             Err(Failure {
-                reason: "engine_error",
                 code: {
                     #[cfg(unix)]
                     {
@@ -1336,8 +1419,7 @@ fn supervise(
                         status.code()
                     }
                 },
-                signal: 0,
-                timed_out: false,
+                ..Failure::new("engine_error")
             })
         }
     });
@@ -1395,9 +1477,14 @@ fn supervise(
                     .and_then(|()| log.take(2_000_001).read_to_end(&mut errors))
                     .is_ok()
                     && errors.len() <= 2_000_000
-                    && crate::codex::model_access_failure(&bytes, &errors, model)
                 {
-                    failure.reason = "model_access";
+                    if failure.code.is_some_and(|c| c > 0) {
+                        failure.codex_route_failure =
+                            crate::codex::auth_route_failure(&bytes, &errors);
+                    }
+                    if crate::codex::model_access_failure(&bytes, &errors, model) {
+                        failure.reason = "model_access";
+                    }
                 }
             }
         }
