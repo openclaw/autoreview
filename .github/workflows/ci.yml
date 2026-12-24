@@ -204,11 +204,14 @@ jobs:
           operator_git="$git_bin"
           # Xcode Git links system libraries permitted by the actor’s minimal profile.
           if [[ "$RUNNER_OS" == macOS ]]; then operator_git=$(/usr/bin/xcrun --find git); fi
-          node scripts/check-operator-skill.mjs "$install_root/autoreview/${native##*/}" "$codex_bin" "$claude" "$operator_git"
+          # Run the independent reviewer contracts even when an operator cannot launch.
+          operator_exit=0
+          node scripts/check-operator-skill.mjs "$install_root/autoreview/${native##*/}" "$codex_bin" "$claude" "$operator_git" || operator_exit=$?
           node scripts/check-codex-provider.mjs "$install_root/autoreview/${native##*/}" "$codex_bin" "$(command -v git)"
           node scripts/check-codex-provider.mjs "$install_root/autoreview/${native##*/}" "$codex_bin" "$git_bin" --hostname-only
           node scripts/check-codex-provider.mjs "$install_root/autoreview/${native##*/}" "$codex_bin" "$git_bin" --auth-fallback
           node scripts/check-native-review.mjs "$install_root/autoreview/${native##*/}" "$codex_bin" "$(command -v git)" "$helper" target/qualification-current/skills/autoreview/scripts/autoreview
+          exit "$operator_exit"
       - name: Compare native and released POSIX guest review outcomes
         if: runner.os != 'Windows'
         run: |

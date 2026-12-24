@@ -523,5 +523,11 @@ async function qualify(host) {
   }
 }
 for (const host of only ? [only] : ["codex", "claude"]) {
-  console.log(JSON.stringify({ ...(await qualify(host)), cleaned_up: true }));
+  try {
+    console.log(JSON.stringify({ ...(await qualify(host)), cleaned_up: true }));
+  } catch (error) {
+    // One host's startup failure must not hide the other host's activation result.
+    console.error(error);
+    process.exitCode = 1;
+  }
 }
