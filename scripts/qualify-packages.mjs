@@ -129,7 +129,16 @@ try {
   const installed = join(work, "cargo-install");
   // Exercise the packaged source outside Git, with its published lockfile and
   // no registry access. Each target has already populated its Cargo cache.
-  exec("cargo", ["install", "--offline", "--locked", "--path", join(work, crate), "--root", installed], work);
+  const installTarget = join(work, "cargo-target");
+  if (process.env.GITHUB_ACTIONS === "true" && process.env.RUNNER_ENVIRONMENT === "github-hosted") {
+    const intermediate = join(process.env.RUNNER_TEMP, "autoreview-cargo-intermediates");
+    assert.equal(process.env.CARGO_BUILD_BUILD_DIR, intermediate);
+    // Force Cargo to compile the archive's own crate and build script. Only
+    // locked dependencies can be reused from earlier builds on this runner.
+    exec("cargo", ["clean", "--release", "-p", "openclaw-autoreview", "--target-dir", installTarget], join(work,crate));
+  }
+  exec("cargo", ["install", "--offline", "--locked", "--path", join(work, crate), "--root", installed, "--target-dir", installTarget], work);
+  assert.equal(sha(native),info.executable_sha256,"packaged Cargo install changed the qualification input");
   const installedExe = join(installed, "bin", exe);
   const installedInfo = JSON.parse(exec(installedExe, ["--build-info"], installed));
   assert.equal(installedInfo.version, version);

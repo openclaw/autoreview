@@ -24,6 +24,8 @@ jobs:
           persist-credentials: false
       - name: Install stable Rust
         run: rustup update stable --no-self-update
+      - name: Reuse Rust dependency builds within this runner
+        run: node -e "require('node:fs').appendFileSync(process.env.GITHUB_ENV, 'CARGO_BUILD_BUILD_DIR=' + require('node:path').join(process.env.RUNNER_TEMP, 'autoreview-cargo-intermediates') + require('node:os').EOL)"
       - name: Install format and lint components
         run: rustup component add --toolchain stable rustfmt clippy
       - run: cargo +stable fmt --all -- --check
