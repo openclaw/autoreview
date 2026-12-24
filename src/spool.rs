@@ -21,7 +21,34 @@ pub(crate) fn temp_root(root: &Path) -> io::Result<PathBuf> {
             "review needs a private temporary root outside the repository and macOS shared scratch",
         ));
     }
+    // Git for Windows accepts a DOS or UNC --git-dir argument, while Rust
+    // canonicalize returns a verbatim path. Verify the shortened spelling
+    // still names the resolved directory before passing it to other tools.
+    #[cfg(windows)]
+    {
+        let plain = windows_path(&temp);
+        if plain.canonicalize()? != temp {
+            return Err(io::Error::other("ambiguous Windows temporary path"));
+        }
+        Ok(plain)
+    }
+    #[cfg(unix)]
     Ok(temp)
+}
+
+#[cfg(windows)]
+pub fn windows_path(path: &Path) -> PathBuf {
+    let raw = path.to_str().unwrap_or("");
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{unc}"))
+    } else if let Some(drive) = raw
+        .strip_prefix(r"\\?\")
+        .filter(|s| s.as_bytes().get(1) == Some(&b':'))
+    {
+        PathBuf::from(drive)
+    } else {
+        path.to_owned()
+    }
 }
 
 /// Append-only capture. Other handles may seek after the final append, so
