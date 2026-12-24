@@ -858,6 +858,29 @@ fn only_exited_leader(id: u32) -> bool {
     count == 1 && members[0] == id as i32
 }
 
+pub fn discovered_base(
+    cmd: Command,
+    runtime: &Path,
+    signal: &AtomicUsize,
+) -> io::Result<Option<String>> {
+    match supervise(cmd, runtime, Duration::from_secs(20), signal, Output::Plain) {
+        Ok(bytes) => {
+            let text = String::from_utf8(bytes).map_err(io::Error::other)?;
+            let name = text.trim();
+            if name.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(name.to_owned()))
+            }
+        }
+        Err(f) if f.signal != 0 => Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "PR-base discovery interrupted",
+        )),
+        Err(_) => Ok(None),
+    }
+}
+
 enum Output<'a> {
     Plain,
     ClaudeStream,

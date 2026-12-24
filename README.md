@@ -1,6 +1,6 @@
 # Auto Review
 
-This repository is building the native successor to the [Auto Review agent skill](https://github.com/openclaw/agent-skills/tree/main/skills/autoreview). For a review today, use the released agent skill. The development binary verifies committed file identities, decodes terminal reviewer responses, checks Amp execution streams and OpenClaw model identity, and submits responses to live POSIX guest exchanges. For Codex, Pi, Claude Code and direct OpenClaw on POSIX, the development binary owns capture, reviewer launch and verdict publication.
+This repository is building the native successor to the [Auto Review agent skill](https://github.com/openclaw/agent-skills/tree/main/skills/autoreview). For a review today, use the released agent skill. The development binary verifies committed file identities, decodes terminal reviewer responses, checks Amp execution streams and OpenClaw model identity, and prepares and submits POSIX guest reviews. For Codex, Pi, Claude Code and direct OpenClaw on POSIX, the development binary owns capture, reviewer launch and verdict publication.
 
 ## Install the matching development skill
 
@@ -24,7 +24,7 @@ autoreview --mode commit --commit HEAD --engine codex --max-priority P2 \
 
 Commit review captures the complete parent and commit versions of admitted regular UTF-8 text files, including root commits. Merges, missing history, protected paths and binary content are refused. `--dry-run` checks capture and Codex startup. Add `--codex-bin` to select an installed executable.
 
-For a committed branch, run `autoreview --mode branch --base origin/main --engine codex`. The native route requires an explicit base and compares its merge base with HEAD. To review the index and working tree, run `autoreview --mode local --engine codex` (`uncommitted` is an alias). An optional local `--base REV` replaces HEAD as the staged comparison. Untracked regular text files are included. On a path changed in both layers, each finding must identify the exact frozen source and excerpt. An index finding is labeled `INDEX-only` even when the working copy fixes it.
+For a committed branch, run `autoreview --mode branch --base origin/main --engine codex`. Without an explicit base, the runner reads the current PR base through the installed GitHub CLI and uses `origin/main` when no PR base is available. It compares the merge base with HEAD. Omit `--mode` to review local changes first, then a clean feature branch. A clean main checkout reports that it has no review target. To review the index and working tree, run `autoreview --mode local --engine codex` (`uncommitted` is an alias). An optional local `--base REV` replaces HEAD as the staged comparison. Untracked regular text files are included. On a path changed in both layers, each finding must identify the exact frozen source and excerpt. An index finding is labeled `INDEX-only` even when the working copy fixes it.
 
 Local capture currently requires an existing HEAD and a normal index. Custom diff/filter policy, sparse or split indexes and local attribute overrides are outside this route. The runner prepares a private index for Git diffs and verifies the candidate again before dispatch and report publication.
 
@@ -32,7 +32,7 @@ Set `--max-prompt-bytes` to control how many UTF-8 bytes Codex receives per pass
 
 If a required pass fails, the previous report stays on disk and the current status records failure. If Codex returns a valid incomplete assessment, the report contains the findings and provider conclusions from all passes and the command exits 2.
 
-The native runner uses a private temporary workspace, the public Codex API route, and the model selected by `--model` or `AUTOREVIEW_CODEX_MODEL`. File login, keyring and configured-provider routing remain migration work. It checks the commit, index and working tree before dispatch and again before publication. Read the status for each invocation. A failure can leave a previous JSON report on disk. Concurrent writers to either destination are refused. Each output has a zero-byte sibling lock file that can be reused after an interruption. Exit 0 indicates a clean or qualifying result, exit 1 indicates findings, an incorrect verdict or failure, and exit 2 indicates an incomplete review. `--expect-findings` makes an accepted finding the success condition.
+The native runner uses a private temporary workspace, the public Codex API route, and the model selected by `--model` or `AUTOREVIEW_CODEX_MODEL`. File login, keyring and configured-provider routing remain migration work. It checks the commit, index and working tree before dispatch and again before publication. Read the status for each invocation. A failure can leave a previous JSON report on disk. Concurrent writers to either destination are refused. Each writer holds an exclusive sibling lock until its output is complete. A later invocation can reuse a lock left by a forcibly terminated writer. Exit 0 indicates a clean or qualifying result, exit 1 indicates findings, an incorrect verdict or failure, and exit 2 indicates an incomplete review. `--expect-findings` makes an accepted finding the success condition.
 
 Use `--prompt` for additional instructions and `--prompt-file instructions.md` for instructions kept in the checkout. Repeat either option as needed. Use `--dataset metrics.csv` for supplementary UTF-8 evidence. The reviewer receives literal instructions first, followed by prompt files in argument order. Larger datasets split into labeled byte ranges. Every evidence batch covers the complete change. A dataset grants no additional finding locations. If an evidence file changes during review, the prior report is preserved.
 
@@ -91,16 +91,18 @@ On a qualified POSIX Amp runtime, pass the observed child exit code and its isol
 
 ## Test an OpenClaw handoff
 
-The integration writes a response spool beside its private exchange directory, then invokes `autoreview --native-submit <exchange> <response-spool>`. The binary checks the run, pass and prompt digest, commits the complete response and removes the owned spool. On Windows the current protocol reports that POSIX directory custody is required.
+On Linux or macOS, `autoreview --engine openclaw --native-handoff <fresh-exchange>` prepares all requests, validates pass results and publishes the report without a local reviewer CLI. Place the exchange below an owned private directory outside the checkout. The host owns model admission and inference. The compatible file transport writes a response spool beside the exchange and invokes `autoreview --native-submit <exchange> <response-spool>`. The binary checks the run, pass and prompt digest, commits the complete response and removes the owned spool. On Windows the current protocol reports that POSIX directory custody is required.
 
-To exercise a complete review with the shipped v0.9.1 helper preparing the requests and Rust submitting the responses, build the native executable and run:
+The sandbox integration can start `autoreview guest run <fresh-directory> [review-options]`, read `autoreview guest request <directory> <pass>` and send its admitted response on stdin to `autoreview guest respond <directory> <pass>`. The owning command returns one bounded JSON object containing the exit code, report and status. It removes its private operation directory on completion.
+
+To test the native and released implementations together, build the development executable and run:
 
 ```sh
 cargo build --locked --release
 node scripts/check-handoff.mjs /path/to/v0.9.1/skills/autoreview/scripts/autoreview target/release/autoreview
 ```
 
-The test uses a synthetic Git repository and deterministic host responses. It compares prompt hashes, complete report contents, status files and exit codes with the all-Python reference, including failure on the last pass. Production submission calls only the native executable.
+The fixture tests all four combinations of request producer and response submitter. It compares the reports, status and exit codes with the tagged helper, verifies each producer’s prompt digests, and exercises failure on the last pass. Run `node scripts/check-guest-cli.mjs target/release/autoreview` to test the three sandbox commands with Python absent, including automatic branch selection, effective model binding and cancellation.
 
 To measure submitter RSS and elapsed time on Linux or macOS, run `node scripts/measure-handoff.mjs target/release/autoreview`. Pass two binaries to compare them on alternating runs. The benchmark submits a 3.9 MB request's 1.97 MB response and verifies every published byte.
 

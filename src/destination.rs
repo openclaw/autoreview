@@ -4,9 +4,35 @@ use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 
 pub struct Outputs {
-    _locks: Vec<fs::File>,
+    _locks: Vec<OutputLock>,
     pub json: Option<PathBuf>,
     pub status: Option<PathBuf>,
+}
+
+struct OutputLock {
+    file: fs::File,
+    path: PathBuf,
+}
+impl OutputLock {
+    fn owns_entry(&self) -> io::Result<bool> {
+        if !fs::symlink_metadata(&self.path)?.file_type().is_file() {
+            return Ok(false);
+        }
+        Ok(same_file::Handle::from_file(self.file.try_clone()?)?
+            == same_file::Handle::from_path(&self.path)?)
+    }
+}
+impl Drop for OutputLock {
+    fn drop(&mut self) {
+        // All writes have finished. Unlink while retaining the exclusive
+        // lock. A contender that opened the old inode must revalidate its
+        // name after locking, before it can ever write a report or status.
+        if self.owns_entry().unwrap_or(false) {
+            if let Err(e) = fs::remove_file(&self.path) {
+                eprintln!("autoreview output lock cleanup: {e}");
+            }
+        }
+    }
 }
 
 impl Outputs {
@@ -72,8 +98,8 @@ impl Outputs {
         }
         let mut locks = Vec::new();
         for p in [&json, &status].into_iter().flatten().filter(|_| live) {
-            // Keep the zero-byte lock entry stable between runs. Removing it on
-            // unlock lets another invocation lock a different inode for the same output.
+            // An open descriptor can outlive its directory entry. Validate
+            // the name after locking so a retired inode never grants ownership.
             let mut lock_name = std::ffi::OsString::from(".");
             lock_name.push(p.file_name().unwrap());
             lock_name.push(".autoreview.lock");
@@ -104,7 +130,14 @@ impl Outputs {
             }
             fs2::FileExt::try_lock_exclusive(&f)
                 .map_err(|_| io::Error::other("review output is in use"))?;
-            locks.push(f);
+            let holder = OutputLock {
+                file: f,
+                path: lock,
+            };
+            if !holder.owns_entry()? {
+                return Err(io::Error::other("review output lock was retired"));
+            }
+            locks.push(holder);
         }
         Ok(Self {
             json,

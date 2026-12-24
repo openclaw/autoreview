@@ -128,7 +128,8 @@ impl Repository {
             .filter(|p| !p.starts_with(&root))
             .collect();
         let path = env::join_paths(dirs).map_err(io::Error::other)?;
-        let git = executable(Path::new("git"), &path, &root)?;
+        let requested = env::var_os("AUTOREVIEW_GIT").unwrap_or_else(|| "git".into());
+        let git = executable(Path::new(&requested), &path, &root)?;
         Ok(Self { root, git, path })
     }
 
@@ -154,13 +155,7 @@ impl Repository {
         })
     }
 
-    pub(crate) fn stream<T>(
-        &self,
-        args: &[&str],
-        home: Option<&Path>,
-        consume: impl FnOnce(std::process::ChildStdout) -> io::Result<T>,
-    ) -> io::Result<T> {
-        let mut cmd = Command::new(&self.git);
+    fn git_environment(&self, cmd: &mut Command) {
         cmd.env_clear().env("PATH", &self.path);
         for key in ["SystemRoot", "WINDIR", "TEMP", "TMP", "TMPDIR"] {
             if let Some(v) = env::var_os(key) {
@@ -176,6 +171,134 @@ impl Repository {
             .env("GIT_OPTIONAL_LOCKS", "0")
             .env("GIT_ALLOW_PROTOCOL", "")
             .env("LC_ALL", "C");
+    }
+
+    pub fn branch_base(&self, signal: &std::sync::atomic::AtomicUsize) -> io::Result<String> {
+        let Ok(gh) = executable(Path::new("gh"), &self.path, &self.root) else {
+            return Ok("origin/main".into());
+        };
+        let mut cmd = Command::new(gh);
+        self.git_environment(&mut cmd);
+        let git_dir = self.git.parent().unwrap();
+        let path = env::join_paths(
+            std::iter::once(git_dir.to_owned()).chain(env::split_paths(&self.path)),
+        )
+        .map_err(io::Error::other)?;
+        // gh resolves Git by name; its first executable must be the approved
+        // Git, including when the operator selected AUTOREVIEW_GIT explicitly.
+        let first = env::split_paths(&path)
+            .map(|p| p.join(if cfg!(windows) { "git.exe" } else { "git" }))
+            .find(|p| p.is_file());
+        if first.as_ref().and_then(|p| p.canonicalize().ok()).as_ref() != Some(&self.git) {
+            return Err(io::Error::other(
+                "PR-base discovery cannot select the approved Git; pass --base explicitly",
+            ));
+        }
+        cmd.current_dir(&self.root)
+            .env("PATH", path)
+            .env("NoDefaultCurrentDirectoryInExePath", "1")
+            .env("GH_PROMPT_DISABLED", "1")
+            .env("GH_NO_UPDATE_NOTIFIER", "1")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null());
+        for (i, (key, value)) in [
+            ("core.fsmonitor", "false"),
+            ("core.pager", "cat"),
+            ("diff.external", ""),
+            ("diff.renames", "false"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            cmd.env(format!("GIT_CONFIG_KEY_{i}"), key)
+                .env(format!("GIT_CONFIG_VALUE_{i}"), value);
+        }
+        cmd.env("GIT_CONFIG_COUNT", "4");
+        let home = self.config_home()?;
+        cmd.env("HOME", &home);
+        for key in [
+            "USERPROFILE",
+            "APPDATA",
+            "XDG_CONFIG_HOME",
+            "GH_CONFIG_DIR",
+            "SSL_CERT_FILE",
+            "SSL_CERT_DIR",
+        ] {
+            if let Some(value) = env::var_os(key).filter(|v| !v.is_empty()) {
+                if key == "SSL_CERT_DIR" {
+                    for p in env::split_paths(&value) {
+                        self.require_external(&p)?;
+                    }
+                } else {
+                    self.require_external(Path::new(&value))?;
+                }
+                cmd.env(key, value);
+            }
+        }
+        let config = env::var_os("GH_CONFIG_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                env::var_os("XDG_CONFIG_HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|v| PathBuf::from(v).join("gh"))
+            })
+            .or_else(|| {
+                if cfg!(windows) {
+                    env::var_os("APPDATA").map(|p| PathBuf::from(p).join("GitHub CLI"))
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| home.join(".config/gh"));
+        for p in [
+            &config,
+            &config.join("hosts.yml"),
+            &config.join("config.yml"),
+        ] {
+            self.require_external(p)?;
+        }
+        cmd.env("GH_CONFIG_DIR", config);
+        for key in [
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "GH_ENTERPRISE_TOKEN",
+            "GITHUB_ENTERPRISE_TOKEN",
+            "GH_HOST",
+            "NO_PROXY",
+            "no_proxy",
+            "ALL_PROXY",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "all_proxy",
+            "http_proxy",
+            "https_proxy",
+        ] {
+            if let Some(value) = env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
+        cmd.args([
+            "pr",
+            "view",
+            "--json",
+            "baseRefName",
+            "--jq",
+            ".baseRefName",
+        ]);
+        let runtime = tempfile::tempdir_in(crate::spool::temp_root(&self.root)?)?;
+        let base = crate::reviewer::discovered_base(cmd, runtime.path(), signal)?;
+        Ok(base.map_or_else(|| "origin/main".into(), |name| format!("origin/{name}")))
+    }
+
+    pub(crate) fn stream<T>(
+        &self,
+        args: &[&str],
+        home: Option<&Path>,
+        consume: impl FnOnce(std::process::ChildStdout) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let mut cmd = Command::new(&self.git);
+        self.git_environment(&mut cmd);
         if let Some(home) = home {
             // Only scalar config queries get the caller's config. Git operations
             // that read paths or run diff never receive global commands or drivers.
@@ -281,7 +404,7 @@ impl Repository {
         Ok(value.to_owned())
     }
 
-    pub(crate) fn files(&self, cached: bool, limit: usize) -> io::Result<Vec<u8>> {
+    pub(crate) fn files(&self, cached: bool, limit: usize) -> io::Result<crate::worktree::Files> {
         let home = self.config_home()?;
         let raw = String::from_utf8(self.read_with_home(
             &[
@@ -328,7 +451,7 @@ impl Repository {
             args.push("--cached");
         }
         args.extend(["--others", "--exclude-standard", "-z"]);
-        self.read(&args, limit)
+        crate::worktree::Files::from_git(self, self.read(&args, limit)?)
     }
 
     pub(crate) fn open_working_file(
@@ -385,7 +508,8 @@ impl Repository {
         state.update((index.len() as u64).to_le_bytes());
         state.update(&index);
         let files = self.files(true, 16_000_000)?;
-        for raw in files.split(|b| *b == 0).filter(|v| !v.is_empty()) {
+        state.update(files.boundaries);
+        for raw in files.paths.split(|b| *b == 0).filter(|v| !v.is_empty()) {
             cancelled()?;
             let rel = std::str::from_utf8(raw).map_err(io::Error::other)?;
             if Path::new(rel)

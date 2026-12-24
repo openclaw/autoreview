@@ -4,6 +4,8 @@ mod destination;
 mod engine;
 mod evidence;
 #[cfg(unix)]
+mod guest;
+#[cfg(unix)]
 mod handoff;
 mod local;
 mod openclaw;
@@ -16,6 +18,7 @@ mod reviewer;
 mod skill;
 mod spool;
 mod verdict;
+mod worktree;
 
 use std::env;
 use std::fs::File;
@@ -23,7 +26,7 @@ use std::io;
 use std::io::Read;
 use std::process::ExitCode;
 
-const HELP: &str = "autoreview --mode commit|branch|local [--commit REV] [--base REV] [--engine codex|pi|claude|openclaw] [--prompt TEXT] [--prompt-file PATH] [--dataset PATH] [--max-prompt-bytes N] [--max-review-passes N] [--dry-run] [--json-output PATH] [--status-output PATH]\nautoreview --version\nautoreview --build-info\nautoreview skill export --dir <absolute-directory> [--symlink]\nautoreview skill verify --dir <installed-directory>\nautoreview capture --commit <revision> --path <repository-relative path>\nautoreview --native-submit <handoff> <response>\nautoreview decode-result\nautoreview openclaw-completion [--model provider/model]\nautoreview openclaw-policy\nautoreview check-amp-stream --workspace <private-review-directory>\nautoreview amp-completion --runtime-dir <private-runtime> --exit-code <observed-exit>\n\nThe result commands read reviewer output from stdin. The review owner verifies execution success and finding scope.";
+const HELP: &str = "autoreview [--mode auto|commit|branch|local] [--commit REV] [--base REV] [--engine codex|pi|claude|openclaw] [--prompt TEXT] [--prompt-file PATH] [--dataset PATH] [--max-prompt-bytes N] [--max-review-passes N] [--dry-run] [--json-output PATH] [--status-output PATH]\nautoreview --version\nautoreview --build-info\nautoreview skill export --dir <absolute-directory> [--symlink]\nautoreview skill verify --dir <installed-directory>\nautoreview capture --commit <revision> --path <repository-relative path>\nautoreview --native-submit <handoff> <response>\nautoreview guest run <fresh-directory> [review-options]\nautoreview guest request|respond <directory> <pass>\nautoreview decode-result\nautoreview openclaw-completion [--model provider/model]\nautoreview openclaw-policy\nautoreview check-amp-stream --workspace <private-review-directory>\nautoreview amp-completion --runtime-dir <private-runtime> --exit-code <observed-exit>\n\nThe result commands read reviewer output from stdin. The review owner verifies execution success and finding scope.";
 
 fn read_amp_stream() -> io::Result<String> {
     let mut input = String::new();
@@ -135,10 +138,27 @@ fn run(args: &[String]) -> io::Result<()> {
 
 fn main() -> ExitCode {
     let args = env::args().skip(1).collect::<Vec<_>>();
-    let review =
-        args.first().is_some_and(|s| s.starts_with("--")) && args.iter().any(|s| s == "--mode");
-    match if review {
-        review::run(&args)
+    let review = args.first().is_none_or(|s| {
+        s.starts_with("--")
+            && !matches!(
+                s.as_str(),
+                "--version" | "--build-info" | "--help" | "--native-submit"
+            )
+    });
+    match if args.first().is_some_and(|arg| arg == "guest") {
+        #[cfg(unix)]
+        {
+            guest::command(&args[1..])
+        }
+        #[cfg(not(unix))]
+        {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "OpenClaw guest commands require POSIX directory custody",
+            ))
+        }
+    } else if review {
+        reviewer::signals().and_then(|signal| review::run(&args, &signal, &mut io::stdout().lock()))
     } else {
         run(&args).map(|_| 0)
     } {

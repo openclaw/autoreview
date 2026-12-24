@@ -14,6 +14,7 @@ struct Options {
     mode: String,
     revision: Option<String>,
     base: Option<String>,
+    handoff: Option<PathBuf>,
     settings: reviewer::Settings,
     threshold: String,
     bin: PathBuf,
@@ -31,7 +32,7 @@ struct Options {
 impl Options {
     fn parse(args: &[String]) -> io::Result<Self> {
         let mut engine = env::var("AUTOREVIEW_ENGINE").unwrap_or_else(|_| "codex".into());
-        let mut mode = "";
+        let mut mode = "auto";
         let timeout_env = env::var("AUTOREVIEW_ENGINE_TIMEOUT_SECONDS").ok();
         let mut timeout = timeout_env.as_deref();
         let pass_env = env::var("AUTOREVIEW_MAX_REVIEW_PASSES").ok();
@@ -47,6 +48,7 @@ impl Options {
             mode: String::new(),
             revision: None,
             base: None,
+            handoff: None,
             settings: reviewer::Settings {
                 engine: reviewer::Engine::Codex,
                 model: String::new(),
@@ -91,6 +93,7 @@ impl Options {
                 "--engine" => engine = value()?.to_owned(),
                 "--commit" => opt.revision = Some(nonblank()?.to_owned()),
                 "--base" => opt.base = Some(nonblank()?.to_owned()),
+                "--native-handoff" => opt.handoff = Some(nonblank()?.into()),
                 "--prompt" => opt.prompt.push(value()?.to_owned()),
                 "--prompt-file" => opt.prompt_files.push(nonblank()?.to_owned()),
                 "--dataset" => opt.datasets.push(nonblank()?.to_owned()),
@@ -127,8 +130,12 @@ impl Options {
         }
         opt.mode = match mode {
             "uncommitted" => "local",
-            "commit" | "branch" | "local" => mode,
-            _ => return Err(io::Error::other("choose --mode commit, branch or local")),
+            "commit" | "branch" | "local" | "auto" => mode,
+            _ => {
+                return Err(io::Error::other(
+                    "choose --mode auto, commit, branch or local",
+                ));
+            }
         }
         .into();
         if let Some(raw) = timeout {
@@ -136,8 +143,21 @@ impl Options {
                 .map_err(io::Error::other)?;
         }
         let selected = reviewer::Engine::parse(&engine)?;
+        if opt.handoff.is_some()
+            && (selected != reviewer::Engine::OpenClaw
+                || opt.dry
+                || opt.settings.openclaw_config.is_some())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "native handoff needs --engine openclaw without --dry-run or --openclaw-config",
+            ));
+        }
         opt.settings.engine = selected;
-        if selected == reviewer::Engine::OpenClaw && opt.settings.openclaw_config.is_none() {
+        if opt.handoff.is_none()
+            && selected == reviewer::Engine::OpenClaw
+            && opt.settings.openclaw_config.is_none()
+        {
             opt.settings.openclaw_config =
                 env::var_os("AUTOREVIEW_OPENCLAW_CONFIG").map(PathBuf::from);
         }
@@ -201,12 +221,10 @@ impl Options {
                 opt.settings.claude_rules.push(rule.into());
             }
         }
-        if (mode == "commit" && opt.base.is_some())
-            || (mode != "commit" && opt.revision.is_some())
-            || (mode == "branch" && opt.base.is_none())
+        if (mode == "commit" && opt.base.is_some()) || (mode != "commit" && opt.revision.is_some())
         {
             return Err(io::Error::other(
-                "native reviews accept --commit only in commit mode and require an explicit --base for branch mode",
+                "native reviews accept --commit only in commit mode and --base in branch, local or auto mode",
             ));
         }
         if !verdict::priority(&opt.threshold)
@@ -350,10 +368,91 @@ fn check_source(
     }
     reviewer::interrupted(signal)
 }
-pub fn run(args: &[String]) -> io::Result<u8> {
-    let opt = Options::parse(args)?;
+enum Backend<'a> {
+    Direct(reviewer::Runner<'a>),
+    #[cfg(unix)]
+    Guest(crate::handoff::Producer),
+}
+impl Backend<'_> {
+    fn preflight(
+        &mut self,
+        repo: &Repository,
+        signal: &AtomicUsize,
+        timeout: Duration,
+    ) -> Result<(), reviewer::Failure> {
+        match self {
+            Self::Direct(r) => r.preflight(repo, signal, timeout),
+            #[cfg(unix)]
+            Self::Guest(_) => reviewer::interrupted(signal),
+        }
+    }
+    fn verify_config(&self, repo: &Repository) -> io::Result<()> {
+        match self {
+            Self::Direct(r) => r.verify_config(repo),
+            #[cfg(unix)]
+            Self::Guest(_) => Ok(()),
+        }
+    }
+    fn run(
+        &mut self,
+        prompt: &str,
+        timeout: Duration,
+        signal: &AtomicUsize,
+        usage: &mut Option<Value>,
+        models: &mut Vec<String>,
+    ) -> Result<Vec<u8>, reviewer::Failure> {
+        match self {
+            Self::Direct(r) => r.run(prompt, timeout, signal, usage, models),
+            #[cfg(unix)]
+            Self::Guest(g) => g.run(prompt, signal, models),
+        }
+    }
+    fn retire(&mut self) -> io::Result<()> {
+        match self {
+            Self::Direct(_) => Ok(()),
+            #[cfg(unix)]
+            Self::Guest(g) => g.retire(),
+        }
+    }
+}
+pub fn run(args: &[String], signal: &AtomicUsize, output: &mut dyn io::Write) -> io::Result<u8> {
+    let mut opt = Options::parse(args)?;
     let engine = opt.settings.engine;
     let repo = Repository::open(&env::current_dir()?)?;
+    if let Some(raw) = &opt.handoff {
+        let root = std::path::absolute(raw)?;
+        repo.require_external(&root)?;
+        if root.symlink_metadata().is_ok() {
+            return Err(io::Error::other(
+                "native handoff requires a fresh directory",
+            ));
+        }
+        let parent = root
+            .parent()
+            .ok_or_else(|| io::Error::other("invalid handoff root"))?
+            .canonicalize()?;
+        let name = root
+            .file_name()
+            .ok_or_else(|| io::Error::other("invalid handoff name"))?;
+        for output in opt.json.iter().chain(opt.status.iter()) {
+            let dest = std::path::absolute(output)?;
+            if dest.starts_with(&root)
+                || (dest
+                    .parent()
+                    .is_some_and(|p| same_file::is_same_file(p, &parent).unwrap_or(false))
+                    && dest.file_name().is_some_and(|n| {
+                        caseless::canonical_caseless_match_str(
+                            &n.to_string_lossy(),
+                            &name.to_string_lossy(),
+                        )
+                    }))
+            {
+                return Err(io::Error::other(
+                    "review outputs must stay outside --native-handoff",
+                ));
+            }
+        }
+    }
     let outputs = Outputs::prepare(
         &repo.root,
         opt.json.as_deref(),
@@ -365,16 +464,31 @@ pub fn run(args: &[String]) -> io::Result<u8> {
         engine,
         effective_models: Vec::new(),
     };
-    let signal = reviewer::signals()?;
     if !opt.dry {
         status.outputs.clear_status()?;
     }
-    let initial = match repo.snapshot(&signal) {
-        Err(_) if !opt.dry && reviewer::interrupted(&signal).is_err() => {
-            return status.failed(reviewer::interrupted(&signal).unwrap_err(), None);
+    let initial = match repo.snapshot(signal) {
+        Err(_) if !opt.dry && reviewer::interrupted(signal).is_err() => {
+            return status.failed(reviewer::interrupted(signal).unwrap_err(), None);
         }
         result => result?,
     };
+    if opt.mode == "auto" {
+        if crate::local::dirty(&repo)? {
+            opt.mode = "local".into();
+        } else {
+            let branch = repo.read(&["branch", "--show-current"], 32768)?;
+            if branch.trim_ascii() == b"main" {
+                return Err(io::Error::other(
+                    "no review target: clean main checkout and no forced mode",
+                ));
+            }
+            opt.mode = "branch".into();
+        }
+    }
+    if opt.mode == "branch" && opt.base.is_none() {
+        opt.base = Some(repo.branch_base(signal)?);
+    }
     let base_pin = opt.base.as_deref().map(|r| repo.pin(r)).transpose()?;
     let mut candidate = match opt.mode.as_str() {
         "commit" => repo.capture(opt.revision.as_deref().unwrap_or("HEAD"), CAPTURE_LIMIT)?,
@@ -444,7 +558,6 @@ pub fn run(args: &[String]) -> io::Result<u8> {
         };
         candidate.prepare_commit_diffs(&repo, capacity.saturating_sub(data_share))?;
     }
-    let mut runner = reviewer::Runner::new(&repo, Path::new(&opt.bin), &opt.settings)?;
     let mut plan = Plan::with_evidence(&candidate, &repo, &evidence, prefix, opt.budget, limit)?;
     eprintln!(
         "autoreview {} {}: {} changed files, {} frozen bytes, {} review pass(es)",
@@ -454,7 +567,35 @@ pub fn run(args: &[String]) -> io::Result<u8> {
         candidate.evidence.len(),
         plan.passes.len()
     );
-    if let Err(f) = runner.preflight(&repo, &signal, opt.timeout) {
+    let mut runner = match opt.handoff.as_deref() {
+        None => Backend::Direct(reviewer::Runner::new(
+            &repo,
+            Path::new(&opt.bin),
+            &opt.settings,
+        )?),
+        #[cfg(unix)]
+        Some(root) => match crate::handoff::Producer::start(
+            root,
+            &repo,
+            &opt.settings,
+            opt.timeout,
+            &mut plan,
+            signal,
+        ) {
+            Ok(g) => Backend::Guest(g),
+            Err(_) if reviewer::interrupted(signal).is_err() => {
+                return status.failed(reviewer::interrupted(signal).unwrap_err(), None);
+            }
+            Err(e) => return Err(e),
+        },
+        #[cfg(not(unix))]
+        Some(_) => {
+            return Err(io::Error::other(
+                "native handoff requires POSIX private directory custody",
+            ));
+        }
+    };
+    if let Err(f) = runner.preflight(&repo, signal, opt.timeout) {
         if opt.dry || (engine == reviewer::Engine::OpenClaw && f.signal == 0) {
             return Err(io::Error::other(format!(
                 "{} preflight failed: {}",
@@ -464,13 +605,13 @@ pub fn run(args: &[String]) -> io::Result<u8> {
         }
         return status.failed(f, None);
     }
-    let check = |runner: &reviewer::Runner<'_>, digest: &[u8; 32], check_worktree: bool| {
-        reviewer::interrupted(&signal)?;
+    let check = |runner: &Backend<'_>, digest: &[u8; 32], check_worktree: bool| {
+        reviewer::interrupted(signal)?;
         if runner.verify_config(&repo).is_err() {
             return Err(reviewer::Failure::new("configuration_changed"));
         }
         if evidence.verify(&repo).is_err() {
-            reviewer::interrupted(&signal)?;
+            reviewer::interrupted(signal)?;
             return Err(reviewer::Failure::new("source_changed"));
         }
         check_source(
@@ -480,7 +621,7 @@ pub fn run(args: &[String]) -> io::Result<u8> {
             base_pin.as_deref(),
             check_worktree.then_some(initial.as_slice()),
             digest,
-            &signal,
+            signal,
         )
     };
     if opt.dry {
@@ -509,7 +650,7 @@ pub fn run(args: &[String]) -> io::Result<u8> {
         let outcome = runner.run(
             &prompt,
             opt.timeout,
-            &signal,
+            signal,
             &mut attempt,
             &mut status.effective_models,
         );
@@ -537,16 +678,18 @@ pub fn run(args: &[String]) -> io::Result<u8> {
         }
     }
     let (report, exit) = verdict::finish(reports, opt.expect, &usage);
+    runner.retire()?;
     if let Err(f) = check(&runner, &plan.evidence_hash, true) {
         return status.failed(f, Some(&usage));
     }
     destination::write(status.outputs.json.as_deref(), &report)?;
     let label = report["review_status"].as_str().unwrap();
     status.write(label, exit, None, Some(&usage))?;
-    println!("autoreview {label}");
+    writeln!(output, "autoreview {label}")?;
     for f in report["findings"].as_array().unwrap() {
         // JSON quoting keeps untrusted control characters out of the terminal.
-        println!(
+        writeln!(
+            output,
             "{} {} {}:{}{}\n{}",
             f["priority"],
             f["title"],
@@ -558,11 +701,12 @@ pub fn run(args: &[String]) -> io::Result<u8> {
                 _ => "",
             },
             f["body"]
-        );
+        )?;
     }
-    println!(
+    writeln!(
+        output,
         "overall: {}\n{}",
         report["overall_correctness"], report["overall_explanation"]
-    );
+    )?;
     Ok(exit)
 }

@@ -140,12 +140,13 @@ jobs:
           mkdir "$install_root/autoreview"
           tar -xzf "${archives[0]}" -C "$install_root/autoreview"
           node scripts/check-native-review.mjs "$install_root/autoreview/${native##*/}" "$codex_bin" "$(command -v git)" "$helper" target/qualification-current/skills/autoreview/scripts/autoreview
-      - name: Compare full review outcomes with native POSIX response submission
+      - name: Compare native and released POSIX guest review outcomes
         if: runner.os != 'Windows'
         run: |
           for ref in target/qualification-reference target/qualification-current; do
             node scripts/check-handoff.mjs "$ref/skills/autoreview/scripts/autoreview" target/release/autoreview
           done
+          node scripts/check-guest-cli.mjs target/release/autoreview
       - name: Measure near-limit handoff RSS and elapsed time
         if: matrix.os == 'ubuntu-24.04'
         run: node scripts/measure-handoff.mjs target/release/autoreview

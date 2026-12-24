@@ -222,7 +222,7 @@ fn path_from_git(repo: &Repository, name: &str) -> io::Result<PathBuf> {
 
 // Git may run repository-configured clean filters even for ordinary working-tree
 // diffs. Read the index through a private Git directory with no executable drivers.
-fn local_git(repo: &Repository, base: &str) -> io::Result<TempDir> {
+fn local_git(repo: &Repository, base: &str, for_capture: bool) -> io::Result<TempDir> {
     let temp = crate::spool::temp_root(&repo.root)?;
     let keys = repo.read(
         &["config", "--includes", "--name-only", "--null", "--list"],
@@ -231,7 +231,7 @@ fn local_git(repo: &Repository, base: &str) -> io::Result<TempDir> {
     let keys = std::str::from_utf8(&keys).map_err(io::Error::other)?;
     if keys.split('\0').any(|k| {
         k.starts_with("filter.")
-            || k.starts_with("diff.")
+            || (for_capture && k.starts_with("diff."))
             || matches!(
                 k,
                 "core.attributesfile" | "core.sparsecheckout" | "index.sparse"
@@ -339,6 +339,35 @@ fn local_git(repo: &Repository, base: &str) -> io::Result<TempDir> {
     Ok(git)
 }
 
+pub fn dirty(repo: &Repository) -> io::Result<bool> {
+    if !repo.files(false, 16_000_000)?.paths.is_empty() {
+        return Ok(true);
+    }
+    let head = repo.pin("HEAD")?;
+    let tmp = local_git(repo, &head, false)?;
+    let dir = format!("--git-dir={}", tmp.path().display());
+    // Examine names without rendering patches or invoking checkout-configured
+    // clean filters. Branch selection does not need local diff formatting.
+    let changed = |staged| {
+        let mut args = vec![
+            dir.as_str(),
+            "--work-tree=.",
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--ignore-submodules=all",
+            "--name-only",
+            "-z",
+        ];
+        if staged {
+            args.extend(["--cached", &head]);
+        }
+        repo.read(&args, 16_000_000).map(|bytes| !bytes.is_empty())
+    };
+    Ok(changed(true)? || changed(false)?)
+}
+
 fn ascii_json(s: &str) -> String {
     use std::fmt::Write;
     let quoted = serde_json::to_string(s).expect("string serialization");
@@ -361,7 +390,7 @@ pub fn capture(
     explicit: bool,
     limit: usize,
 ) -> io::Result<Candidate> {
-    let tmp = local_git(repo, &base)?;
+    let tmp = local_git(repo, &base, true)?;
     let dir = format!("--git-dir={}", tmp.path().display());
     let diff = |extra: &[&str]| {
         let mut args = vec![
@@ -387,7 +416,7 @@ pub fn capture(
     };
     let staged = diff(&["--cached", &base])?;
     let unstaged = diff(&[])?;
-    let extra = repo.files(false, limit)?;
+    let extra = repo.files(false, limit)?.paths;
     let untracked: BTreeSet<_> = std::str::from_utf8(&extra)
         .map_err(io::Error::other)?
         .split_terminator('\0')

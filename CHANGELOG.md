@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* The POSIX development binary prepares, submits and validates OpenClaw guest reviews. Sandbox clients can use native run, request and respond commands without Python. Automatic target selection checks local changes first and uses the PR base on a clean branch. Registered nested worktrees keep their own review scope.
+
 * Release qualification assembles and inspects one six-target candidate. The tag workflow verifies its CI provenance and signs the release manifest with Sigstore. Explicit promotion verifies published GitHub, Cargo and npm bytes and public archive/npm selection before advancing a stable npm tag.
 
 * Native archives include the matching agent skill. A binary from Cargo, npm or a release archive can export a version-bound copy or linked installation and verify its receipt offline. Windows includes a PowerShell launcher. Package qualification installs the npm wrapper by name and exercises the published Python Homebrew formula upgrade and rollback on disposable runners.

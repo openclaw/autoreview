@@ -19,4 +19,4 @@ Supply `--prompt` or `--prompt-file` for additional instructions and `--dataset`
 
 Verify each actionable finding against the frozen target, file and line. Keep index-only defects distinct from working-tree defects. Surface incomplete or failed reviews to the operator. Send a hosted PR review request only when the operator or owning workflow specifically requests one.
 
-This development skill covers the native routes above. The released Python skill remains available for Amp, OpenClaw guest preparation and the wider evidence contract.
+This development skill covers the native routes above. The released Python skill remains available for Amp, the production OpenClaw plugin and the wider evidence contract.

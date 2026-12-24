@@ -1,12 +1,12 @@
 import { referenceRelease } from "./reference-release.mjs";
-// Compatibility oracle: the released helper owns preparation and publication.
-// Swap just the response submitter and compare the two operator-visible outcomes.
+// Exercise both producers and submitters. Each producer owns its frozen
+// prompts; both submitters must preserve its exact public outcome.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
 const [helper, binary] = process.argv.slice(2).map((p) => resolve(p));
@@ -33,15 +33,16 @@ const cases = [
     options: ["--dataset", "examples.txt", "--max-prompt-bytes", "18000"] },
 ];
 
-async function review(base, scenario, submitter, label) {
+async function review(base, scenario, producer, submitter, label) {
   const parent = mkdtempSync(join(root, label + "-"));
   const handoff = join(parent, "exchange");
   const reportPath = join(parent, "report.json");
   const statusPath = join(parent, "status.json");
-  const child = spawn(oracle[0], [...oracle.slice(1), "--mode", "branch", "--base", base,
+  const scope=scenario.auto ? [] : ["--mode","branch","--base",base];
+  const child = spawn(producer[0], [...producer.slice(1), ...scope,
     "--engine", "openclaw", "--model", "fixture/reviewer", "--native-handoff", handoff,
     "--json-output", reportPath, "--status-output", statusPath, ...(scenario.options ?? [])],
-    { cwd: repo, env, stdio: ["ignore", "pipe", "pipe"], timeout: 30000 });
+    { cwd: repo, env:producer[0]===binary ? {...env,PATH:join(root,"native-bin")} : env, stdio: ["ignore", "pipe", "pipe"], timeout: 30000 });
   let diagnostic = "";
   for (const stream of [child.stdout, child.stderr]) {
     stream.on("data", (chunk) => { diagnostic = (diagnostic + chunk).slice(-4000); });
@@ -64,6 +65,7 @@ async function review(base, scenario, submitter, label) {
       assert.equal(request.admitted_model, true);
       assert.equal(request.prompt_sha256, digest(request.prompt));
       assert.equal(request.prompt_bytes, Buffer.byteLength(request.prompt));
+      if (scenario.auto) {assert.match(request.prompt,/local scope/);assert.match(request.prompt,/total >= 120/);}
       prompts.push(request.prompt_sha256);
       const last = pass === request.passes;
       const failed = last && scenario.name === "failed-final-pass";
@@ -96,6 +98,10 @@ async function review(base, scenario, submitter, label) {
 
 try {
   mkdirSync(repo);
+  mkdirSync(join(root,"native-bin"));
+  const gitExec=execFileSync("git",["--exec-path"],{encoding:"utf8"}).trim();
+  const gitBin=[gitExec,...process.env.PATH.split(delimiter)].map(d=>join(d,"git")).find(existsSync);
+  symlinkSync(realpathSync(gitBin),join(root,"native-bin/git"));
   const git = (...args) => execFileSync("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
     "-c", "commit.gpgSign=false", ...args], { cwd: repo, env, encoding: "utf8" }).trimEnd();
   git("init", "-q");
@@ -107,10 +113,24 @@ try {
   git("commit", "-qam", "change threshold");
   writeFileSync(join(repo, "examples.txt"), Array.from({ length: 2000 }, (_, i) =>
     `Example ${i}: totals exactly equal to 100 qualify.\n`).join(""));
+  const localCase = {name:"auto-local",auto:true,code:0,status:"scoped-clean",report:clean};
+  // Only the staged version contains the defect; the working copy restores
+  // the old threshold. Omitted mode must prepare the local review.
+  writeFileSync(join(repo,"shipping.js"), "export const free = total => total >= 120;\n");
+  git("add","shipping.js");
+  writeFileSync(join(repo,"shipping.js"), "export const free = total => total > 100;\n");
+  const local=await review(base,localCase,[binary],[binary],"auto-local");
+  assert.equal(local.status.status,"scoped-clean");
+  git("restore","--source","HEAD","--staged","--worktree","shipping.js");
   for (const scenario of cases) {
-    const legacy = await review(base, scenario, oracle, "legacy");
-    const native = await review(base, scenario, [binary], "native");
-    assert.deepEqual(native, legacy, scenario.name);
+    const legacy = await review(base, scenario, oracle, oracle, "legacy");
+    const native = await review(base, scenario, oracle, [binary], "native-submit");
+    assert.deepEqual(native,legacy,scenario.name);
+    const guest=await review(base,scenario,[binary],oracle,"native-prepare");
+    const both=await review(base,scenario,[binary],[binary],"native-both");
+    assert.deepEqual(both,guest,scenario.name);
+    assert.deepEqual(guest.status,legacy.status,scenario.name);
+    assert.deepEqual(guest.report,legacy.report,scenario.name);
     console.log(`${scenario.name}: ${native.prompts.length} passes, status ${native.status.status}, exit ${native.code}`);
   }
 } finally {
