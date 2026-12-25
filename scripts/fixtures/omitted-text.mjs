@@ -90,7 +90,7 @@ export async function qualifyOmittedText({
     );
   for (const path of hidden) put(path, "private-fixture-row after\n");
   git("add", "-A");
-  git("commit", "-qm", "ordinary and omitted changes");
+  git("commit", "-qm", "private-fixture-row in the commit message");
   const branch = ["--mode", "branch", "--base", base],
     commit = ["--mode", "commit", "--commit", "HEAD"];
   const oracle = oracles[releases.indexOf("v0.12.0")];

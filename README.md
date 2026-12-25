@@ -24,13 +24,13 @@ autoreview --mode commit --commit HEAD --engine codex --max-priority P2 \
   --json-output ../review.json --status-output ../review-status.json
 ```
 
-Commit review verifies the Git blobs for regular UTF-8 text, including root commits. Ordinary committed text sends Git hunks. A binary deletion sends the previous mode and object ID. Commit and branch reviews also recognize a binary deletion if attributes force a text diff. Changes to working-tree attributes cannot hide committed text hunks. Sensitive tracked text and sensitive untracked files are omitted before inference. A changed sensitive binary stops the review. Binary additions and modifications outside the documented projections, merges and missing history stop capture. `--dry-run` checks capture and Codex startup. Add `--codex-bin` to select an installed executable.
+Commit review verifies the Git blobs for regular UTF-8 text, including root commits. Ordinary committed text sends Git hunks. When every path can be disclosed, the reviewer also receives the commit message and diffstat. A binary deletion sends the previous mode and object ID. Commit and branch reviews also recognize a binary deletion if attributes force a text diff. Changes to working-tree attributes cannot hide committed text hunks. Sensitive tracked text and sensitive untracked files are omitted before inference. A changed sensitive binary stops the review. Binary additions and modifications outside the documented projections, merges and missing history stop capture. `--dry-run` checks capture and Codex startup. Add `--codex-bin` to select an installed executable.
 
 For a committed branch, run `autoreview --mode branch --base origin/main --engine codex`. Without an explicit base, the runner reads the current PR base through the installed GitHub CLI and uses `origin/main` when no PR base is available. It compares the merge base with HEAD. Omit `--mode` to review local changes first, then a clean feature branch. A clean main checkout reports that it has no review target. To review the index and working tree, run `autoreview --mode local --engine codex` (`uncommitted` is an alias). An optional local `--base REV` replaces HEAD as the staged comparison. Untracked regular text files are included. On a path changed in both layers, each finding must identify the exact frozen source and excerpt. An index finding is labeled `INDEX-only` even when the working copy fixes it.
 
 A staged or unstaged binary deletion sends its Git metadata. Re-adding a text file at the same path after staging the deletion retains the separate working-copy identity. Binary additions and modifications require another review route.
 
-Local capture accepts an unborn branch and a normal index. Before the first commit, a staged file is an addition, even if the working file already contains a correction. Switching the unborn branch or creating its first commit during review invalidates the result. Unused Git filters are allowed. When Git needs a clean or process filter to read a working file, local review stops before inference. Use branch or commit mode to review its committed bytes. Split indexes are supported in primary and linked worktrees. A missing or mismatched shared index stops capture. Custom diff policy, sparse indexes and repository-local attribute overrides are outside this route. The runner prepares a private index for Git diffs and verifies the candidate again before dispatch and report publication.
+Local capture accepts an unborn branch and a normal index. Before the first commit, a staged file is an addition, even if the working file already contains a correction. Switching the unborn branch or creating its first commit during review invalidates the result. Unused Git filters are allowed. When Git needs a clean or process filter to read a working file, local review stops before inference. Use branch or commit mode to review its committed bytes. Split indexes are supported in primary and linked worktrees. A missing or mismatched shared index stops capture. Cone and pattern-based sparse checkouts use the current worktree’s rules. A manually skipped path inside those rules stops capture. Repository-local attribute overrides apply to the private diff. Custom diff drivers remain outside this route. The runner prepares a private index for Git diffs and verifies the candidate again before dispatch and report publication.
 
 Set `--max-prompt-bytes` to control how many UTF-8 bytes Codex receives per pass (default 512,000). Rust packs complete files together. For oversized committed files it reviews Git’s unified diff, keeping both sides of a change together when the hunk fits. Larger fragments carry file and line coordinates. For a mixed local path each owning pass receives the index and working snapshots and the genuinely removed lines. That attribution context must fit alongside its fragment. Set `--max-review-passes` or `AUTOREVIEW_MAX_REVIEW_PASSES` to cap the number of calls. Commit and branch reviews stream admitted source and unified diffs into private temporary files. Local capture has a 64 MiB evidence limit. All three modes allow up to 4 MiB per prompt and 4,096 passes. It checks the entire plan before starting Codex.
 
@@ -59,6 +59,24 @@ For changes to PNG, JPEG or WebP files, use branch mode with Codex. Added images
 For a branch containing legacy CSV or TSV text, use `--escape-non-utf8`. The review shows each invalid byte as `\xNN` and doubles literal backslashes in that file’s hunks. Findings use the original path and line. Binary additions and modifications are refused. A binary deletion carries its committed identity.
 
 For a regular-text branch, a successful `--dry-run` prints the merge base, head and SHA-256 of the released branch bundle. Preserve the base argument's original spelling when preparing an assignment manifest. Pass a v1 allocation manifest with `--review-batches .review/batches.json`. Each assignment names its changed files, committed context files and obligations. All original changes and declared contexts must appear in at least one assignment. Multiple assignments require an integration assignment. Every assignment must fit one prompt. A finding outside that assignment makes the review incomplete. The JSON report includes the frozen unit offsets, digests and per-assignment completion. Use the same manifest with `--dry-run` to check the complete plan before inference. [Release-compatible manifest example](https://github.com/openclaw/agent-skills/blob/f81a09ec6fc064dbdd8e3fd0da4f95efd0578857/skills/autoreview/tests/test_review_batches.py#L418-L433)
+
+## Compare review instructions
+
+From the reviewed repository, run `autoreview replay cases.json`. Use full commit IDs available locally. The plan accepts an empty stock prompt and an ordered set of cases. Replace the example ID with a commit from your repository.
+
+```json
+{
+  "old": "",
+  "new": "Check the inclusive boundary.",
+  "cases": {
+    "0123456789abcdef0123456789abcdef01234567": ["threshold"]
+  }
+}
+```
+
+Each case runs both prompts through Codex on the same commit at P0–P3 with one pass per prompt. Both reviews use the configured model with fallback and web search disabled. After both complete, the command prints a JSON comparison containing the finding counts and matched and unmatched substrings. Scoring ignores case and keeps expected text out of the reviewer prompts. An incomplete review stops the run before it scores the pair.
+
+For an exported skill, use `scripts/test-review-harness --replay cases.json` on POSIX or `scripts/test-review-harness.ps1 -Replay cases.json` in PowerShell. Replace the v0.12.0 Python replay command with either launcher or the native command above. The released synthetic calibration fixtures remain in the v0.12.0 skill.
 
 ## Run Pi or Claude Code
 

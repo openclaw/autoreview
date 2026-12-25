@@ -443,7 +443,7 @@ impl Repository {
         Ok(base.map_or_else(|| "origin/main".into(), |name| format!("origin/{name}")))
     }
 
-    fn git_command(&self) -> Command {
+    pub(crate) fn git_command(&self) -> Command {
         let mut cmd = Command::new(&self.git);
         self.git_environment(&mut cmd);
         if let Some(home) = &self.include_home {
@@ -1184,6 +1184,33 @@ impl Repository {
                 append_patch(&mut evidence)?;
             }
             files.push(span);
+        }
+        // The released commit bundle includes the log and diffstat. Both may
+        // disclose omitted paths, so generate them only after path admission.
+        if branch.is_none() && omitted == 0 {
+            files.push(crate::plan::FileSpan::new(
+                &format!("commit {commit}"),
+                evidence.len(),
+            ));
+            evidence.append("\n# Commit summary\n")?;
+            self.stream(
+                &[
+                    "log",
+                    "-1",
+                    "--no-patch",
+                    "--no-notes",
+                    "--no-decorate",
+                    "--no-show-signature",
+                    "--no-color",
+                    "--format=fuller",
+                    &commit,
+                ],
+                None,
+                |input| evidence.append_text(TextKind::Evidence, input, |_| {}),
+            )?;
+            frozen.tree_diff(parent.as_deref(), &commit, &["--stat"], None, |input| {
+                evidence.append_text(TextKind::Evidence, input, |_| {})
+            })?;
         }
         Ok(Candidate {
             commit,

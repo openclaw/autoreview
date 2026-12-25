@@ -6,8 +6,22 @@ use std::fs::{self, File};
 use std::io;
 use std::path::Path;
 
-const INSTRUCTIONS: &[u8] = include_bytes!("../skills/autoreview/SKILL.md");
-const POWERSHELL: &[u8] = include_bytes!("../skills/autoreview/scripts/autoreview.ps1");
+const REPLAY_SH: &str = "scripts/test-review-harness";
+const FILES: &[(&str, &[u8])] = &[
+    ("SKILL.md", include_bytes!("../skills/autoreview/SKILL.md")),
+    (
+        "scripts/autoreview.ps1",
+        include_bytes!("../skills/autoreview/scripts/autoreview.ps1"),
+    ),
+    (
+        REPLAY_SH,
+        include_bytes!("../skills/autoreview/scripts/test-review-harness"),
+    ),
+    (
+        "scripts/test-review-harness.ps1",
+        include_bytes!("../skills/autoreview/scripts/test-review-harness.ps1"),
+    ),
+];
 const HELPER: &str = if cfg!(windows) {
     "scripts/autoreview.exe"
 } else {
@@ -24,10 +38,13 @@ fn digest(path: &Path) -> io::Result<String> {
     capture::hash_stream(File::open(path)?, |_| {}).map(|(_, sha)| sha)
 }
 fn manifest(executable: &str) -> Value {
+    let mut files = serde_json::Map::new();
+    for &(name, bytes) in FILES {
+        files.insert(name.into(), hex::encode(Sha256::digest(bytes)).into());
+    }
+    files.insert(HELPER.into(), executable.into());
     json!({"schema_version":1,"build":build_info(executable),"entrypoint":HELPER,
-        "files":{"SKILL.md":hex::encode(Sha256::digest(INSTRUCTIONS)),
-            "scripts/autoreview.ps1":hex::encode(Sha256::digest(POWERSHELL)),
-            (HELPER):executable}})
+        "files":files})
 }
 
 // Verify with an independently selected executable, including Cargo builds
@@ -43,7 +60,7 @@ pub fn verify(dir: &Path) -> io::Result<Value> {
     for (name, expected) in info["files"].as_object().unwrap() {
         let path = dir.join(name);
         #[cfg(unix)]
-        if name == HELPER {
+        if name == HELPER || name == REPLAY_SH {
             use std::os::unix::fs::PermissionsExt;
             if path.metadata()?.permissions().mode() & 0o111 == 0 {
                 return Err(io::Error::other(
@@ -123,8 +140,15 @@ pub fn export(dir: &Path, link: bool) -> io::Result<Value> {
         };
     }
     fs::create_dir(stage.path().join("scripts"))?;
-    fs::write(stage.path().join("SKILL.md"), INSTRUCTIONS)?;
-    fs::write(stage.path().join("scripts/autoreview.ps1"), POWERSHELL)?;
+    for &(name, contents) in FILES {
+        let path = stage.path().join(name);
+        fs::write(&path, contents)?;
+        #[cfg(unix)]
+        if name == REPLAY_SH {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+        }
+    }
     fs::copy(&executable, stage.path().join(HELPER))?;
     let receipt = manifest(&digest(&executable)?);
     fs::write(

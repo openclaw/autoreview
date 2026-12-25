@@ -6,6 +6,8 @@ import {pathToFileURL} from "node:url";
 import {copyFileSync,existsSync,lstatSync,mkdirSync,readdirSync,readFileSync,writeFileSync} from "node:fs";
 import {formula} from "../../packaging/homebrew/formula.mjs";
 
+const skillFiles = ["SKILL.md","scripts/autoreview.ps1","scripts/test-review-harness","scripts/test-review-harness.ps1"];
+
 export const targets = [
   ["macos-15","darwin-arm64","aarch64-apple-darwin","macOS 15","Darwin"],
   ["macos-15-intel","darwin-x64","x86_64-apple-darwin","macOS 15","Darwin"],
@@ -54,7 +56,7 @@ export function assemble(input,output,revision,version,lockSha) {
   assert.match(version,/^\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$/);
   assert.match(lockSha,/^[a-f0-9]{64}$/);
   const plan=[], records=[];
-  let crate,wrapper,instructions,powershell;
+  let crate,wrapper;
   for(const [runner,platform,target,floor,abi] of targets) {
     const dir=join(input,"packages-"+runner);
     const r=JSON.parse(readFileSync(join(dir,"qualification.json")));
@@ -71,11 +73,11 @@ export function assemble(input,output,revision,version,lockSha) {
     assert.deepEqual([r.skill.schema_version,r.skill.entrypoint,r.skill.build.version,r.skill.build.target,r.skill.build.source_revision,
       r.skill.build.executable_sha256,r.skill.files[r.skill.entrypoint]],
       [1,"scripts/"+exeName,version,target,revision,r.executable.sha256,r.executable.sha256]);
-    for(const [key,prior] of [["SKILL.md",instructions],["scripts/autoreview.ps1",powershell]]) {
+    for(const key of skillFiles) {
+      const prior = records[0]?.skill[key];
       assert.match(r.skill.files[key],/^[a-f0-9]{64}$/);
       if(prior) assert.equal(r.skill.files[key],prior,"skill text differs between targets");
     }
-    instructions=r.skill.files["SKILL.md"];powershell=r.skill.files["scripts/autoreview.ps1"];
     for(const d of [r.archive,r.npm_platform]) plan.push([join(dir,d.filename),d.filename]);
     const rawName="autoreview-"+version+"-"+platform+(exeName.endsWith(".exe")?".exe":"");
     plan.push([join(dir,exeName),rawName]);
@@ -114,9 +116,9 @@ export function verify(dir,revision,version) {
     validateDescriptor(dir,r.archive,prefix+".tar.gz");
     validateDescriptor(dir,r.npm_platform,"openclaw-autoreview-"+platform+"-"+version+".tgz");
     const exe=platform.startsWith("win32")?"scripts/autoreview.exe":"scripts/autoreview";
-    assert.deepEqual(Object.keys(r.skill).sort(),["SKILL.md",exe,"scripts/autoreview.ps1"].sort());
+    assert.deepEqual(Object.keys(r.skill).sort(),[...skillFiles,exe].sort());
     assert.equal(r.skill[exe],r.executable.sha256);
-    for(const path of ["SKILL.md","scripts/autoreview.ps1"]) assert.equal(r.skill[path],m.targets[0].skill[path]);
+    for(const path of skillFiles) assert.equal(r.skill[path],m.targets[0].skill[path]);
   }
   const wrapper=join(dir,m.npm_wrapper.filename);
   assert.deepEqual(members(wrapper).sort(),["package/autoreview.cjs","package/package.json","package/LICENSE"].sort());

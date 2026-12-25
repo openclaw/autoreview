@@ -23,4 +23,6 @@ Supply `--prompt` or `--prompt-file` for additional instructions and `--dataset`
 
 Verify each actionable finding against the frozen target, file and line. Keep index-only defects distinct from working-tree defects. Surface incomplete or failed reviews to the operator. Send a hosted PR review request only when the operator or owning workflow specifically requests one.
 
+When the operator requests a comparison of reviewer instructions, run `autoreview replay cases.json` from the reviewed repository. The plan supplies old and new prompts and expected text for full commit IDs. Each comparison requires two complete Codex reviews.
+
 This development skill covers the native routes above. The released Python skill remains available for the production OpenClaw plugin and the wider evidence contract.

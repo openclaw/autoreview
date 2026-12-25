@@ -1,11 +1,12 @@
 //! Capture local Git transitions separately so an index-only change remains reviewable.
 mod index;
+mod sparse;
 
 use crate::commit::{Candidate, Repository, oid_ok, verify_object};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
@@ -467,7 +468,7 @@ fn verify_index_base<D: Digest>(file: &mut fs::File, oid: &str) -> io::Result<()
         .ok_or_else(|| io::Error::other("truncated shared Git index"))?;
     let mut digest = D::new();
     let mut trailer = vec![0; expected.len()];
-    let mut body = file.by_ref().take(len);
+    let mut body = Read::by_ref(file).take(len);
     let mut buf = [0; 64 * 1024];
     loop {
         let count = body.read(&mut buf)?;
@@ -564,15 +565,12 @@ fn local_git(
         1_000_000,
     )?;
     let keys = std::str::from_utf8(&keys).map_err(io::Error::other)?;
-    if keys.split('\0').any(|k| {
-        (for_capture && k.starts_with("diff."))
-            || matches!(
-                k,
-                "core.attributesfile" | "core.sparsecheckout" | "index.sparse"
-            )
-    }) {
+    if keys
+        .split('\0')
+        .any(|k| (for_capture && k.starts_with("diff.")) || k == "core.attributesfile")
+    {
         return Err(io::Error::other(
-            "configured Git diff, external attributes or sparse index outside native local admission",
+            "configured Git diff or external attributes outside native local admission",
         ));
     }
     let (git, owned) = prepare_index(repo, base, true)?;
@@ -589,15 +587,28 @@ fn local_git(
         ],
         1024,
     )?;
+    let mut sparse = false;
     for key in [
         "core.filemode",
         "core.eol",
         "core.ignorecase",
         "core.precomposeunicode",
+        "core.sparsecheckout",
+        "core.sparsecheckoutcone",
+        "index.sparse",
     ] {
         if keys.split('\0').any(|k| k == key) {
-            let value = String::from_utf8(repo.read(&["config", "--includes", "--get", key], 128)?)
-                .map_err(io::Error::other)?;
+            let kind = if key == "core.eol" {
+                "--type=bool-or-str"
+            } else {
+                "--type=bool"
+            };
+            let value =
+                String::from_utf8(repo.read(&["config", "--includes", kind, "--get", key], 128)?)
+                    .map_err(io::Error::other)?;
+            if key == "core.sparsecheckout" {
+                sparse = value.trim_end() == "true";
+            }
             repo.read(&[&owned, "config", "--local", key, value.trim_end()], 1024)?;
         }
     }
@@ -606,11 +617,20 @@ fn local_git(
     // Copy only the attribute rules. The private config still owns all drivers.
     let private_info = git.path().join("info");
     fs::create_dir_all(&private_info)?;
-    let mut attribute_budget = 16_000_000;
+    let mut metadata_budget = 16_000_000;
+    if sparse {
+        // The sparse file is per worktree. Git must classify skipped paths
+        // with the same rules that the private index's diff will use.
+        copy_git_metadata(
+            &path_from_git(repo, "info/sparse-checkout")?,
+            &private_info.join("sparse-checkout"),
+            &mut metadata_budget,
+        )?;
+    }
     if let Err(e) = copy_git_metadata(
         &attrs,
         &private_info.join("attributes"),
-        &mut attribute_budget,
+        &mut metadata_budget,
     ) {
         if e.kind() != io::ErrorKind::NotFound {
             return Err(e);
@@ -620,18 +640,41 @@ fn local_git(
         &[&owned, "--work-tree=.", "ls-files", "-v", "--stage", "-z"],
         16_000_000,
     )?;
-    if tracked
-        .split(|&b| b == 0)
-        .filter(|e| !e.is_empty())
-        .any(|e| {
-            !e.starts_with(b"H 100644 ")
-                && !e.starts_with(b"H 100755 ")
-                && !e.starts_with(b"H 160000 ")
-        })
-    {
+    let mut skipped = if sparse {
+        Some(BufWriter::new(tempfile::tempfile_in(git.path())?))
+    } else {
+        None
+    };
+    for entry in tracked.split(|&b| b == 0).filter(|entry| !entry.is_empty()) {
+        if [b"H 100644 ", b"H 100755 ", b"H 160000 "]
+            .iter()
+            .any(|prefix| entry.starts_with(*prefix))
+        {
+            continue;
+        }
+        let mut fields = entry.splitn(2, |&byte| byte == b'\t');
+        let metadata = fields.next().unwrap();
+        if let (Some(input), Some(path)) = (skipped.as_mut(), fields.next()) {
+            if metadata.starts_with(b"S ") && metadata.ends_with(b" 0") {
+                input.write_all(path)?;
+                input.write_all(&[0])?;
+                continue;
+            }
+        }
         return Err(io::Error::other(
             "masked, unmerged or nonregular entry outside native local admission",
         ));
+    }
+    if let Some(writer) = skipped {
+        let mut input = writer.into_inner()?;
+        if input.stream_position()? != 0 {
+            input.rewind()?;
+            if sparse::includes_skipped(repo, git.path(), &owned, input)? {
+                return Err(io::Error::other(
+                    "masked index entry inside the sparse checkout",
+                ));
+            }
+        }
     }
     let links = crate::gitlink::index_paths(&tracked)?
         .into_iter()

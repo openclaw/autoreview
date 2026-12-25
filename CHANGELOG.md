@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+* Compare old and new instructions against pinned commits with `autoreview replay cases.json`. Exported skills include POSIX and PowerShell replay launchers. Review options also accept attached values such as `--prompt=TEXT`.
+
+* Commit reviews include the message and diffstat when every changed path can be disclosed.
+
+* Local and automatic review respect cone and non-cone sparse worktree rules, including a staged regression corrected only in the working copy. A manually skipped in-scope file stops capture.
+
 * Local and automatic review can capture split indexes in primary and linked Git worktrees. A staged defect remains reviewable after the working copy fixes it.
 
 * Local and auto reviews accept repositories with unused Git filters. A working file that requires executable conversion stops the review before inference.

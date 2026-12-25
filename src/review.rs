@@ -98,10 +98,20 @@ impl Options {
             status: None,
         };
         let mut args = args.iter().map(String::as_str);
-        while let Some(flag) = args.next() {
+        while let Some(arg) = args.next() {
+            // The released replay harness attaches prompt text to the flag. Split
+            // only the flag token so subsequent equals signs stay in the value.
+            let (flag, mut attached) = match arg.split_once('=') {
+                Some((flag, value)) => (flag, Some(value)),
+                None => (arg, None),
+            };
             let mut value = || {
-                args.next()
-                    .ok_or_else(|| io::Error::other(format!("missing value for {flag}")))
+                attached.take().or_else(|| args.next()).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("missing value for {flag}"),
+                    )
+                })
             };
             let mut nonblank = || {
                 let raw = value()?;
@@ -168,6 +178,12 @@ impl Options {
                         "unsupported native review option {flag}"
                     )));
                 }
+            }
+            if attached.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{flag} takes no value"),
+                ));
             }
         }
         if let Some(value) = requested_passes {

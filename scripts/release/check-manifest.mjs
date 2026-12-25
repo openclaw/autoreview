@@ -22,6 +22,8 @@ try {
     v=>{v.targets[1]=v.targets[0];},v=>{v.targets[0].executable.sha256="0".repeat(64);},
     v=>{v.targets[0].skill["SKILL.md"]="0".repeat(64);},v=>{v.targets[2].abi="musl";},
     v=>{for(const t of v.targets)t.skill["SKILL.md"]="0".repeat(64);},
+    v=>{delete v.targets[0].skill["scripts/test-review-harness"];},
+    v=>{v.targets[1].skill["scripts/test-review-harness.ps1"]="0".repeat(64);},
     v=>{v.npm_wrapper.filename="../untrusted";},
   ]) {
     const altered=structuredClone(m);

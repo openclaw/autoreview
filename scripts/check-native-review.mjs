@@ -1,4 +1,6 @@
+import { qualifySparse } from "./fixtures/sparse-checkout.mjs";
 import { qualifySplitIndex } from "./fixtures/split-index.mjs";
+import { qualifyReplay, replayResponse } from "./fixtures/instruction-replay.mjs";
 import { qualifyLocalFilters } from "./fixtures/local-filters.mjs";
 import { inspectGitlink, qualifyGitlinks } from "./fixtures/gitlink-review.mjs";
 import { inspectLocalBinary, qualifyLocalBinary } from "./fixtures/local-binary-deletion.mjs";
@@ -29,6 +31,7 @@ const smoke=input[0]==="--installed-smoke";
 const compressedOnly=input[0]==="--compressed-smoke";
 const loginOnly=input[0]==="--login-smoke";
 const keyringOnly=input[0]==="--keyring-smoke";
+const replayOnly=input[0]==="--replay-smoke";
 const coreOnly=input[0]==="--core-suite";
 const captureOnly=input[0]==="--capture-suite";
 const tabularOnly=input[0]==="--tabular-smoke";
@@ -39,6 +42,7 @@ let deletedBinaryIdentities = [];
 let allocatedState;
 let localBinaryState;
 let gitlinkState;
+const sparseOnly=input[0]==="--sparse-smoke";
 const splitOnly=input[0]==="--split-smoke";
 const filterOnly=input[0]==="--filter-smoke";
 const gitlinkOnly=input[0]==="--gitlink-smoke";
@@ -47,7 +51,7 @@ const allocationOnly=input[0]==="--allocation-smoke";
 const imageOnly=input[0]==="--image-smoke";
 const binaryDeletionOnly=input[0]==="--binary-deletion-smoke";
 const omissionOnly=input[0]==="--omission-smoke";
-if (smoke || compressedOnly || loginOnly || keyringOnly || coreOnly || captureOnly || tabularOnly || streamOnly || unbornOnly || identityOnly || omissionOnly || binaryDeletionOnly || imageOnly || allocationOnly || localBinaryOnly || gitlinkOnly || filterOnly || splitOnly) input.shift();
+if (smoke || compressedOnly || loginOnly || keyringOnly || replayOnly || coreOnly || captureOnly || tabularOnly || streamOnly || unbornOnly || identityOnly || omissionOnly || binaryDeletionOnly || imageOnly || allocationOnly || localBinaryOnly || gitlinkOnly || filterOnly || splitOnly || sparseOnly) input.shift();
 const [nativeArg, vendorArg, gitArg, ...oracles] = input;
 const npmLauncher=nativeArg?.endsWith(".cjs");
 const releases = oracles.map(referenceRelease);
@@ -64,9 +68,11 @@ const finding={title:"Restore the inclusive threshold",body:"An order of exactly
   category:"regression",code_location:{file_path:"discount.js",line:3},source_attribution:null};
 const good={review_completion:"complete",findings:[],overall_correctness:"patch is correct",overall_explanation:"The selected threshold is inclusive.",overall_confidence:1};
 const bad={...good,findings:[finding],overall_correctness:"patch is incorrect",overall_explanation:"The new threshold excludes an eligible order."};
+const replayInstruction="--fixture=threshold\nCheck the inclusive boundary.";
 let observedPasses = [], firstClaim;
 const loginState={deny:false,refresh:0,policy:0,unauthenticated:0};
 const attemptedModels=[];
+const replayObservations=[];
 let archive;
 let changeUnborn;
 let stageRoot, streamTurnSeen = false;
@@ -124,8 +130,16 @@ const server=createServer(async(req,res)=>{
       delivered++;
     }
     if (kind==="mutation") writeFileSync(filename,"changed during review\n");
+    if (kind==="findings") {
+      assert.ok(request.input.some(message=>message.content?.some?.(part=>part.type==="input_text" && part.text.includes(replayInstruction))),"attached replay instruction changed");
+    }
     let report=kind==="clean"?good:kind==="scope"?{...bad,findings:[{...finding,code_location:{file_path:"unchanged.js",line:1}}]}:bad;
+    if (kind.startsWith("sparse-")) {
+      assert.ok(!input.includes("outside-cone-test-marker"));
+      report={...bad,findings:[{...finding,code_location:{file_path:"visible/discount.js",line:3}}]};
+    }
     if (kind.startsWith("login-")) report=good;
+    if (kind.startsWith("replay-")) report=replayResponse(kind,request,good,bad,replayObservations);
     if (kind.startsWith("local-binary-")) inspectLocalBinary(kind,input,localBinaryState);
     if (kind.startsWith("allocated-")) report=allocationProvider(allocatedState,kind,request,good,bad,finding);
     if (kind.startsWith("gitlink-")) report=inspectGitlink(kind,request,gitlinkState,good,bad,finding);
@@ -178,6 +192,7 @@ const server=createServer(async(req,res)=>{
       const sourceId=input.match(new RegExp(target+" source_id=([a-z0-9:]+)"))?.[1];
       assert.ok(identity && sourceId,"prompt omitted mixed source identities");
       const attributed={...finding,source_attribution:{record_id:identity,target,source_id:sourceId,side:"present",column:3,excerpt:"return total > 100;"}};
+      if (kind === "mixed-sparse") attributed.code_location = {file_path:"visible/discount.js",line:3};
       firstClaim = attributed;
       if (kind === "multi-omit" || kind === "multi-exit") writeFileSync(behavior, kind+"-final");
       report={...bad,findings:kind==="mixed"?[attributed,{...attributed,confidence:0.6,priority:"P3"}]:[attributed]};
@@ -290,6 +305,7 @@ try {
   const checkTabular = () => qualifyTabular({repo,runGit,review,jsonPath,oracles,releases,requests:()=>requests});
   const checkUnborn = () => qualifyUnborn({root,home,source,runGit,review,jsonPath,oracles,requests:()=>requests,bind:fn=>{changeUnborn=fn;}});
   const checkIdentity = () => qualifyBranchIdentity({root,home,runGit,review,oracles,releases,requests:()=>requests});
+  const checkSparse = () => qualifySparse({root,gitBinary:git,home,runGit,review,requests:()=>requests,jsonPath,oracles,releases});
   const checkSplit = () => qualifySplitIndex({root,home,runGit,review,requests:()=>requests,jsonPath,oracles,releases});
   const checkFilters = () => qualifyLocalFilters({root,home,runGit,review,requests:()=>requests,jsonPath,oracles,releases});
   const checkGitlinks = () => qualifyGitlinks({root,runGit,review,requests:()=>requests,jsonPath,oracles,releases,bind:s=>{gitlinkState=s;}});
@@ -304,7 +320,7 @@ try {
     await checkUnborn();
     if (releases.includes("v0.12.0")) {
       for (const check of [checkIdentity, checkOmissions, checkDeletedBinary, checkImages,
-        checkAllocation, checkLocalBinary, checkGitlinks, checkFilters, checkSplit]) await check();
+        checkAllocation, checkLocalBinary, checkGitlinks, checkFilters, checkSplit, checkSparse]) await check();
     }
   };
   const stageArgs = (name) => {
@@ -367,7 +383,7 @@ try {
     assert.ok(performance.now()-started<11_000,"unread operator stdout blocked child cleanup");
     checkStage(args,"engine_timeout");
   }
-  if (splitOnly) { await checkSplit(); } else if (filterOnly) { await checkFilters(); } else if (gitlinkOnly) { await checkGitlinks(); } else if (localBinaryOnly) { await checkLocalBinary(); } else if (allocationOnly) { await checkAllocation(); } else if (imageOnly) { await checkImages(); } else if (binaryDeletionOnly) { await checkDeletedBinary(); } else if (omissionOnly) { await checkOmissions(); } else if (identityOnly) { await checkIdentity(); } else if (unbornOnly) { await checkUnborn(); } else if (streamOnly) {
+  if (sparseOnly) { await checkSparse(); } else if (splitOnly) { await checkSplit(); } else if (filterOnly) { await checkFilters(); } else if (gitlinkOnly) { await checkGitlinks(); } else if (localBinaryOnly) { await checkLocalBinary(); } else if (allocationOnly) { await checkAllocation(); } else if (imageOnly) { await checkImages(); } else if (binaryDeletionOnly) { await checkDeletedBinary(); } else if (omissionOnly) { await checkOmissions(); } else if (identityOnly) { await checkIdentity(); } else if (unbornOnly) { await checkUnborn(); } else if (streamOnly) {
     writeFileSync(filename,source.replace(">= 100","> 100"));runGit("commit","-qam","streaming defect");
     await checkStream();
     await checkRetryStage();
@@ -380,6 +396,9 @@ try {
       if(result && kind==="auth-terminal") assert.ok(result.stdout_text_read && !result.stdout_delivered_to_display);
       if(result && kind==="timeout") assert.ok(result.stdout_text_read && !result.stdout_delivered_to_display);
     }
+  } else if (replayOnly) {
+    writeFileSync(filename,source.replace(">= 100","> 100")); runGit("commit","-qam","replay threshold");
+    await qualifyReplay({root,repo,native,env,shim,behavior,commit:runGit("rev-parse","HEAD").toString().trim(),observations:replayObservations});
   } else if (captureOnly) {
     await checkCapture();
   } else if (keyringOnly) {
@@ -425,7 +444,7 @@ try {
   writeFileSync(filename,source.replace(">= 100","> 100"));runGit("commit","-qam","break threshold");
   writeFileSync(filename,"dirty working copy stays out of the review\n");
   const started=performance.now();
-  run=await review("findings",["--expect-findings"]);assert.equal(run.code,0,run.diagnostic);assert.equal(run.status.status,"findings");assert.ok(delivered>0);
+  run=await review("findings",["--expect-findings","--prompt="+replayInstruction],false,["--mode=commit","--commit=HEAD"]);assert.equal(run.code,0,run.diagnostic);assert.equal(run.status.status,"findings");assert.ok(delivered>0);
   const findingsMs=Math.round(performance.now()-started), findingsRss=run.rss;
   const report=JSON.parse(readFileSync(jsonPath));assert.deepEqual(report.findings,[finding]);assert.ok(report.provider_report);
   if (smoke) {
@@ -433,6 +452,7 @@ try {
     console.log(JSON.stringify({installed_entry:true,provider:"loopback",reviews:requests,
       clean:true,findings:"discount.js:3",python_on_path:false}));
   } else {
+  await qualifyReplay({root,repo,native,env,shim,behavior,commit:runGit("rev-parse","HEAD").toString().trim(),observations:replayObservations});
   await checkStream();
   run=await review("scope");assert.equal(run.code,2,run.diagnostic);assert.equal(run.status.status,"incomplete");
   writeFileSync(join(repo,"excluded.js"), "read-only dataset\n");
