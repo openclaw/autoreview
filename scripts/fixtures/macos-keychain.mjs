@@ -84,12 +84,11 @@ export async function withKeychainDomain(home, exercise, { run, mkdir, exists })
 
 // A GitHub-hosted macOS runner can start without a default login keychain.
 export async function withHostedKeychain(home, env, exercise) {
-  if (
-    process.platform !== "darwin" ||
-    process.env.GITHUB_ACTIONS !== "true" ||
-    process.env.RUNNER_ENVIRONMENT !== "github-hosted"
-  )
-    return exercise();
+  if (process.platform !== "darwin") return exercise();
+  assert.ok(
+    process.env.GITHUB_ACTIONS === "true" && process.env.RUNNER_ENVIRONMENT === "github-hosted",
+    "macOS keyring qualification requires an isolated GitHub-hosted runner",
+  );
   assert.equal(env.HOME, home);
   assert.equal(env.CODEX_HOME, join(home, ".codex"));
   const options = { env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 15000 };

@@ -1,13 +1,27 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import test from "node:test";
-import { withKeychainDomain } from "./macos-keychain.mjs";
+import { withHostedKeychain, withKeychainDomain } from "./macos-keychain.mjs";
 import { finishFixture } from "./qualification.mjs";
 
 const home = join("/fixture", "home");
 const fixture = join(home, "fixture.keychain-db");
 const originalSearch = ["/fixture/existing-b.keychain-db", "/fixture/existing-a.keychain-db"];
 const priorDefault = "/fixture/prior-default.keychain-db";
+test(
+  "macOS keyring smoke refuses before login on a personal or self-hosted machine",
+  { skip: process.platform !== "darwin" },
+  async (t) => {
+    t.mock.property(process, "env", {});
+    let exercised = false;
+    const login = () => { exercised = true; };
+    await assert.rejects(withHostedKeychain(home, {}, login), /isolated GitHub-hosted runner/);
+    Object.assign(process.env, { GITHUB_ACTIONS: "true", RUNNER_ENVIRONMENT: "self-hosted" });
+    await assert.rejects(withHostedKeychain(home, {}, login), /isolated GitHub-hosted runner/);
+    assert.equal(exercised, false);
+  },
+);
+
 function domain(previous, before = () => {}, after = () => {}) {
   const state = {
     default: previous,
