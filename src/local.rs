@@ -385,6 +385,17 @@ fn path_from_git(repo: &Repository, name: &str) -> io::Result<PathBuf> {
     Ok(repo.root.join(path))
 }
 
+fn quote_config(value: &str) -> String {
+    format!(
+        "\"{}\"",
+        value
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n")
+            .replace('\t', "\\t")
+    )
+}
+
 fn project_diff_config(repo: &Repository, private_git: &Path) -> io::Result<()> {
     let items = repo.read(
         &["config", "--includes", "--null", "--get-regexp", "^diff\\."],
@@ -396,15 +407,6 @@ fn project_diff_config(repo: &Repository, private_git: &Path) -> io::Result<()> 
             .append(true)
             .open(private_git.join("config"))?,
     );
-    let quote = |s: &str| {
-        format!(
-            "\"{}\"",
-            s.replace('\\', "\\\\")
-                .replace('"', "\\\"")
-                .replace('\n', "\\n")
-                .replace('\t', "\\t")
-        )
-    };
     for item in items.split_terminator('\0') {
         let (key, value) = item
             .split_once('\n')
@@ -460,12 +462,12 @@ fn project_diff_config(repo: &Repository, private_git: &Path) -> io::Result<()> 
             if driver.chars().any(char::is_control) {
                 return Err(io::Error::other("invalid Git diff driver name"));
             }
-            writeln!(config, "[diff {}]", quote(driver))?;
+            writeln!(config, "[diff {}]", quote_config(driver))?;
         } else {
             writeln!(config, "[diff]")?;
         }
         match value {
-            Some(v) => writeln!(config, "\t{field} = {}", quote(v))?,
+            Some(v) => writeln!(config, "\t{field} = {}", quote_config(v))?,
             None => writeln!(config, "\t{field}")?,
         }
     }
@@ -722,16 +724,18 @@ fn local_git(
     if keys.split('\0').any(|k| k.starts_with("filter.")) {
         project_filter_requirements(repo, &owned)?;
     }
-    repo.read(
-        &[
-            &owned,
-            "config",
-            "--local",
-            "core.autocrlf",
-            &repo.autocrlf()?,
-        ],
-        1024,
-    )?;
+    // No consumer opens this private Git directory until the full projection is
+    // flushed. Keep Git's typed reads, and write the selected values together.
+    let mut config = BufWriter::new(
+        fs::OpenOptions::new()
+            .append(true)
+            .open(git.path().join("config"))?,
+    );
+    let mut setting = |key: &str, value: &str| {
+        let (section, field) = key.split_once('.').expect("built-in Git config key");
+        writeln!(config, "[{section}]\n\t{field} = {}", quote_config(value))
+    };
+    setting("core.autocrlf", &repo.autocrlf()?)?;
     let mut sparse = false;
     for key in [
         "core.filemode",
@@ -755,7 +759,7 @@ fn local_git(
             if key == "core.sparsecheckout" {
                 sparse = value.trim_end() == "true";
             }
-            repo.read(&[&owned, "config", "--local", key, value.trim_end()], 1024)?;
+            setting(key, value.trim_end())?;
         }
     }
     let attrs = path_from_git(repo, "info/attributes")?;
@@ -776,7 +780,7 @@ fn local_git(
         if !selected {
             continue;
         }
-        let setting = repo.read(
+        let configured_path = repo.read(
             &[
                 "config",
                 "--includes",
@@ -787,7 +791,7 @@ fn local_git(
             ],
             32768,
         )?;
-        let raw = setting
+        let raw = configured_path
             .strip_suffix(&[0])
             .ok_or_else(|| io::Error::other("invalid configured Git rules path"))?;
         let dest = private_info.join(filename);
@@ -805,8 +809,9 @@ fn local_git(
         let path = dest
             .to_str()
             .ok_or_else(|| io::Error::other("invalid private Git rules path"))?;
-        repo.read(&[&owned, "config", "--local", key, path], 1024)?;
+        setting(key, path)?;
     }
+    config.flush()?;
     if sparse {
         // The sparse file is per worktree. Git must classify skipped paths
         // with the same rules that the private index's diff will use.

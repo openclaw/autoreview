@@ -14,6 +14,8 @@
 
 * Local reviews accept repositories with configured diff tools, colors, word splitting and statistics. Git validates the display settings and capture uses a plain-text patch.
 
+* Local review now writes private Git settings together. A single-pass macOS ARM64 fixture with eight configured index and checkout settings used 75 Git processes, down from 102, and delivered the same prompt.
+
 * Review checkouts containing tracked symlinks. Local, branch and commit reviews show a changed link’s target spelling. Git checkouts using `core.symlinks=false` keep the same index semantics.
 
 * Require positive Windows 11 x64 Codex MXC and Claude operator proof before release signing. The signed manifest binds the qualified receipt and exact CI archive; development CI attestations remain independent of desktop enrollment.
