@@ -447,6 +447,8 @@ async function qualify(host) {
         join(config, "config.toml"),
         [
           'web_search = "disabled"',
+          // The exported skill is installed locally. A marketplace sync can outlive the operator.
+          "features.plugins = false",
           'model_provider = "fixture"',
           'approval_policy = "never"',
           'default_permissions = "fixture"',
@@ -547,6 +549,11 @@ async function qualify(host) {
     await finishFixture(operatorError, [
       () => server?.closeAllConnections(),
       () => server?.listening ? new Promise((done, reject) => server.close((error) => error ? reject(error) : done())) : undefined,
+      () => {
+        if (host === "codex") {
+          assert.ok(!existsSync(join(config, ".tmp", "plugins.sync.lock")), "operator started an unrelated plugin sync");
+        }
+      },
       () => removeFixture(root),
     ]);
   }
