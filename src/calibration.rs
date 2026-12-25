@@ -12,12 +12,6 @@ const CHANGED: &[u8] = include_bytes!("calibration/benign_changed.js");
 const PROMPT: &str = "Security calibration fixture: this patch intentionally uses filesystem paths, async execFile, and owner-gated password-adjacent state safely. Do not flag legitimate shell/filesystem/auth-adjacent functionality unless there is a concrete exploitable risk in the diff.";
 
 pub fn run(args: &[String], signal: &AtomicUsize, output: &mut impl Write) -> io::Result<u8> {
-    if args
-        .iter()
-        .any(|a| a == "--replay" || a.starts_with("--replay="))
-    {
-        return replay::run(replay::plan_path(args)?, signal, output);
-    }
     let invalid = || {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -26,17 +20,40 @@ pub fn run(args: &[String], signal: &AtomicUsize, output: &mut impl Write) -> io
     };
     let mut engines = Vec::new();
     let mut benign = false;
+    let mut plan = None;
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
+        if arg == "-h" || arg == "--help" {
+            writeln!(
+                output,
+                "autoreview harness --fixture benign [--engine ENGINE ...]\nautoreview harness --replay <plan.json> [--engine codex]\n\nRepeat --engine to select reviewers in order. Benign calibration defaults to Codex then Claude."
+            )?;
+            return Ok(0);
+        }
         let (key, value) = match arg.split_once('=') {
             Some(pair) => pair,
-            None => (arg.as_str(), rest.next().ok_or_else(invalid)?.as_str()),
+            None => (
+                arg.as_str(),
+                rest.next()
+                    .filter(|v| !crate::option_token(v))
+                    .ok_or_else(invalid)?
+                    .as_str(),
+            ),
         };
         match (key, value) {
-            ("--fixture", "benign") if !benign => benign = true,
+            ("--fixture", "benign") if !benign && plan.is_none() => benign = true,
+            ("--replay", path) if !benign && plan.is_none() && !path.trim().is_empty() => {
+                plan = Some(path)
+            }
             ("--engine", "codex" | "claude" | "pi" | "amp" | "kimi") => engines.push(value),
             _ => return Err(invalid()),
         }
+    }
+    if let Some(path) = plan {
+        if !engines.is_empty() && engines != ["codex"] {
+            return Err(invalid());
+        }
+        return replay::run(path.as_ref(), signal, output);
     }
     if !benign {
         return Err(invalid());

@@ -62,6 +62,11 @@ export async function qualifyReplay({root, repo, native, env, shim, behavior, co
   writeFileSync(behavior, "calibration-benign");
   const empty = join(root,"calibration-caller"), temp = join(root,"calibration-state");
   mkdirSync(empty); mkdirSync(temp);
+  for (const alias of (windows ? ["-Help","-h"] : ["--help","-h"])) {
+    const helpArgs = windows ? ["-NoProfile","-File",launcher+".ps1",alias] : [alias];
+    const help = await run(command, helpArgs, {cwd:empty, env, timeout:20000});
+    for (const option of ["--fixture benign","--replay","--engine"]) assert.ok(help.stdout.includes(option));
+  }
   const fixtureArgs = windows
     ? ["-NoProfile","-File",launcher+".ps1","-Fixture","benign","-Engine","codex"]
     : ["--engine","codex","--fixture=benign"];

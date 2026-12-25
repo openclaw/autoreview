@@ -40,7 +40,7 @@ struct Options {
     status: Option<PathBuf>,
 }
 impl Options {
-    fn parse(args: &[String]) -> io::Result<Self> {
+    fn parse(args: &[String], output: &mut dyn io::Write) -> io::Result<Option<Self>> {
         let mut engine = env::var("AUTOREVIEW_ENGINE").unwrap_or_else(|_| "codex".into());
         let mut mode = "auto";
         let timeout_env = env::var("AUTOREVIEW_ENGINE_TIMEOUT_SECONDS").ok();
@@ -106,12 +106,17 @@ impl Options {
                 None => (arg, None),
             };
             let mut value = || {
-                attached.take().or_else(|| args.next()).ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("missing value for {flag}"),
-                    )
-                })
+                // An omitted argument must never consume a control such as
+                // --dry-run. An attached value remains literal, even if flag-like.
+                attached
+                    .take()
+                    .or_else(|| args.next().filter(|v| !crate::option_token(v)))
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("missing value for {flag}"),
+                        )
+                    })
             };
             let mut nonblank = || {
                 let raw = value()?;
@@ -125,6 +130,14 @@ impl Options {
                 }
             };
             match flag {
+                "-h" | "--help" if arg == flag => {
+                    writeln!(output, "{}", crate::HELP)?;
+                    return Ok(None);
+                }
+                "--version" if arg == flag => {
+                    writeln!(output, "{}", crate::source_version()?)?;
+                    return Ok(None);
+                }
                 "--mode" => mode = value()?,
                 "--engine" => engine = value()?.to_owned(),
                 "--commit" => opt.revision = Some(nonblank()?.to_owned()),
@@ -361,7 +374,7 @@ impl Options {
                 "invalid priority, model, timeout, pass count or prompt budget (1..4194304 bytes)",
             ));
         }
-        Ok(opt)
+        Ok(Some(opt))
     }
 }
 #[derive(Default)]
@@ -562,7 +575,9 @@ pub(crate) fn run_with_repository(
     output: &mut dyn io::Write,
     open: impl FnOnce() -> io::Result<Repository>,
 ) -> io::Result<u8> {
-    let mut opt = Options::parse(args)?;
+    let Some(mut opt) = Options::parse(args, output)? else {
+        return Ok(0);
+    };
     let engine = opt.settings.engine;
     let repo = open()?;
     if let Some(stage) = &opt.settings.stage_dir {

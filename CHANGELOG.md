@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Show reviewer controls and calibration commands in installed help. A missing argument before `--dry-run` now exits before repository or reviewer startup.
+
 * Run the released benign reviewer calibration with `autoreview harness --fixture benign`, including from outside a Git checkout.
 
 * Compare old and new instructions against pinned commits with `autoreview replay cases.json`. Exported skills include POSIX and PowerShell replay launchers. Review options also accept attached values such as `--prompt=TEXT`.

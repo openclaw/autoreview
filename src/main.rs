@@ -39,7 +39,86 @@ use std::io;
 use std::io::Read;
 use std::process::ExitCode;
 
-const HELP: &str = "autoreview [--mode auto|commit|branch|local] [--commit REV] [--base REV] [--engine codex|pi|claude|amp|openclaw] [--codex-speed fast|ultrafast|flex|default] [--codex-no-fallback] [--codex-route API_HOSTNAME] [--codex-config KEY=VALUE] [--stream-engine-output] [--engine-stage-dir DIR] [--escape-non-utf8] [--review-deleted-images] [--review-batches PATH] [--prompt TEXT] [--prompt-file PATH] [--dataset PATH] [--source-context PATH] [--source-context-file PATH] [--max-prompt-bytes N] [--max-review-passes N] [--dry-run] [--expect-findings] [--require-finding TEXT] [--preflight-output PATH --preflight-repo OWNER/REPO] [--output PATH] [--json-output PATH] [--status-output PATH]\nautoreview --version\nautoreview --build-info\nautoreview replay <plan.json>\nautoreview skill export --dir <absolute-directory> [--symlink]\nautoreview skill verify --dir <installed-directory>\nautoreview capture --commit <revision> --path <repository-relative path>\nautoreview --native-submit <handoff> <response>\nautoreview guest verify <installed-skill-directory>\nautoreview guest run <fresh-directory> [review-options]\nautoreview guest request|respond <directory> <pass>\nautoreview decode-result\nautoreview openclaw-completion [--model provider/model]\nautoreview openclaw-policy\nautoreview check-amp-stream --workspace <private-review-directory>\nautoreview amp-completion --runtime-dir <private-runtime> --exit-code <observed-exit>\n\nThe result commands read reviewer output from stdin. The review owner verifies execution success and finding scope.";
+const HELP: &str = r#"autoreview [review options]
+
+Choose a change
+  --mode auto|local|uncommitted|branch|commit   Default: auto
+  --base REV           Base for branch or local review
+  --commit REV         Revision for commit review
+
+Choose a reviewer
+  --engine codex|claude|pi|amp|openclaw
+  --model MODEL        Repeatable, accepts engine=model
+  --thinking LEVEL     Repeatable, accepts engine=level
+  --fallback-model MODEL   Claude fallback selection
+  --max-priority P0|P1|P2|P3   Widest accepted priority (default P0)
+  --engine-timeout-seconds N   Wall-clock limit per reviewer attempt
+  --codex-bin PATH  --claude-bin PATH  --pi-bin PATH  --amp-bin PATH  --openclaw-bin PATH
+  --codex-speed fast|ultrafast|flex|default   --codex-no-fallback
+  --codex-route HOST   --codex-config KEY=VALUE   --openclaw-config PATH
+  --claude-allowed-tools RULES   --no-tools   --no-web-search
+  --stream-engine-output   --engine-stage-dir DIR
+
+Plan and run a review
+  --prompt TEXT   --prompt-file PATH   --dataset PATH
+  --source-context PATH   --source-context-file PATH   --review-batches PATH
+  --review-deleted-images   --escape-non-utf8
+  --max-prompt-bytes N   --max-review-passes N   --dry-run
+  --require-finding TEXT   --expect-findings
+  --output PATH   --json-output PATH   --status-output PATH
+  --preflight-output PATH --preflight-repo OWNER/REPO
+  --native-handoff DIR   Bound OpenClaw guest exchange on POSIX
+
+Skill and diagnostics
+  autoreview skill export --dir <absolute-directory> [--symlink]
+  autoreview skill verify --dir <installed-directory>
+  autoreview replay <plan.json>
+  autoreview harness --fixture benign [--engine ENGINE ...]
+  autoreview harness --replay <plan.json> [--engine codex]
+  autoreview --version | --build-info
+
+Capture and reviewer protocols
+  autoreview capture --commit <revision> --path <repository-relative path>
+  autoreview --native-submit <handoff> <response>
+  autoreview guest verify <installed-skill-directory>
+  autoreview guest run <fresh-directory> [review-options]
+  autoreview guest request|respond <directory> <pass>
+  autoreview decode-result
+  autoreview openclaw-completion [--model provider/model]
+  autoreview openclaw-policy
+  autoreview check-amp-stream --workspace <private-review-directory>
+  autoreview amp-completion --runtime-dir <private-runtime> --exit-code <observed-exit>
+
+Use --prompt=TEXT for instructions that start with a flag. Direct Amp and OpenClaw
+reviews require POSIX. Kimi and --kimi-bin report an unavailable input channel."#;
+
+// Match argparse's syntactic option boundary for detached values. A lone dash,
+// a negative decimal, or text with an embedded space is ordinary input.
+fn option_token(value: &str) -> bool {
+    let Some(rest) = value.strip_prefix('-') else {
+        return false;
+    };
+    if rest.is_empty() || value.contains(' ') {
+        return false;
+    }
+    let decimal = rest.split_once('.').map_or_else(
+        || rest.bytes().all(|b| b.is_ascii_digit()),
+        |(whole, fraction)| {
+            !fraction.is_empty()
+                && whole
+                    .bytes()
+                    .chain(fraction.bytes())
+                    .all(|b| b.is_ascii_digit())
+        },
+    );
+    !decimal
+}
+
+fn source_version() -> io::Result<String> {
+    // Homebrew and operator automation fingerprint the executing helper.
+    let (_, digest) = capture::hash_stream(File::open(env::current_exe()?)?, |_| {})?;
+    Ok(format!("autoreview source-sha256:{digest}"))
+}
 
 fn read_amp_stream() -> io::Result<String> {
     let mut input = String::new();
@@ -110,14 +189,10 @@ fn run(args: &[String]) -> io::Result<()> {
                 "native submission requires POSIX directory custody",
             ));
         }
-        [flag] if flag == "--version" || flag == "--build-info" => {
+        [flag, ..] if flag == "--version" => println!("{}", source_version()?),
+        [flag] if flag == "--build-info" => {
             let (_, digest) = capture::hash_stream(File::open(env::current_exe()?)?, |_| {})?;
-            if flag == "--version" {
-                // The original Homebrew test and automation fingerprint the executing helper.
-                println!("autoreview source-sha256:{digest}");
-            } else {
-                println!("{}", skill::build_info(&digest));
-            }
+            println!("{}", skill::build_info(&digest));
         }
         [cmd, action, flag, dir, rest @ ..] if cmd == "skill" && flag == "--dir" => {
             let info = match (action.as_str(), rest) {
@@ -132,7 +207,7 @@ fn run(args: &[String]) -> io::Result<()> {
             };
             println!("{info}");
         }
-        [flag] if flag == "-h" || flag == "--help" => println!("{HELP}"),
+        [flag, ..] if flag == "-h" || flag == "--help" => println!("{HELP}"),
         [cmd, first, a, second, b] if cmd == "capture" => {
             let (revision, path) = match (first.as_str(), second.as_str()) {
                 ("--commit", "--path") => (a, b),

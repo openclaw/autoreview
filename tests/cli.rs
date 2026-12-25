@@ -81,6 +81,60 @@ fn version_hashes_the_executing_file_outside_a_repository() {
 }
 
 #[test]
+fn help_and_missing_values_stop_before_repository_or_reviewer_access() {
+    let dir = tempdir().unwrap();
+    for args in [
+        vec!["--help"],
+        vec!["-h"],
+        vec!["--engine", "claude", "--help"],
+    ] {
+        let out = autoreview(dir.path(), &args);
+        assert!(out.status.success());
+        let usage = String::from_utf8(out.stdout).unwrap();
+        for control in [
+            "--model",
+            "--no-tools",
+            "--max-priority",
+            "--engine-timeout-seconds",
+            "harness --fixture benign",
+        ] {
+            assert!(usage.contains(control), "missing {control} in help");
+        }
+    }
+    for args in [
+        ["--prompt", "--dry-run"],
+        ["--dataset", "--no-web-search"],
+        ["--prompt", "-h"],
+        ["--prompt", "--"],
+    ] {
+        let out = autoreview(dir.path(), &args);
+        assert_eq!(out.status.code(), Some(2));
+        assert!(
+            String::from_utf8(out.stderr)
+                .unwrap()
+                .contains(&format!("missing value for {}", args[0]))
+        );
+    }
+    for value in ["-", "-1", "-.5", "-one literal phrase"] {
+        assert!(
+            autoreview(dir.path(), &["--prompt", value, "--help"])
+                .status
+                .success()
+        );
+    }
+    assert!(
+        autoreview(dir.path(), &["--prompt=--dry-run", "--help"])
+            .status
+            .success()
+    );
+    let first = autoreview(dir.path(), &["--version"]);
+    let last = autoreview(dir.path(), &["--mode", "local", "--version"]);
+    assert!(last.status.success());
+    assert_eq!(first.stdout, last.stdout);
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[test]
 fn captures_pinned_bytes_in_both_git_object_formats() {
     let original: Vec<u8> = (0_u8..=255).cycle().take(1024 * 1024 + 7).collect();
     let name = "nested/report [draft].txt";

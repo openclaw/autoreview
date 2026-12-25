@@ -61,7 +61,13 @@ pub fn plan_path(args: &[String]) -> io::Result<&Path> {
     while let Some(arg) = rest.next() {
         let (flag, value) = match arg.split_once('=') {
             Some(pair) => pair,
-            None => (arg.as_str(), rest.next().ok_or_else(invalid)?.as_str()),
+            None => (
+                arg.as_str(),
+                rest.next()
+                    .filter(|v| !crate::option_token(v))
+                    .ok_or_else(invalid)?
+                    .as_str(),
+            ),
         };
         match flag {
             "--replay" if path.is_none() && !value.trim().is_empty() => {
@@ -106,6 +112,7 @@ pub fn run(path: &Path, signal: &AtomicUsize, output: &mut impl Write) -> io::Re
                 .ok_or_else(|| io::Error::other("invalid replay report path"))?;
             // Keep long prompts in this process. OS argument limits differ
             // across targets and the instruction may begin with a flag.
+            let instruction = format!("--prompt={prompt}");
             let args = [
                 "--mode",
                 "commit",
@@ -119,8 +126,7 @@ pub fn run(path: &Path, signal: &AtomicUsize, output: &mut impl Write) -> io::Re
                 "P3",
                 "--max-review-passes",
                 "1",
-                "--prompt",
-                prompt,
+                &instruction,
                 "--json-output",
                 destination,
             ]
