@@ -1,10 +1,18 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
-import { delimiter, join } from "node:path";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { basename, delimiter, join } from "node:path";
 import { promisify } from "node:util";
+import { qualifyPowerShellLaunchers } from "./powershell-launchers.mjs";
 
-const run = promisify(execFile);
+const execute = promisify(execFile);
+const run = (...args) => {
+  const result = execute(...args);
+  // These invocations supply no input; the noninteractive child must see EOF.
+  result.child.stdin?.end();
+  return result;
+};
 const revised = "--consider=boundary\n" + "check the threshold. ".repeat(7500);
 const expected = ["FiXtUrE Straße", "missing replay label"];
 
@@ -47,10 +55,28 @@ export async function qualifyReplay({root, repo, native, env, shim, behavior, co
     : launcher;
   assert.ok(command, "PowerShell 7 is required to qualify the Windows replay launcher");
   const args = windows ? ["-NoProfile","-File",launcher+".ps1","-Replay",plan] : ["--engine=codex", "--replay",plan];
+  const diagnostic = result => {
+    const digest = path => createHash("sha256").update(readFileSync(path)).digest("hex");
+    let text = JSON.stringify({command:basename(command),command_sha256:digest(command),
+      launcher_sha256:digest(launcher+(windows?".ps1":"")),native_sha256:digest(native),
+      stdout:result.stdout,stderr:result.stderr});
+    for (const value of [root,native,command,env.HOME,env.USERPROFILE,env.CODEX_HOME,
+      ...Object.entries(env).filter(([key]) => /KEY|TOKEN|SECRET|PASSWORD/i.test(key)).map(([,value]) => value)]
+      .filter(Boolean).sort((a,b) => b.length-a.length)) text = text.replaceAll(JSON.stringify(value).slice(1,-1), "<redacted>");
+    return text.slice(0,8192);
+  };
+  if (windows) {
+    const directHelp = await invoke(join(skill,"scripts","autoreview.exe"), ["harness","--help"]);
+    const launcherHelp = await invoke(command, ["-NoProfile","-File",launcher+".ps1","-Help"]);
+    assert.ok(directHelp.stdout.includes("--fixture benign"), diagnostic(directHelp));
+    assert.equal(launcherHelp.stdout, directHelp.stdout, diagnostic(launcherHelp));
+    await qualifyPowerShellLaunchers(root, skill, command, env);
+  }
   await assert.rejects(invoke(native, ["replay", "--replay", plan, "--engine", "claude"]), error => error.code === 2);
   assert.equal(observations.length, 0);
-  const { stdout } = await invoke(command,args);
-  assert.equal(observations.length,2);
+  const replay = await invoke(command,args);
+  const { stdout } = replay;
+  assert.equal(observations.length,2,diagnostic(replay));
   assert.equal(observations[0], observations[1], "replay changed evidence between variants");
   assert.deepEqual(comparison(stdout), {
     commit, old:{status:"scoped-clean",findings:0,matched_text:[],unmatched_text:expected},

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Exported Windows launchers preserve native output and exit codes when `PATHEXT` omits `.EXE`. Missing or invalid executables now fail instead of reporting success.
+
 * Local and automatic reviews now accept `core.attributesFile` and `diff.orderFile` rules inside the checkout. Their private copies preserve Git’s attribute precedence and requested patch order across reviewer passes.
 
 * Local reviews honor Git hunk settings, driver binary classification and hunk-header patterns from repository configuration and its includes. External diff commands and text converters stay disabled.
