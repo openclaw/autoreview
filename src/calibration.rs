@@ -73,19 +73,28 @@ pub fn run(args: &[String], signal: &AtomicUsize, output: &mut impl Write) -> io
         })
         .collect();
     let temp = crate::spool::temp_root(&cwd)?;
-    if excluded.iter().any(|p| temp.starts_with(p)) {
+    // temp_root also supplies a tool-compatible spelling on Windows. Compare the
+    // resolved directory to the canonical checkout roots before creating anything.
+    let resolved_temp = temp.canonicalize()?;
+    if excluded.iter().any(|p| resolved_temp.starts_with(p)) {
         return Err(io::Error::other(
             "fixture storage must be outside the operator checkout",
         ));
     }
     let dir = tempfile::Builder::new()
         .prefix("autoreview-calibration.")
-        .tempdir_in(temp)?;
+        .tempdir_in(&temp)?;
     let home = dir.path().join("git-home");
-    let root = dir.path().join("repo");
+    let suffix = dir.path().strip_prefix(&temp).map_err(io::Error::other)?;
+    let root = resolved_temp.join(suffix).join("repo");
     fs::create_dir(&home)?;
     fs::create_dir(&root)?;
-    let repo = Repository::from_root(root, &excluded)?;
+    let repo = Repository::from_root(&root, &excluded)?;
+    if repo.root != root {
+        return Err(io::Error::other(
+            "private fixture root changed during setup",
+        ));
+    }
     let git = |args: &[&str]| -> io::Result<()> {
         let status = repo
             .git_command()

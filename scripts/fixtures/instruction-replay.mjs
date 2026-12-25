@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmdirSync, writeFileSync } from "node:fs";
 import { basename, delimiter, join } from "node:path";
 import { promisify } from "node:util";
 import { qualifyPowerShellLaunchers } from "./powershell-launchers.mjs";
@@ -96,6 +96,14 @@ export async function qualifyReplay({root, repo, native, env, shim, behavior, co
   const fixtureArgs = windows
     ? ["-NoProfile","-File",launcher+".ps1","-Fixture","benign","-Engine","codex"]
     : ["--engine","codex","--fixture=benign"];
+  // A subdirectory caller can select a sibling temp path inside the same checkout.
+  const nestedCaller = join(repo, "calibration-caller"), nestedTemp = join(repo, "calibration-temp");
+  mkdirSync(nestedCaller); mkdirSync(nestedTemp);
+  await assert.rejects(run(command, fixtureArgs, {cwd:nestedCaller,
+    env:{...env, TMPDIR:nestedTemp, TEMP:nestedTemp, TMP:nestedTemp}, timeout:20000}),
+    error => error.code === 1 && error.stderr.includes("fixture storage must be outside the operator checkout"));
+  assert.deepEqual(readdirSync(nestedTemp), []);
+  rmdirSync(nestedCaller); rmdirSync(nestedTemp);
   const calibrated = await run(command, fixtureArgs, {cwd:empty,
     env:{...env, CODEX_BIN:shim, AUTOREVIEW_CODEX_MODEL:"gpt-6.1-sol", AUTOREVIEW_ENGINE_TIMEOUT_SECONDS:"45",
       TMPDIR:temp, TEMP:temp, TMP:temp}, timeout:90000});

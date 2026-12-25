@@ -266,12 +266,14 @@ impl Repository {
         let root = cwd
             .ancestors()
             .find(|p| p.join(".git").exists())
-            .ok_or_else(|| io::Error::other("run in a Git working tree"))?
-            .to_owned();
+            .ok_or_else(|| io::Error::other("run in a Git working tree"))?;
         Self::from_root(root, &[])
     }
 
-    pub(crate) fn from_root(root: PathBuf, exclude: &[PathBuf]) -> io::Result<Self> {
+    pub(crate) fn from_root(root: &Path, exclude: &[PathBuf]) -> io::Result<Self> {
+        // Snapshot and external-path checks compare canonical identities. A fixture root
+        // can arrive with the shorter DOS spelling used to launch Git on Windows.
+        let root = root.canonicalize()?;
         let external =
             |path: &Path| !path.starts_with(&root) && !exclude.iter().any(|p| path.starts_with(p));
         let dirs: Vec<_> = env::split_paths(&env::var_os("PATH").unwrap_or_default())
@@ -1333,5 +1335,39 @@ pub(crate) fn verify_object(kind: &str, bytes: &[u8], oid: &str) -> io::Result<(
         Ok(())
     } else {
         Err(io::Error::other("Git object identity mismatch"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixture_root_resolves_regular_files_and_refuses_directory_links() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("repo");
+        let other = temp.path().join("other");
+        std::fs::create_dir(&root)?;
+        std::fs::create_dir(&other)?;
+        std::fs::write(root.join("plain.txt"), "reviewed")?;
+        std::fs::write(other.join("plain.txt"), "outside")?;
+
+        let repo = Repository::from_root(&root, &[])?;
+        assert_eq!(repo.root, root.canonicalize()?);
+        assert!(repo.open_working_file("plain.txt")?.is_some());
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&other, root.join("linked"))?;
+        #[cfg(windows)]
+        assert!(
+            Command::new("cmd.exe")
+                .current_dir(temp.path())
+                .args(["/d", "/c", "mklink", "/J", "repo\\linked", "other"])
+                .output()?
+                .status
+                .success()
+        );
+        assert_eq!(std::fs::read(root.join("linked/plain.txt"))?, b"outside");
+        assert!(repo.open_working_file("linked/plain.txt").is_err());
+        Ok(())
     }
 }
