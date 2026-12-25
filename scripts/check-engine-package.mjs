@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import {execFileSync} from "node:child_process";
 import {createHash} from "node:crypto";
-import {constants, copyFileSync, createReadStream, createWriteStream, existsSync, mkdirSync, mkdtempSync, rmSync, statSync} from "node:fs";
+import {constants, copyFileSync, cpSync, createReadStream, createWriteStream, existsSync, mkdirSync, mkdtempSync, rmSync, statSync} from "node:fs";
 import {tmpdir} from "node:os";
-import {join, resolve} from "node:path";
+import {basename, dirname, join, resolve} from "node:path";
 import {Readable} from "node:stream";
 import {pipeline} from "node:stream/promises";
 
@@ -24,8 +24,12 @@ const claudeDigests = {
   "win32-arm64":"m/PZ8nO0Fi6FB7DpTFeHVln1useFjEEDXF1wVylxl34+Kf78s2KJVCNKozF/b/MO6jjVkewFQl+1hW5xZkaV7A==",
   "win32-x64":"g2aYBzYM5YTDio0ulAoGIGgtGRMa08WAecer4wuOUrKPwVPRfyRdmoZI01BNS8jF9yupDmQycBMuBcVui/VGNw==",
 };
-const [engine, helper, native, retainBinary] = process.argv.slice(2);
-assert.ok(["claude","pi","amp"].includes(engine) && helper && native);
+const input = process.argv.slice(2);
+const installOnly = input[0] === "--install-only";
+if (installOnly) input.shift();
+const [engine, helper, native, retainBinary] = installOnly ? [input[0], null, null, input[1]] : input;
+assert.ok(["claude","pi","amp"].includes(engine) &&
+  (installOnly ? input.length === 2 && retainBinary : helper && native));
 const windows = process.platform === "win32";
 const pi = engine === "pi";
 const platform = (pi && windows ? "windows" : process.platform) + "-" + process.arch;
@@ -83,13 +87,21 @@ try {
   const version = execFileSync(binary,["--version"],{encoding:"utf8"});
   if (amp) assert.equal(version.split(" ")[0],ampVersion);
   else assert.match(version,pi ? /\b0\.79\.0\b/ : /\b2\.1\.296\b/);
-  const args = [resolve("scripts/check-engine.mjs"),helper,native,engine,"--bin",binary,"--fixture-provider"];
-  if (amp) execFileSync(process.execPath,[resolve("scripts/check-amp-contract.mjs"),native,binary,helper],{stdio:"inherit"});
-  else execFileSync(process.execPath,args,{stdio:"inherit"});
-  if (engine==="claude") {
-    execFileSync(process.execPath,[...args,"--stream"],{stdio:"inherit"});
-    execFileSync(process.execPath,[...args,"--claude-tools","default"],{stdio:"inherit"});
-    execFileSync(process.execPath,[...args,"--claude-tools","WebFetch(domain:example.invalid)"],{stdio:"inherit"});
+  if (!installOnly) {
+    const args = [resolve("scripts/check-engine.mjs"),helper,native,engine,"--bin",binary,"--fixture-provider"];
+    if (amp) execFileSync(process.execPath,[resolve("scripts/check-amp-contract.mjs"),native,binary,helper],{stdio:"inherit"});
+    else execFileSync(process.execPath,args,{stdio:"inherit"});
+    if (engine==="claude") {
+      execFileSync(process.execPath,[...args,"--stream"],{stdio:"inherit"});
+      execFileSync(process.execPath,[...args,"--claude-tools","default"],{stdio:"inherit"});
+      execFileSync(process.execPath,[...args,"--claude-tools","WebFetch(domain:example.invalid)"],{stdio:"inherit"});
+    }
   }
-  if (retainBinary) copyFileSync(binary,retainBinary,constants.COPYFILE_EXCL);
+  if (installOnly) {
+    // Pi resolves its version, native modules and resources beside the binary.
+    // Keep the vendor layout intact for a later hosted invocation.
+    mkdirSync(retainBinary, {mode:0o700});
+    cpSync(dirname(binary),retainBinary,{recursive:true,force:false,errorOnExist:true,verbatimSymlinks:true});
+    assert.equal(execFileSync(join(retainBinary,basename(binary)),["--version"],{encoding:"utf8"}),version);
+  } else if (retainBinary) copyFileSync(binary,retainBinary,constants.COPYFILE_EXCL);
 } finally {rmSync(dir,{recursive:true,force:true});}

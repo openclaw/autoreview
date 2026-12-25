@@ -170,24 +170,7 @@ jobs:
           engine_bins=("$install_root"/node_modules/@openai/codex-*/vendor/*/bin/"$codex_name")
           [[ ${#engine_bins[@]} == 1 && -x "${engine_bins[0]}" ]]
           codex_bin=${engine_bins[0]}
-          if [[ "$RUNNER_OS" == Linux ]]; then
-            # Codex re-executes from its minimal filesystem sandbox. Install
-            # the complete vendor tree in an admitted system location on the CI VM.
-            profile=/usr/share/apparmor/extra-profiles/bwrap-userns-restrict
-            if ! command -v bwrap >/dev/null || [[ ! -f "$profile" ]]; then
-              sudo apt-get update -qq
-              sudo apt-get install -y --no-install-recommends bubblewrap apparmor-profiles
-            fi
-            # Codex 0.179.0 re-executes its restricted inner helper with --argv0.
-            # Admit user namespaces only under Ubuntu's packaged Bubblewrap profile.
-            [[ "$(bwrap --help)" == *--argv0* ]]
-            sudo apparmor_parser -I /etc/apparmor.d -r "$profile"
-            bwrap --unshare-user --ro-bind / / -- /usr/bin/true
-            system_install=$(sudo mktemp -d /usr/local/lib/autoreview-codex-XXXXXXXX)
-            sudo cp -R "$(dirname "$(dirname "$codex_bin")")/." "$system_install/"
-            sudo chmod 755 "$system_install"
-            codex_bin="$system_install/bin/codex"
-          fi
+          source scripts/prepare-ci-codex.sh
           node scripts/check-engine.mjs "$helper" "$native" codex --bin "$codex_bin" --fixture-provider
           node scripts/qualify-packages.mjs "$native" target/distribution "$codex_bin" "$(command -v git)"
           if [[ "$RUNNER_OS" == macOS ]]; then

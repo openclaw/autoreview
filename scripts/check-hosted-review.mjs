@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {execFileSync, spawnSync} from "node:child_process";
 import {mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync} from "node:fs";
-import {tmpdir} from "node:os";
+import {release, tmpdir} from "node:os";
 import {join} from "node:path";
 
 const [nativeArg, engine, reviewerArg, model] = process.argv.slice(2);
@@ -56,6 +56,8 @@ try {
   const result = JSON.parse(readFileSync(report));
   assert.ok(result.findings.some(f => f.code_location.file_path === "discount.js" && f.code_location.line === 3),
     "the hosted reviewer missed the seeded regression at discount.js:3");
-  console.log(JSON.stringify({engine,model,version:execFileSync(cli,["--version"],{env:baseEnv,encoding:"utf8",stdio:["ignore","pipe","pipe"]}).trim(),
+  const build = JSON.parse(execFileSync(binary, ["--build-info"], {env:baseEnv,encoding:"utf8",stdio:["ignore","pipe","pipe"]}));
+  console.log(JSON.stringify({engine,model,platform:process.platform,arch:process.arch,os_release:release(),
+    target:build.target,source_revision:build.source_revision,executable_sha256:build.executable_sha256,version:execFileSync(cli,["--version"],{env:baseEnv,encoding:"utf8",stdio:["ignore","pipe","pipe"]}).trim(),
     status:terminal.status,location:"discount.js:3",elapsed_ms:Math.round(performance.now()-start)}));
 } finally {rmSync(root,{force:true,recursive:true});}

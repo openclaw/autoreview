@@ -1,0 +1,131 @@
+name: Hosted reviewer qualification
+on:
+  workflow_dispatch:
+    inputs:
+      qualification_run:
+        description: Successful native CI run on main supplying the archive
+        required: true
+        type: string
+      runner:
+        description: Native platform to exercise
+        type: choice
+        options: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-2022, windows-11-arm]
+      engine:
+        description: All supported engines on the runner, or one named reviewer
+        type: choice
+        options: [all, codex, pi, claude, openclaw, amp]
+
+permissions:
+  contents: read
+  actions: read
+  attestations: read
+
+jobs:
+  hosted:
+    if: >-
+      github.repository == 'openclaw/autoreview' && github.ref == 'refs/heads/main' &&
+      contains(fromJSON('["ubuntu-24.04","ubuntu-24.04-arm","macos-15","macos-15-intel","windows-2022","windows-11-arm"]'), inputs.runner)
+    runs-on: ${{ inputs.runner }}
+    environment: hosted-review
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    env:
+      ENGINE: ${{ inputs.engine }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 26.15.1
+          package-manager-cache: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: packages-${{ inputs.runner }}
+          path: qualified
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.qualification_run }}
+      - name: Bind the executable to its green main build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.qualification_run }}
+        run: |
+          set -euo pipefail
+          [[ "$RUN_ID" =~ ^[1-9][0-9]*$ ]]
+          case "$ENGINE" in all|codex|pi|claude|openclaw|amp) ;; *) exit 2 ;; esac
+          if [[ "$RUNNER_OS" == Windows && ( "$ENGINE" == openclaw || "$ENGINE" == amp ) ]]; then
+            echo "This direct reviewer requires a POSIX host." >&2
+            exit 2
+          fi
+          revision=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" | jq -er --arg repo "$GITHUB_REPOSITORY" '
+            select(.head_repository.full_name==$repo and .head_branch=="main" and .event=="push"
+              and .path==".github/workflows/ci.yml" and .conclusion=="success") | .head_sha')
+          archive=(qualified/autoreview-*.tar.gz)
+          [[ ${#archive[@]} == 1 && -f "${archive[0]}" ]]
+          gh attestation verify "${archive[0]}" --repo "$GITHUB_REPOSITORY" --source-digest "$revision" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/ci.yml" --deny-self-hosted-runners
+          mkdir candidate reviewers receipts
+          tar -xzf "${archive[0]}" -C candidate
+          exe=autoreview
+          if [[ "$RUNNER_OS" == Windows ]]; then exe+=.exe; fi
+          candidate/"$exe" --build-info | jq -e --arg rev "$revision" --slurpfile q qualified/qualification.json '
+            .source_revision==$rev and .target==$q[0].target and .executable_sha256==$q[0].executable.sha256'
+          echo "NATIVE=candidate/$exe" >> "$GITHUB_ENV"
+      - name: Install the selected pinned reviewers
+        id: install
+        run: |
+          set -euo pipefail
+          suffix=
+          if [[ "$RUNNER_OS" == Windows ]]; then suffix=.exe; fi
+          if [[ "$ENGINE" == all || "$ENGINE" == codex || "$ENGINE" == openclaw ]]; then
+            cp scripts/qualification-packages/package{,-lock}.json reviewers/
+            (cd reviewers && npm ci --no-audit --no-fund --ignore-scripts)
+          fi
+          if [[ "$ENGINE" == all || "$ENGINE" == codex ]]; then
+            bins=(reviewers/node_modules/@openai/codex-*/vendor/*/bin/codex"$suffix")
+            [[ ${#bins[@]} == 1 && -x "${bins[0]}" ]]
+            codex_bin=${bins[0]}
+            source scripts/prepare-ci-codex.sh
+            echo "CODEX_BIN=$codex_bin" >> "$GITHUB_ENV"
+          fi
+          for name in pi claude amp; do
+            [[ "$ENGINE" == all || "$ENGINE" == "$name" ]] || continue
+            [[ "$name" == amp && "$RUNNER_OS" == Windows ]] && continue
+            node scripts/check-engine-package.mjs --install-only "$name" "reviewers/$name"
+          done
+          echo "SUFFIX=$suffix" >> "$GITHUB_ENV"
+      - name: Review with Codex
+        if: steps.install.outcome == 'success' && (inputs.engine == 'all' || inputs.engine == 'codex')
+        env:
+          OPENAI_API_KEY: ${{ secrets.AUTOREVIEW_HOSTED_OPENAI_API_KEY }}
+        run: node scripts/check-hosted-review.mjs "$NATIVE" codex "$CODEX_BIN" gpt-6.1-sol > receipts/codex.pending && mv receipts/codex.pending receipts/codex.json
+      - name: Review with Pi
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && (inputs.engine == 'all' || inputs.engine == 'pi') }}
+        env:
+          OPENAI_API_KEY: ${{ secrets.AUTOREVIEW_HOSTED_OPENAI_API_KEY }}
+        run: node scripts/check-hosted-review.mjs "$NATIVE" pi "reviewers/pi/pi$SUFFIX" openai/gpt-6.1-sol > receipts/pi.pending && mv receipts/pi.pending receipts/pi.json
+      - name: Review with Claude
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && (inputs.engine == 'all' || inputs.engine == 'claude') }}
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.AUTOREVIEW_HOSTED_ANTHROPIC_API_KEY }}
+        run: node scripts/check-hosted-review.mjs "$NATIVE" claude "reviewers/claude/claude$SUFFIX" claude-sonnet-4-6 > receipts/claude.pending && mv receipts/claude.pending receipts/claude.json
+      - name: Review with OpenClaw
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && runner.os != 'Windows' && (inputs.engine == 'all' || inputs.engine == 'openclaw') }}
+        env:
+          OPENAI_API_KEY: ${{ secrets.AUTOREVIEW_HOSTED_OPENAI_API_KEY }}
+        run: node scripts/check-hosted-review.mjs "$NATIVE" openclaw reviewers/node_modules/.bin/openclaw openai/gpt-6.1-sol > receipts/openclaw.pending && mv receipts/openclaw.pending receipts/openclaw.json
+      - name: Review with Amp
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && runner.os != 'Windows' && (inputs.engine == 'all' || inputs.engine == 'amp') }}
+        env:
+          AMP_API_KEY: ${{ secrets.AUTOREVIEW_HOSTED_AMP_API_KEY }}
+          AMP_MODEL: ${{ vars.AMP_MODEL }}
+        run: node scripts/check-hosted-review.mjs "$NATIVE" amp reviewers/amp/amp "${AMP_MODEL:?Set the enrolled Amp provider/model in the hosted-review environment}" > receipts/amp.pending && mv receipts/amp.pending receipts/amp.json
+      - name: Preserve completed provider receipts
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: hosted-${{ inputs.runner }}-${{ inputs.engine }}
+          path: receipts/*.json
+          if-no-files-found: error
