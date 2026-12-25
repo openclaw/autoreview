@@ -66,7 +66,7 @@ const repo = join(root,"repo"), bin = join(root,"bin"), behavior = join(root,"be
 const ready = join(root,"ready"), orphan = join(root,"orphan"), filename=join(repo,"discount.js");
 const jsonPath=join(root,"report.json"), statusPath=join(root,"status.json");
 const win=process.platform==="win32", suffix=win?".exe":"";
-let requests=0, delivered=0, fixtureError, active, primaryError;
+let requests=0, delivered=0, fixtureError, active, primaryError, keyringReceipt;
 const finding={title:"Restore the inclusive threshold",body:"An order of exactly 100 qualifies.",priority:"P2",confidence:1,
   category:"regression",code_location:{file_path:"discount.js",line:3},source_attribution:null};
 const good={review_completion:"complete",findings:[],overall_correctness:"patch is correct",overall_explanation:"The selected threshold is inclusive.",overall_confidence:1};
@@ -427,10 +427,11 @@ try {
     const setup = { ...env, ...session, CODEX_HOME: external };
     writeFileSync(config, 'cli_auth_credentials_store="keyring"\n');
     await withHostedKeychain(home, setup, async () => {
-      execFileSync(vendor, ["login", "--with-api-key"], {
-        cwd: home, env: setup, input: "fixture-os-keyring\n", timeout: 15000, stdio: ["pipe","pipe","pipe"],
-      });
+      let loginError;
       try {
+        execFileSync(vendor, ["login", "--with-api-key"], {
+          cwd: home, env: setup, input: "fixture-os-keyring\n", timeout: 15000, stdio: ["pipe","pipe","pipe"],
+        });
         writeFileSync(filename,source.replace(">= 100","> 100")); runGit("commit","-qam","exercise saved keyring login");
         for (const store of ["keyring","auto"]) {
           writeFileSync(config, `cli_auth_credentials_store="${store}"\n`);
@@ -442,12 +443,17 @@ try {
           assert.equal(requests, before + 1);
           assert.deepEqual(JSON.parse(readFileSync(jsonPath)).findings[0].code_location, { file_path: "discount.js", line: 3 });
         }
+      } catch (error) {
+        loginError=error;
+        throw error;
       } finally {
-        writeFileSync(config, 'cli_auth_credentials_store="keyring"\n');
-        execFileSync(vendor, ["logout"], { cwd: home, env: setup, timeout: 15000, stdio: "pipe" });
+        await finishFixture(loginError, [
+          () => writeFileSync(config, 'cli_auth_credentials_store="keyring"\n'),
+          () => execFileSync(vendor, ["logout"], { cwd: home, env: setup, timeout: 15000, stdio: "pipe" }),
+        ]);
       }
-      console.log(JSON.stringify({ os_keyring: process.platform, stores: ["keyring","auto"], finding: "discount.js:3", logged_out: true }));
     });
+    keyringReceipt={ os_keyring: process.platform, stores: ["keyring","auto"], finding: "discount.js:3", logged_out: true };
   } else if (tabularOnly) { await checkTabular(); } else if (compressedOnly) { await checkCompressed(); } else if(loginOnly) { await checkLogin(); } else {
   const elapsed=performance.now();
   let run=await review("clean");assert.equal(run.code,0,run.diagnostic);assert.equal(run.status.status,"scoped-clean");
@@ -673,3 +679,4 @@ with m['capture_storage'](Path.cwd()) if 'capture_storage' in m else nullcontext
     () => stageRoot ? removeFixture(stageRoot) : undefined,
   ]);
 }
+if(keyringReceipt) console.log(JSON.stringify(keyringReceipt));

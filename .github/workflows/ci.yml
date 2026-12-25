@@ -27,7 +27,7 @@ jobs:
       - name: Verify desktop release admission and retry contracts
         if: matrix.os == 'ubuntu-24.04'
         run: |
-          node --test scripts/fixtures/qualification.test.mjs
+          node --test scripts/fixtures/qualification.test.mjs scripts/fixtures/macos-keychain.test.mjs
           node scripts/release/check-desktop.mjs
       - name: Install stable Rust
         run: rustup update stable --no-self-update
@@ -219,7 +219,7 @@ jobs:
           node scripts/check-codex-provider.mjs "$install_root/autoreview/${native##*/}" "$codex_bin" "$git_bin" --hostname-only
           node scripts/check-codex-provider.mjs "$install_root/autoreview/${native##*/}" "$codex_bin" "$git_bin" --auth-fallback
           review_args=("$install_root/autoreview/${native##*/}" "$codex_bin" "$(command -v git)" "$helper" target/qualification-current/skills/autoreview/scripts/autoreview)
-          if [[ "$RUNNER_OS" == macOS ]]; then
+          if [[ "$RUNNER_OS" == macOS || "$RUNNER_OS" == Linux ]]; then
             # Each process owns its fixture repositories, output and loopback server.
             # Run both suites on the same runner and keep the archive until both exit.
             node scripts/check-native-review.mjs --capture-suite "${review_args[@]}" &
