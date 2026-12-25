@@ -419,6 +419,8 @@ fn project_diff_config(repo: &Repository, private_git: &Path) -> io::Result<()> 
             // Both the release and native Git invocation disable these commands.
             // Never copy their executable names into the private configuration.
             (None, "external") | (Some(_), "command" | "textconv") if value.is_some() => continue,
+            // Only git difftool reads these selectors. The capture runs git diff.
+            (None, "tool" | "guitool") => continue,
             // Select and copy the effective order file once, after scalar projection.
             (None, "orderfile") if value.is_some() => continue,
             (
@@ -433,11 +435,19 @@ fn project_diff_config(repo: &Repository, private_git: &Path) -> io::Result<()> 
                 | "context"
                 | "interhunkcontext"
                 | "algorithm"
+                | "color"
+                | "colormoved"
+                | "colormovedws"
+                | "wserrorhighlight"
+                | "wordregex"
+                | "dirstat"
+                | "statnamewidth"
+                | "statgraphwidth"
                 | "renamelimit"
                 | "submodule"
                 | "ignoresubmodules",
             )
-            | (Some(_), "binary" | "cachetextconv" | "funcname" | "xfuncname") => {}
+            | (Some(_), "binary" | "cachetextconv" | "funcname" | "xfuncname" | "wordregex") => {}
             _ => {
                 return Err(io::Error::other(
                     "configured Git diff setting outside native local admission",
@@ -1345,6 +1355,7 @@ mod tests {
             root,
             &["config", "diff.Guide.textconv", "unused-fixture-command"],
         );
+        git(root, &["config", "diff.tool", "unused-fixture-tool"]);
         let repo = Repository::open(root).unwrap();
         let (private, flag) = prepare_index(&repo, &repo.head_state().unwrap(), true).unwrap();
         project_diff_config(&repo, private.path()).unwrap();
@@ -1356,6 +1367,7 @@ mod tests {
         );
         let config = fs::read_to_string(private.path().join("config")).unwrap();
         assert!(!config.contains("unused-fixture-command"));
+        assert!(!config.contains("unused-fixture-tool"));
     }
 
     #[test]

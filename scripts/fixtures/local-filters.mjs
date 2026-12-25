@@ -54,6 +54,13 @@ with m["capture_storage"](Path.cwd()):
   git("config", "--file", settings, driver + ".clean", "autoreview-fixture-conversion-unavailable");
   git("config", "--file", settings, "diff.context", "0");
   git("config", "--file", settings, "diff.renames", "copies");
+  for (const [key, value] of [
+    ["diff.tool", "unused-fixture-tool"], ["diff.guitool", "unused-fixture-guitool"],
+    ["diff.color", "always"], ["diff.colorMoved", "zebra"],
+    ["diff.colorMovedWS", "ignore-space-change"], ["diff.wsErrorHighlight", "all"],
+    ["diff.wordRegex", "[[:alpha:]]+"], ["diff.Selected.wordRegex", "[[:alnum:]]+"],
+    ["diff.dirstat", "files,10"], ["diff.statNameWidth", "30"], ["diff.statGraphWidth", "20"],
+  ]) git("config", "--file", settings, key, value);
   git("config", "--file", settings, "diff.Selected.command", "autoreview-fixture-diff-unavailable");
   git("config", "--file", settings, "diff.Selected.textconv", "autoreview-fixture-textconv-unavailable");
   git("config", "--local", "include.path", "~/filter-settings");
@@ -89,6 +96,9 @@ with m["capture_storage"](Path.cwd()):
     assert.equal(requests(), calls);
     assert.deepEqual(readFileSync(jsonPath), prior);
   };
+  git("config", "--file", settings, "diff.colorMoved", "invalid-fixture-mode");
+  await check(false);
+  git("config", "--file", settings, "diff.colorMoved", "zebra");
   git("config", "--file", settings, "diff.Selected.binary", "true");
   await check(false);
   git("config", "--file", settings, "--unset", "diff.Selected.binary");
