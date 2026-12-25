@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import {execFileSync} from "node:child_process";
 import {createHash} from "node:crypto";
 import {constants, copyFileSync, cpSync, createReadStream, createWriteStream, existsSync, mkdirSync, mkdtempSync, rmSync, statSync} from "node:fs";
+import {rm} from "node:fs/promises";
 import {tmpdir} from "node:os";
 import {basename, dirname, join, resolve} from "node:path";
 import {Readable} from "node:stream";
@@ -104,4 +105,8 @@ try {
     cpSync(dirname(binary),retainBinary,{recursive:true,force:false,errorOnExist:true,verbatimSymlinks:true});
     assert.equal(execFileSync(join(retainBinary,basename(binary)),["--version"],{encoding:"utf8"}),version);
   } else if (retainBinary) copyFileSync(binary,retainBinary,constants.COPYFILE_EXCL);
-} finally {rmSync(dir,{recursive:true,force:true});}
+} finally {
+  // Every vendor child has exited. On Windows the asynchronous remover
+  // handles read-only files and retries a sharing violation on this fixture.
+  await rm(dir,{recursive:true,force:true,maxRetries:windows ? 5 : 0,retryDelay:150});
+}
