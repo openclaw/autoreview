@@ -188,11 +188,9 @@ jobs:
           mkdir "$install_root/autoreview"
           tar -xzf "${archives[0]}" -C "$install_root/autoreview"
           review_args=("$install_root/autoreview/${native##*/}" "$codex_bin" "$(command -v git)" "$helper" target/qualification-current/skills/autoreview/scripts/autoreview)
-          if [[ "$RUNNER_OS" != Windows ]]; then
-            # Capture owns its fixture repos and provider. Start as soon as the qualified archive is available.
-            node scripts/check-native-review.mjs --capture-suite "${review_args[@]}" &
-            capture_pid=$!
-          fi
+          # Both suites own their fixture repos, reviewers and loopback ports.
+          node scripts/check-native-review.mjs --capture-suite "${review_args[@]}" &
+          capture_pid=$!
           if [[ "$RUNNER_OS" == macOS ]]; then
             bash scripts/check-brew.sh target/distribution "$codex_bin" "$(command -v git)"
           fi
@@ -238,14 +236,13 @@ jobs:
           node scripts/check-codex-provider.mjs "$install_root/autoreview/${native##*/}" "$codex_bin" "$(command -v git)"
           node scripts/check-codex-provider.mjs "$install_root/autoreview/${native##*/}" "$codex_bin" "$git_bin" --hostname-only
           node scripts/check-codex-provider.mjs "$install_root/autoreview/${native##*/}" "$codex_bin" "$git_bin" --auth-fallback
-          if [[ -n "$capture_pid" ]]; then
-            node scripts/check-native-review.mjs --core-suite "${review_args[@]}" || operator_exit=$?
-            wait "$capture_pid" || operator_exit=$?
-            capture_pid=""
-          else
-            node scripts/check-native-review.mjs "${review_args[@]}"
-          fi
-          test "$operator_exit" -eq 0
+          core_exit=0
+          node scripts/check-native-review.mjs --core-suite "${review_args[@]}" || core_exit=$?
+          capture_exit=0
+          wait "$capture_pid" || capture_exit=$?
+          capture_pid=""
+          echo "Qualification exits: operator=$operator_exit core=$core_exit capture=$capture_exit"
+          (( operator_exit == 0 && core_exit == 0 && capture_exit == 0 ))
       - name: Compare native and released POSIX guest review outcomes
         if: runner.os != 'Windows'
         run: |
