@@ -188,7 +188,15 @@ jobs:
           mkdir "$install_root/autoreview"
           tar -xzf "${archives[0]}" -C "$install_root/autoreview"
           claude=target/qualification-installed/claude
-          if [[ "$RUNNER_OS" == Windows ]]; then claude+=.exe; fi
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            # Stage the qualified reviewer beside Codex, outside the actor's writable
+            # fixture. MXC can then grant the exact file on the local temp volume.
+            claude+=.exe
+            (cd "${claude%/*}" && sha256sum --binary claude.exe) > "$install_root/claude.sha256"
+            cp -- "$claude" "$install_root/claude.exe"
+            claude="$install_root/claude.exe"
+            (cd "$install_root" && sha256sum --check --strict claude.sha256)
+          fi
           git_bin=$(command -v git)
           if [[ "$RUNNER_OS" == Windows && "$git_bin" != *.exe ]]; then git_bin+=.exe; fi
           operator_git="$git_bin"
@@ -200,6 +208,9 @@ jobs:
           # Pinned Codex rejects strict MXC on Server 2022 before starting a session.
           if [[ -n "$OPERATOR_EXPECTATION" ]]; then operator_args=("$OPERATOR_EXPECTATION"); fi
           node scripts/check-operator-skill.mjs "$install_root/autoreview/${native##*/}" "$codex_bin" "$claude" "$operator_git" "${operator_args[@]}" || operator_exit=$?
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            (cd "$install_root" && sha256sum --check --strict claude.sha256) || operator_exit=$?
+          fi
           keyring_args=("$install_root/autoreview/${native##*/}" "$codex_bin" "$git_bin")
           if [[ "$RUNNER_OS" == Linux ]]; then
             sudo apt-get update -qq

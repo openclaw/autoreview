@@ -28,11 +28,11 @@ const expectServerRefusal = only === "server-2022-mxc-unavailable";
 assert.ok(!only || ["codex", "claude"].includes(only) || expectServerRefusal);
 if (expectServerRefusal) assert.deepEqual([process.platform, process.arch], ["win32", "x64"]);
 const [candidate, codex, claude] = [candidatePath, codexPath, claudePath].map((p) =>
-  realpathSync(p),
+  realpathSync.native(p),
 );
 // Apple's dispatcher launches xcodebuild to locate Git. Admit the selected tool
 // itself so the operator sandbox doesn't need access to the surrounding IDE.
-const selectedGit = realpathSync(gitPath);
+const selectedGit = realpathSync.native(gitPath);
 const git =
   process.platform === "darwin" && selectedGit === "/usr/bin/git"
     ? realpathSync(execFileSync("/usr/bin/xcrun", ["--find", "git"], { encoding: "utf8" }).trim())
