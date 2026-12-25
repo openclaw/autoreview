@@ -24,6 +24,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Verify desktop release admission and retry contracts
+        if: matrix.os == 'ubuntu-24.04'
+        run: node scripts/release/check-desktop.mjs
       - name: Install stable Rust
         run: rustup update stable --no-self-update
       - name: Reuse Rust dependency builds within this runner
@@ -145,6 +148,8 @@ jobs:
           persist-credentials: false
       - name: Exercise published OpenClaw and Codex CLIs with loopback providers
         shell: bash
+        env:
+          OPERATOR_EXPECTATION: ${{ matrix.os == 'windows-2022' && 'server-2022-mxc-unavailable' || '' }}
         run: |
           install_root=$(mktemp -d)
           system_install=""
@@ -189,7 +194,10 @@ jobs:
           if [[ "$RUNNER_OS" == macOS ]]; then operator_git=$(/usr/bin/xcrun --find git); fi
           # Run the independent reviewer contracts even when an operator cannot launch.
           operator_exit=0
-          node scripts/check-operator-skill.mjs "$install_root/autoreview/${native##*/}" "$codex_bin" "$claude" "$operator_git" || operator_exit=$?
+          operator_args=()
+          # Pinned Codex rejects strict MXC on Server 2022 before starting a session.
+          if [[ -n "$OPERATOR_EXPECTATION" ]]; then operator_args=("$OPERATOR_EXPECTATION"); fi
+          node scripts/check-operator-skill.mjs "$install_root/autoreview/${native##*/}" "$codex_bin" "$claude" "$operator_git" "${operator_args[@]}" || operator_exit=$?
           keyring_args=("$install_root/autoreview/${native##*/}" "$codex_bin" "$git_bin")
           if [[ "$RUNNER_OS" == Linux ]]; then
             sudo apt-get update -qq

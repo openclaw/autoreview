@@ -17,13 +17,16 @@ import { tmpdir } from "node:os";
 import { delimiter, dirname, join, relative } from "node:path";
 import { promisify } from "node:util";
 import { zstdDecompressSync } from "node:zlib";
+import { verifyServerMxcRefusal } from "./release/manifest.mjs";
 
 const [candidatePath, codexPath, claudePath, gitPath, only] = process.argv.slice(2);
 assert.ok(
   candidatePath && codexPath && claudePath && gitPath,
-  "usage: node scripts/check-operator-skill.mjs <native> <codex> <claude> <git> [codex|claude]",
+  "usage: node scripts/check-operator-skill.mjs <native> <codex> <claude> <git> [codex|claude|server-2022-mxc-unavailable]",
 );
-assert.ok(!only || ["codex", "claude"].includes(only));
+const expectServerRefusal = only === "server-2022-mxc-unavailable";
+assert.ok(!only || ["codex", "claude"].includes(only) || expectServerRefusal);
+if (expectServerRefusal) assert.deepEqual([process.platform, process.arch], ["win32", "x64"]);
 const [candidate, codex, claude] = [candidatePath, codexPath, claudePath].map((p) =>
   realpathSync(p),
 );
@@ -181,6 +184,7 @@ async function qualify(host) {
     skillRequested = false,
     executionRequested = false,
     seenToolOutput = false,
+    providerRequests = 0,
     reviews = 0,
     failure,
     server;
@@ -190,6 +194,7 @@ async function qualify(host) {
     }
     writeFileSync(env.GIT_CONFIG_GLOBAL, "", { mode: 0o600, flag: "wx" });
     const version = exec(host === "codex" ? codex : claude, ["--version"]).trim();
+    if (expectServerRefusal && host === "codex") assert.equal(version, "codex-cli 0.179.0");
     exec(candidate, ["skill", "export", "--dir", install]);
     const receipt = JSON.parse(exec(candidate, ["skill", "verify", "--dir", install]));
     const helper = join(install, receipt.entrypoint);
@@ -254,6 +259,7 @@ async function qualify(host) {
             .join(" ");
     const finish = "Operator skill review complete.";
     server = createServer(async (req, res) => {
+      providerRequests++;
       try {
         const endpoint = new URL(req.url, "http://localhost").pathname;
         if (endpoint.endsWith("/count_tokens")) {
@@ -480,6 +486,19 @@ async function qualify(host) {
       output = await launched;
     } catch (err) {
       if (failure) throw failure;
+      if (expectServerRefusal && host === "codex") {
+        const runner = JSON.parse(execFileSync(join(process.env.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"), [
+          "-NoProfile", "-NonInteractive", "-Command",
+          "$ErrorActionPreference='Stop'; $o=Get-CimInstance Win32_OperatingSystem; [ordered]@{product_type=[int]$o.ProductType;os_version=$o.Version;build_number=$o.BuildNumber;cpu_architectures=@(Get-CimInstance Win32_Processor | ForEach-Object {[int]$_.Architecture});os_64bit=[Environment]::Is64BitOperatingSystem} | ConvertTo-Json -Compress",
+        ], { encoding: "utf8", timeout: 30000 }));
+        runner.process_architecture = process.arch;
+        return verifyServerMxcRefusal(err, {
+          runner, version, provider_requests: providerRequests, review_requests: reviews,
+          skill_selected: selected, skill_requested: skillRequested, execution_requested: executionRequested,
+          tool_result: seenToolOutput, report_exists: existsSync(json), status_exists: existsSync(status),
+          session_exists: existsSync(join(config, "sessions")) && readdirSync(join(config, "sessions"), { recursive: true }).length > 0,
+        });
+      }
       throw new Error(
         host +
           " operator failed: " +
@@ -489,6 +508,7 @@ async function qualify(host) {
             .join("\n"),
       );
     }
+    assert.ok(!(expectServerRefusal && host === "codex"), "Server 2022 unexpectedly admitted the strict MXC operator");
     if (failure) throw failure;
     assert.ok(output.stdout.includes(finish), host + " omitted the final operator message");
     assert.ok(selected && seenToolOutput);
@@ -502,9 +522,12 @@ async function qualify(host) {
     return {
       host,
       version,
+      operator_sha256: digest(readFileSync(host === "codex" ? codex : claude)),
+      reviewer_sha256: digest(readFileSync(claude)),
       ...(process.platform === "win32" && host === "codex" ? { windows_sandbox: "mxc" } : {}),
       selected_directory: relative(home, install).split("\\").join("/"),
       selected_body_sha256: digest(Buffer.from(body)),
+      selected_skill_sha256: digest(Buffer.from(skill)),
       executed_sha256: nativeDigest,
       tool_result: true,
       reviewer: "claude",
@@ -537,7 +560,7 @@ async function qualify(host) {
     assert.ok(!existsSync(root), "fixture root retained");
   }
 }
-for (const host of only ? [only] : ["codex", "claude"]) {
+for (const host of only && !expectServerRefusal ? [only] : ["codex", "claude"]) {
   try {
     console.log(JSON.stringify({ ...(await qualify(host)), cleaned_up: true }));
   } catch (error) {

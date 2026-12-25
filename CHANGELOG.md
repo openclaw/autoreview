@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Require positive Windows 11 x64 Codex MXC and Claude operator proof before release signing. The signed manifest binds the qualified receipt and exact CI archive; development CI attestations remain independent of desktop enrollment.
+
 * Show reviewer controls and calibration commands in installed help. A missing argument before `--dry-run` now exits before repository or reviewer startup.
 
 * Run the released benign reviewer calibration with `autoreview harness --fixture benign`, including from outside a Git checkout.

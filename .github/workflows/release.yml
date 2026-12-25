@@ -23,18 +23,17 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  sign:
+  source:
     if: github.repository == 'openclaw/autoreview' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     permissions:
       contents: read
       actions: read
-      attestations: read
-      id-token: write
     outputs:
       revision: ${{ steps.source.outputs.revision }}
       version: ${{ steps.source.outputs.version }}
-      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      artifact_id: ${{ steps.source.outputs.artifact_id }}
+      attempt: ${{ steps.source.outputs.attempt }}
       tag_object: ${{ steps.source.outputs.tag_object }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -60,34 +59,149 @@ jobs:
           jq -e --arg sha "$revision" --arg repo "$GITHUB_REPOSITORY" \
             '.head_sha==$sha and .head_repository.full_name==$repo and .head_branch=="main" and .path==".github/workflows/ci.yml" and .event=="push" and .status=="completed" and .conclusion=="success"' <<<"$run" >/dev/null
           attempt=$(jq -r .run_attempt <<<"$run")
+          artifact_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts?per_page=100" | \
+            jq -er --arg name "release-candidate-$attempt" '[.artifacts[] | select(.name==$name and .expired==false)] | if length==1 then .[0].id else error("one qualified candidate required") end')
           {
             echo "revision=$revision"
             echo "version=${GITHUB_REF_NAME#v}"
-            echo "artifact=release-candidate-$attempt"
+            echo "artifact_id=$artifact_id"
             echo "attempt=$attempt"
             echo "tag_object=$(jq -r .object.sha <<<"$ref")"
           } >> "$GITHUB_OUTPUT"
+
+  windows-desktop:
+    needs: source
+    # Only an administrator-enrolled native Windows 11 x64 client may admit a release.
+    runs-on: autoreview-windows-11-x64
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+      attestations: read
+    outputs:
+      artifact_id: ${{ steps.receipt.outputs.artifact-id }}
+      attempt: ${{ steps.proof.outputs.attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: 26.15.1
+          package-manager-cache: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: ${{ steps.source.outputs.artifact }}
+          artifact-ids: ${{ needs.source.outputs.artifact_id }}
+          merge-multiple: true
           path: candidate
           github-token: ${{ github.token }}
           run-id: ${{ inputs.qualification_run }}
+      - name: Verify the CI provenance and every archive byte before execution
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVISION: ${{ needs.source.outputs.revision }}
+          VERSION: ${{ needs.source.outputs.version }}
+        run: |
+          set -euo pipefail
+          for file in release-manifest.json "autoreview-$VERSION-win32-x64.tar.gz"; do
+            gh attestation verify "candidate/$file" --bundle candidate/ci-provenance.jsonl \
+              --predicate-type https://slsa.dev/provenance/v1 --repo "$GITHUB_REPOSITORY" \
+              --source-ref refs/heads/main --source-digest "$REVISION" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/ci.yml" --deny-self-hosted-runners
+          done
+      - name: Exercise strict isolated operators on the attested Windows archive
+        id: proof
+        shell: bash
+        env:
+          REVISION: ${{ needs.source.outputs.revision }}
+          VERSION: ${{ needs.source.outputs.version }}
+          TAG_OBJECT: ${{ needs.source.outputs.tag_object }}
+          RUN_ID: ${{ inputs.qualification_run }}
+          ATTEMPT: ${{ needs.source.outputs.attempt }}
+        run: |
+          set -euo pipefail
+          install_root=$(mktemp -d)
+          cleanup() {
+            status=$?
+            if ! rm -r -- "$install_root"; then status=1; fi
+            exit "$status"
+          }
+          trap cleanup EXIT
+          cp scripts/qualification-packages/package{,-lock}.json "$install_root/"
+          (cd "$install_root" && npm ci --no-audit --no-fund --ignore-scripts)
+          node scripts/check-engine-package.mjs --install-only claude "$install_root/claude"
+          codex_bins=("$install_root"/node_modules/@openai/codex-*/vendor/*/bin/codex.exe)
+          [[ ${#codex_bins[@]} == 1 && -f "${codex_bins[0]}" ]]
+          git_bin=$(command -v git)
+          if [[ "$git_bin" != *.exe ]]; then git_bin+=.exe; fi
+          mkdir desktop-receipt
+          node scripts/release/desktop-operator.mjs candidate "${codex_bins[0]}" \
+            "$install_root/claude/claude.exe" "$git_bin" desktop-receipt/windows-desktop-qualification.json
+          echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - id: receipt
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: windows-desktop-qualification-${{ github.run_attempt }}
+          path: desktop-receipt/windows-desktop-qualification.json
+          if-no-files-found: error
+          retention-days: 14
+
+  sign:
+    needs: [source, windows-desktop]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+      attestations: read
+      id-token: write
+    outputs:
+      revision: ${{ needs.source.outputs.revision }}
+      version: ${{ needs.source.outputs.version }}
+      tag_object: ${{ needs.source.outputs.tag_object }}
+      desktop_artifact_id: ${{ needs.windows-desktop.outputs.artifact_id }}
+      desktop_attempt: ${{ needs.windows-desktop.outputs.attempt }}
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          artifact-ids: ${{ needs.source.outputs.artifact_id }}
+          merge-multiple: true
+          path: candidate
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.qualification_run }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          artifact-ids: ${{ needs.windows-desktop.outputs.artifact_id }}
+          merge-multiple: true
+          path: desktop-receipt
       - name: Verify the downloaded source, artifacts and CI signing identity
         env:
           GH_TOKEN: ${{ github.token }}
-          REVISION: ${{ steps.source.outputs.revision }}
-          VERSION: ${{ steps.source.outputs.version }}
-          TAG_OBJECT: ${{ steps.source.outputs.tag_object }}
+          REVISION: ${{ needs.source.outputs.revision }}
+          VERSION: ${{ needs.source.outputs.version }}
+          TAG_OBJECT: ${{ needs.source.outputs.tag_object }}
           RUN_ID: ${{ inputs.qualification_run }}
-          ATTEMPT: ${{ steps.source.outputs.attempt }}
+          ATTEMPT: ${{ needs.source.outputs.attempt }}
+          DESKTOP_ARTIFACT_ID: ${{ needs.windows-desktop.outputs.artifact_id }}
+          DESKTOP_ATTEMPT: ${{ needs.windows-desktop.outputs.attempt }}
         run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME" --jq .object.sha)" = "$TAG_OBJECT"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$DESKTOP_ARTIFACT_ID" | \
+            jq -e --arg id "$DESKTOP_ARTIFACT_ID" --arg run "$GITHUB_RUN_ID" --arg name "windows-desktop-qualification-$DESKTOP_ATTEMPT" \
+              '(.id|tostring)==$id and .expired==false and (.workflow_run.id|tostring)==$run and .name==$name' >/dev/null
           node scripts/release/manifest.mjs verify candidate "$REVISION" "$VERSION"
           test "$(sha256sum Cargo.lock | cut -d' ' -f1)" = "$(jq -r .lock_sha256 candidate/release-manifest.json)"
           gh attestation verify candidate/release-manifest.json --bundle candidate/ci-provenance.jsonl \
+            --predicate-type https://slsa.dev/provenance/v1 \
             --repo "$GITHUB_REPOSITORY" --source-ref refs/heads/main --source-digest "$REVISION" \
             --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/ci.yml" --deny-self-hosted-runners
-          node scripts/release/manifest.mjs bind-tag candidate "$REVISION" "$VERSION" "$TAG_OBJECT" "$RUN_ID" "$ATTEMPT"
+          node scripts/release/manifest.mjs bind-tag candidate "$REVISION" "$VERSION" "$TAG_OBJECT" "$RUN_ID" "$ATTEMPT" \
+            desktop-receipt/windows-desktop-qualification.json "$DESKTOP_ARTIFACT_ID" "$GITHUB_RUN_ID" "$DESKTOP_ATTEMPT"
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
         with:
           cosign-release: v3.1.7
@@ -115,6 +229,11 @@ jobs:
           artifact-ids: ${{ needs.sign.outputs.artifact_id }}
           merge-multiple: true
           path: candidate
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          artifact-ids: ${{ needs.sign.outputs.desktop_artifact_id }}
+          merge-multiple: true
+          path: desktop-receipt
       - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
         with:
           cosign-release: v3.1.7
@@ -122,13 +241,17 @@ jobs:
         env:
           REVISION: ${{ needs.sign.outputs.revision }}
           VERSION: ${{ needs.sign.outputs.version }}
+          TAG_OBJECT: ${{ needs.sign.outputs.tag_object }}
+          DESKTOP_ARTIFACT_ID: ${{ needs.sign.outputs.desktop_artifact_id }}
+          DESKTOP_ATTEMPT: ${{ needs.sign.outputs.desktop_attempt }}
         run: |
           issuer=https://token.actions.githubusercontent.com
           identity="https://github.com/$GITHUB_REPOSITORY/.github/workflows/release.yml@$GITHUB_REF"
           bundle=candidate/release-manifest.sigstore.json
           manifest=candidate/release-manifest.json
           cosign verify-blob --bundle "$bundle" --certificate-oidc-issuer "$issuer" --certificate-identity "$identity" "$manifest"
-          node scripts/release/manifest.mjs verify candidate "$REVISION" "$VERSION"
+          node scripts/release/manifest.mjs verify-release candidate "$REVISION" "$VERSION" "$TAG_OBJECT" \
+            desktop-receipt/windows-desktop-qualification.json "$DESKTOP_ARTIFACT_ID" "$GITHUB_RUN_ID" "$DESKTOP_ATTEMPT"
           if cosign verify-blob --bundle "$bundle" --certificate-oidc-issuer "$issuer" --certificate-identity "$identity-unrelated" "$manifest"; then exit 1; fi
           cp "$manifest" altered-manifest.json
           echo altered >> altered-manifest.json

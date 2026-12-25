@@ -45,7 +45,7 @@ async function gitRelease() {
   const existing=new Map(assets.map(a=>[a.name,a]));
   const files=[m.crate.filename,m.npm_wrapper.filename,m.homebrew.filename,
     ...m.targets.flatMap(t=>[t.executable.filename,t.archive.filename,t.npm_platform.filename]),
-    "ci-manifest.json","ci-provenance.jsonl","release-manifest.json","release-manifest.sigstore.json"];
+    "ci-manifest.json","ci-provenance.jsonl","windows-desktop-qualification.json","release-manifest.json","release-manifest.sigstore.json"];
   for (const name of existing.keys()) assert.ok(files.includes(name),"unexpected published release asset");
   for(const name of files) {
     await currentTag();
