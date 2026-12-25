@@ -347,6 +347,10 @@ try {
   if (engine === "claude") {
     if (values["claude-tools"] === undefined) args.push("--no-tools","--no-web-search");
     else if (values["claude-tools"] !== "default") args.push("--claude-allowed-tools",values["claude-tools"]);
+    if (fixture && values["claude-tools"] === "default") {
+      env.AUTOREVIEW_PI_FALLBACK_MODEL = " ";
+      args.push("--fallback-model", "claude=claude-fable-5");
+    }
   }
   if (engine === "codex") args.push("--codex-no-fallback","--no-web-search");
   const child = spawn(python,args,{cwd:repo,env,stdio:["ignore","pipe","pipe"],timeout:(timeout*4+60)*1000});

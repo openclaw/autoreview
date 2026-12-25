@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Invalid Claude fallback selections now stop before capture or status replacement. This includes a fallback configured in the environment for a different reviewer.
+
 * Benign calibration recognizes ordinary files in its temporary Windows checkout and rejects temporary directories inside the operator’s checkout.
 
 * Exported Windows launchers preserve native output and exit codes when `PATHEXT` omits `.EXE`. Missing or invalid executables now fail. The harness launcher forwards `-Help` and `-h` as one native argument.

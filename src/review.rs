@@ -293,15 +293,7 @@ impl Options {
                 "--engine-stage-dir is unsupported for OpenClaw",
             ));
         }
-        if selected == reviewer::Engine::Claude {
-            opt.settings.fallback = fallback
-                .value(&engine, "FALLBACK_MODEL")
-                .unwrap_or_default();
-        } else if !fallback.0.is_empty() {
-            return Err(io::Error::other(
-                "explicit fallback models are qualified for native Claude only",
-            ));
-        }
+        opt.settings.fallback = fallback.fallback_model(&engine)?;
         if selected == reviewer::Engine::Codex {
             if !no_codex_fallback {
                 opt.settings.codex_auth_fallback = true;
@@ -380,14 +372,15 @@ impl Options {
 #[derive(Default)]
 struct Overrides(std::collections::BTreeMap<String, String>);
 impl Overrides {
+    const ENGINES: [&'static str; 6] = ["amp", "claude", "codex", "pi", "openclaw", "kimi"];
+
     fn add(&mut self, flag: &str, raw: &str) -> io::Result<()> {
         let (key, value) = raw
             .split_once('=')
             .map_or(("", raw), |(k, v)| (k.trim(), v));
         let value = value.trim();
         if value.is_empty()
-            || (raw.contains('=')
-                && !["amp", "claude", "codex", "pi", "openclaw", "kimi"].contains(&key))
+            || (raw.contains('=') && !Self::ENGINES.contains(&key))
             || self.0.insert(key.into(), value.into()).is_some()
         {
             return Err(io::Error::other(format!(
@@ -396,6 +389,26 @@ impl Overrides {
         }
         Ok(())
     }
+    fn fallback_model(&self, engine: &str) -> io::Result<String> {
+        // Both release oracles check the entire fallback selection. Silently
+        // ignoring another engine's setting can dispatch the wrong review.
+        for name in Self::ENGINES.into_iter().filter(|&name| name != engine) {
+            let env_key = format!("AUTOREVIEW_{}_FALLBACK_MODEL", name.to_ascii_uppercase());
+            if self.0.contains_key(name) || env::var(env_key).is_ok_and(|v| !v.trim().is_empty()) {
+                return Err(io::Error::other(format!(
+                    "--fallback-model specified for unselected reviewer: {name}"
+                )));
+            }
+        }
+        let value = self.value(engine, "FALLBACK_MODEL").unwrap_or_default();
+        if engine != "claude" && !value.is_empty() {
+            return Err(io::Error::other(
+                "--fallback-model is only supported for Claude",
+            ));
+        }
+        Ok(value)
+    }
+
     fn value(&self, engine: &str, suffix: &str) -> Option<String> {
         self.0
             .get(engine)

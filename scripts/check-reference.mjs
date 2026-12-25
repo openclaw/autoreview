@@ -3,7 +3,7 @@ import { referenceRelease } from "./reference-release.mjs";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -11,9 +11,11 @@ const [helper, binary] = process.argv.slice(2).map((value) => resolve(value));
 const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const release = referenceRelease(helper);
 const python = process.env.PYTHON || (process.platform === "win32" ? "python" : "python3");
-const repo = mkdtempSync(join(tmpdir(), "autoreview-reference-"));
+const root = mkdtempSync(join(tmpdir(), "autoreview-reference-"));
+const repo = join(root, "repo");
 const run = (cmd, args) => execFileSync(cmd, args, { cwd: repo, encoding: "utf8" });
 try {
+  mkdirSync(repo);
   const git = (...args) => run("git", ["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
     "-c", "commit.gpgSign=false", "-c", "core.autocrlf=false", ...args]).trimEnd();
   git("init", "-q");
@@ -48,6 +50,30 @@ with store:
                                          [binary, ["--version"], binary]]) {
     assert.equal(run(cmd, args).trimEnd(), "autoreview source-sha256:" + digest(readFileSync(executable)));
   }
+  // Both releases reject fallback selections for any reviewer other than the
+  // selected Claude before capture, vendor startup or status replacement.
+  const fallbackStatus = join(root, "prior-fallback-status.json");
+  const missingVendor = join(repo, "absent-reviewer");
+  const cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("AUTOREVIEW_")));
+  for (const [engine, switches, defaults] of [
+    ["claude", ["--fallback-model", "codex=unused"], {}],
+    ["codex", [], { AUTOREVIEW_FALLBACK_MODEL: "unused" }],
+    ["codex", [], { AUTOREVIEW_CODEX_FALLBACK_MODEL: "unused" }],
+    ["pi", [], { AUTOREVIEW_CLAUDE_FALLBACK_MODEL: "unused" }],
+    ["claude", ["--fallback-model", "claude=valid"], { AUTOREVIEW_KIMI_FALLBACK_MODEL: "unused" }],
+  ]) {
+    const args = ["--engine", engine, "--mode", "commit", "--status-output", fallbackStatus,
+      "--" + engine + "-bin", missingVendor, ...switches];
+    for (const [cmd, prefix] of [[python, ["-I", "-B", helper]], [binary, []]]) {
+      writeFileSync(fallbackStatus, "previous status");
+      const result = spawnSync(cmd, [...prefix, ...args], {
+        cwd: repo, env: { ...cleanEnv, ...defaults }, encoding: "utf8", timeout: 15000,
+      });
+      assert.equal(result.status, 1, result.stderr);
+      assert.match(result.stderr, /fallback-model/);
+      assert.equal(readFileSync(fallbackStatus, "utf8"), "previous status");
+    }
+  }
   if (release === "v0.12.0") {
     // Put the sentinel in the fixture, which is removed even on assertion failure.
     const status = join(repo, "prior-status.json");
@@ -63,7 +89,7 @@ with store:
       }
     }
   }
-  console.log(release + " comparison passed for committed text identity and both version probes");
+  console.log(release + " comparison passed for committed text identity, version probes and fallback selection");
 } finally {
-  rmSync(repo, { recursive: true, force: true });
+  rmSync(root, { recursive: true, force: true });
 }
