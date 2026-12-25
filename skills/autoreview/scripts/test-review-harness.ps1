@@ -18,7 +18,8 @@ if (-not (Test-Path -LiteralPath $executable -PathType Leaf)) {
     [Console]::Error.WriteLine('autoreview: the matching skill executable is missing')
     exit 1
 }
-$options = if ($Help) { @('--help') } elseif ($PSCmdlet.ParameterSetName -eq 'Fixture') { @('--fixture', $Fixture) } else { @('--replay', $Replay) }
+# Splatting a scalar string would pass each character of --help as an argument.
+[string[]] $options = if ($Help) { '--help' } elseif ($PSCmdlet.ParameterSetName -eq 'Fixture') { @('--fixture', $Fixture) } else { @('--replay', $Replay) }
 foreach ($selected in $Engine) { $options += @('--engine', $selected) }
 $previousPathExt = $env:PATHEXT
 try {

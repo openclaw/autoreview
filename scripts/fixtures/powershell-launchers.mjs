@@ -58,8 +58,8 @@ export async function qualifyPowerShellLaunchers(root, skill, command, env) {
         for (const key of Object.keys(childEnv))
           if (key.toUpperCase() === "PATHEXT") delete childEnv[key];
         if (pathext !== undefined) childEnv.PATHEXT = pathext;
-        const invoke = (code) =>
-          run(command, ["-NoProfile", "-NonInteractive", "-File", script, ...args], {
+        const invoke = (code, options = args) =>
+          run(command, ["-NoProfile", "-NonInteractive", "-File", script, ...options], {
             cwd: directory,
             env: { ...childEnv, AUTOREVIEW_TEST_EXIT: String(code) },
             timeout: 20000,
@@ -71,6 +71,12 @@ export async function qualifyPowerShellLaunchers(root, skill, command, env) {
         const success = await invoke(0);
         assert.deepEqual(JSON.parse(success.stdout), expected);
         assert.equal(success.stderr, "");
+        if (name === "test-review-harness" && pathext === undefined) {
+          for (const flag of ["-Help", "-h"]) {
+            const help = await invoke(0, [flag]);
+            assert.deepEqual(JSON.parse(help.stdout), { entry: "harness", args: ["--help"] });
+          }
+        }
         if (name === "autoreview") {
           const payload = "synthetic stdin Straße\nsecond line\n";
           const transferred = await run(
