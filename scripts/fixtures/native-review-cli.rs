@@ -152,6 +152,10 @@ fn main() {
     };
     // On Linux the production preflight runs the selected installation in the
     // minimal sandbox. Qualify the real installed executable at its own path.
+    if behavior.starts_with("login-namespace-") && args.iter().any(|arg| arg == "login") {
+        fs::write(env!("TEST_READY"), "login status").unwrap();
+        std::process::exit(1);
+    }
     if behavior.starts_with("login-") && !args.iter().any(|a| a == "exec") {
         let home = std::path::PathBuf::from(env::var_os("CODEX_HOME").unwrap());
         assert!(!home.join("auth.json").exists(), "credentialed Codex preflight");
@@ -184,34 +188,8 @@ fn main() {
     if behavior == "login-file" || behavior == "login-subscription" || behavior.ends_with("-saved") {
         assert!(env::var_os("CODEX_API_KEY").is_none());
     } else { assert_eq!(env::var("CODEX_API_KEY").unwrap(), "fixture"); }
-    if let Some(case) = behavior.strip_prefix("login-namespace-") {
-        let store = case.split_once('-').unwrap().0;
-        use std::path::Path;
-        let fixture_root = Path::new(env!("TEST_BEHAVIOR")).parent().unwrap();
-        let external = fixture_root.join("operator-home").join(".codex").canonicalize().unwrap();
-        let active = std::path::PathBuf::from(env::var_os("CODEX_HOME").unwrap()).canonicalize().unwrap();
-        assert_eq!(active, external);
-        let store_flag = format!("cli_auth_credentials_store=\"{store}\"");
-        assert!(args.iter().any(|a| a == store_flag.as_str()));
-        assert!(args.iter().any(|a| a == "--ignore-user-config"));
-        assert!(args.iter().any(|a| a == "--ignore-rules"));
-        let schema = args.iter().position(|a| a == "--output-schema").unwrap();
-        let runtime = Path::new(&args[schema + 1]).parent().unwrap();
-        for key in ["HOME", "USERPROFILE"] {
-            assert_eq!(std::path::PathBuf::from(env::var_os(key).unwrap()), runtime.join("home"));
-        }
-        assert_eq!(env::current_dir().unwrap().canonicalize().unwrap(), runtime.join("workspace").canonicalize().unwrap());
-        for (key, dir) in [("sqlite_home", "state"), ("log_dir", "log")] {
-            let quoted = runtime.join(dir).to_string_lossy().replace('\\', "\\\\");
-            let flag = format!("{key}=\"{quoted}\"");
-            assert!(args.iter().any(|arg| arg == flag.as_str()));
-        }
-        if matches!(store, "keyring" | "auto") {
-            fs::write(env!("TEST_READY"), store).unwrap();
-            std::process::exit(1);
-        }
-        assert_eq!(store, "ephemeral");
-    } else if behavior.starts_with("login-") {
+    assert!(!behavior.starts_with("login-namespace-"), "unsafe credential profile reached exec");
+    if behavior.starts_with("login-") {
         let private = std::path::PathBuf::from(env::var_os("CODEX_HOME").unwrap());
         assert!(fs::symlink_metadata(private.join("auth.json")).unwrap().file_type().is_symlink());
         assert!(!private.join("config.toml").exists());

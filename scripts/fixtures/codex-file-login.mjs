@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
-import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 
 // All identities and endpoints belong to this loopback fixture. The installed
@@ -64,12 +64,15 @@ export async function qualifyFileLogin({ env, home, repo, review, jsonPath, stat
     config = join(external, "config.toml");
   const save = (v) => writeFileSync(auth, JSON.stringify(v), { mode: 0o600 });
   try {
+    writeFileSync(join(external, "AGENTS.md"), "personal-profile-instruction-canary");
+    writeFileSync(join(repo, "AGENTS.override.md"), "personal-workspace-instruction-canary");
     save({ OPENAI_API_KEY: "fixture-file" });
     writeFileSync(config, 'cli_auth_credentials_store="file"\nforced_login_method="api"\n');
     delete env.CODEX_API_KEY;
     let result = await review("login-file");
     assert.equal(result.code, 0, result.diagnostic);
     const previous = readFileSync(jsonPath);
+    writeFileSync(join(external, "AGENTS.override.md"), "personal-override-instruction-canary");
     env.CODEX_API_KEY = "fixture";
     result = await review("login-both");
     assert.equal(result.code, 0, result.diagnostic);
@@ -128,33 +131,31 @@ export async function qualifyFileLogin({ env, home, repo, review, jsonPath, stat
     const namespaceConfig = (store) => writeFileSync(config,
       `cli_auth_credentials_store="${store}"\nmodel_provider="fixture-config-must-be-ignored"\n`);
     const beforePolicy = state.policy;
-    for (const store of ["keyring", "auto"]) {
-      namespaceConfig(store);
+    const previousReport = readFileSync(jsonPath);
+    for (const store of ["keyring", "auto", "ephemeral"]) {
+      writeFileSync(config, `cli_auth_credentials_store="${store}"
+model_provider="optional_fixture"
+[model_providers.optional_fixture]
+name="Optional fixture"
+base_url="https://127.0.0.1:1/unused"
+wire_api="responses"
+[model_providers.optional_fixture.auth]
+command=${JSON.stringify(process.execPath)}
+`);
       for (const withKey of [true, false]) {
         if (withKey) env.CODEX_API_KEY = "fixture";
         else delete env.CODEX_API_KEY;
         const before = requests();
-        // The launcher verifies Codex's namespace and options, then stops at
-        // the keychain boundary. Qualification never opens a host keychain.
         result = await review(`login-namespace-${store}-${withKey ? "key" : "saved"}`);
         assert.notEqual(result.code, 0);
-        assert.equal(readFileSync(join(dirname(home), "ready"), "utf8"), store);
+        assert.equal(result.status.reason, "profile_instruction_isolation_unavailable");
+        assert.match(result.diagnostic, /cannot isolate personal instructions/);
+        assert.equal(result.status.report_produced, false);
+        assert.equal(existsSync(join(dirname(home), "ready")), false, "unexpected login status probe");
+        assert.deepEqual(readFileSync(jsonPath), previousReport);
         assert.equal(requests(), before);
       }
     }
-    namespaceConfig("ephemeral");
-    env.CODEX_API_KEY = "fixture";
-    const beforeEphemeral = requests();
-    result = await review("login-namespace-ephemeral-key");
-    assert.equal(result.code, 0, result.diagnostic);
-    assert.equal(requests(), beforeEphemeral + 1);
-    delete env.CODEX_API_KEY;
-    const rejected = state.unauthenticated;
-    result = await review("login-namespace-ephemeral-saved");
-    assert.notEqual(result.code, 0);
-    assert.ok(state.unauthenticated > rejected, "the stale saved file must not authenticate Codex");
-    assert.equal(result.status.timed_out, false);
-    assert.equal(requests(), beforeEphemeral + 1);
     assert.deepEqual(saved, readFileSync(auth));
     assert.equal(state.policy, beforePolicy);
     env.CODEX_API_KEY = "fixture";
@@ -185,8 +186,8 @@ export async function qualifyFileLogin({ env, home, repo, review, jsonPath, stat
         codex_file_login: true,
         managed_policy_denial: true,
         credential_refresh_persisted: true,
-        ephemeral_exec: true,
-        keyring_and_auto_launch_contract: true,
+        personal_profile_and_workspace_excluded: true,
+        credential_bound_profiles_stopped_before_inference: true,
         os: process.platform,
       }),
     );
@@ -194,6 +195,7 @@ export async function qualifyFileLogin({ env, home, repo, review, jsonPath, stat
     delete env.CODEX_HOME;
     env.CODEX_API_KEY = "fixture";
     state.deny = false;
+    rmSync(join(repo, "AGENTS.override.md"), { force: true });
     rmSync(external, { recursive: true, force: true });
   }
 }

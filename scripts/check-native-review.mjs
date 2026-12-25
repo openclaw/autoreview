@@ -73,7 +73,7 @@ const good={review_completion:"complete",findings:[],overall_correctness:"patch 
 const bad={...good,findings:[finding],overall_correctness:"patch is incorrect",overall_explanation:"The new threshold excludes an eligible order."};
 const replayInstruction="--fixture=threshold\nCheck the inclusive boundary.";
 let observedPasses = [], firstClaim;
-const loginState={deny:false,refresh:0,policy:0,unauthenticated:0};
+const loginState={deny:false,refresh:0,policy:0};
 const attemptedModels=[];
 const replayObservations=[];
 let archive;
@@ -87,12 +87,6 @@ const server=createServer(async(req,res)=>{
     }
     if(req.method!=="POST" || req.url!=="/v1/responses"){res.writeHead(404).end();return;}
     const loginCase=readFileSync(behavior,"utf8");
-    if(loginCase==="login-namespace-ephemeral-saved") {
-      assert.equal(req.headers.authorization,undefined);
-      loginState.unauthenticated++;
-      res.writeHead(401,{"Content-Type":"application/json"}).end(JSON.stringify({error:{message:"Authentication required",code:"invalid_api_key"}}));
-      return;
-    }
     const bearer=loginCase.startsWith("os-keyring-") ? "fixture-os-keyring" : loginCase==="login-file" ? "fixture-file" : loginCase==="login-subscription" ? "fixture-refreshed" : "fixture";
     assert.equal(req.headers.authorization,"Bearer "+bearer);
     if(loginCase==="login-subscription") assert.equal(req.headers["chatgpt-account-id"],"fixture-workspace");
@@ -100,6 +94,9 @@ const server=createServer(async(req,res)=>{
     for await(const chunk of req){received+=chunk.length;assert.ok(received<4_000_000);chunks.push(chunk);}
     const bytes=Buffer.concat(chunks);
     const request=JSON.parse(req.headers["content-encoding"]==="zstd" ? zstdDecompressSync(bytes,{maxOutputLength:4_000_000}) : bytes);
+    if (loginCase.startsWith("login-")) {
+      assert.doesNotMatch(JSON.stringify(request), /personal-(?:workspace|profile|override)-instruction-canary/);
+    }
     const input=JSON.stringify(request.input);
 
     requests++;

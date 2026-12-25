@@ -157,6 +157,7 @@ async function startProvider() {
         }
         const data = Buffer.concat(chunks);
         const body = JSON.parse(req.headers["content-encoding"] === "zstd" ? zstdDecompressSync(data, {maxOutputLength: 4_000_000}) : data);
+        assert.doesNotMatch(JSON.stringify(body), /personal-provider-instruction-canary/);
         assert.equal(body.stream, true);
         assert.equal(body.model, "gpt-6.1-sol");
         const source = JSON.stringify(body.input);
@@ -275,6 +276,7 @@ function hostnameConfig(url, ambiguous = false) {
 
 try {
   mkdirSync(profile, { recursive: true, mode: 0o700 });
+  writeFileSync(join(profile, "AGENTS.override.md"), "personal-provider-instruction-canary");
   mkdirSync(bin);
   mkdirSync(repo);
   const scratch = join(root, "temp");
@@ -502,7 +504,7 @@ try {
         ),
         "combined provider selectors",
       );
-      completed(await run(route, 45, hostnameConfig(url)));
+      completed(await run(route, 45, 'cli_auth_credentials_store="keyring"\n' + hostnameConfig(url)));
       assert.equal(
         reviews,
         1,
@@ -519,7 +521,7 @@ try {
       await run(["--codex-config", "model_provider=different_route"], 45),
       "unselected named route",
     );
-    const previous = completed(await run(selector, 45));
+    const previous = completed(await run(selector, 45, 'cli_auth_credentials_store="keyring"\n' + routeConfig(url)));
     assert.equal(reviews, 2, "the installed provider did not retry the idle response");
     assert.ok(readFileSync(events, "utf8").includes("auth\n"));
     behavior = "deadline";

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Native Codex reviews stop before inference when the selected credential store would load personal instructions. File-backed logins and explicitly selected review providers continue to use a private instruction directory.
+
 * Invalid Claude fallback selections now stop before capture or status replacement. This includes a fallback configured in the environment for a different reviewer.
 
 * Benign calibration recognizes ordinary files in its temporary Windows checkout and rejects temporary directories inside the operator’s checkout.

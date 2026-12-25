@@ -512,6 +512,9 @@ impl<'a> Runner<'a> {
     }
 
     pub fn select_logged_out_route(&mut self, signal: &AtomicUsize) -> Result<(), Failure> {
+        if let Some(login) = &self.codex_login {
+            login.check_instruction_isolation()?;
+        }
         if self.pending_codex_provider.is_none() {
             return Ok(());
         }

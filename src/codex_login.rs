@@ -213,6 +213,21 @@ impl Login {
         self.linked || self.policy.store != "file"
     }
 
+    pub fn check_instruction_isolation(&self) -> Result<(), super::Failure> {
+        // Ordinary exec reloads global AGENTS.md on each model request. A file
+        // existence check at launch cannot isolate a credential-bound profile.
+        if self.policy.store != "file" {
+            eprintln!(
+                "Codex exec cannot isolate personal instructions with the {} credential store. Use an explicitly selected review provider or a file-backed review login.",
+                self.policy.store
+            );
+            return Err(super::Failure::new(
+                "profile_instruction_isolation_unavailable",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn configure_exec(&self, cmd: &mut Command) {
         if self.policy.store != "file" {
             // The keyring key derives from canonical CODEX_HOME. All capability
