@@ -94,7 +94,7 @@ jobs:
         if: matrix.os == 'ubuntu-24.04'
         run: python3 -I -B target/qualification-current/skills/autoreview/scripts/measure_capture.py --sizes-mib 1 4 8 16 32 64
       - name: Restore pinned reviewer archives
-        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/autoreview-reviewer-archives
           key: pinned-reviewers-v1-${{ matrix.os }}-${{ hashFiles('scripts/check-engine-package.mjs') }}
