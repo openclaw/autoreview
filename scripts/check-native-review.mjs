@@ -125,6 +125,11 @@ const server=createServer(async(req,res)=>{
     const multi = kind.startsWith("multi-");
     const final = multi && input.includes("final-source-sentinel");
     if (multi) observedPasses.push(final ? "other.js" : "discount.js");
+    if (kind === "multi-incomplete") {
+      const indexPass = observedPasses.length < 3;
+      assert.equal(input.includes("# Staged Diff"), indexPass);
+      assert.equal(input.includes("# Unstaged Diff"), !indexPass);
+    }
     const emptyLocal=kind==="unborn-explicit-empty" || kind==="omission-only";
     const checksDiscount=kind!=="calibration-benign" && !emptyLocal && !final && !["binary-forced-commit","large-commit","compressed"].includes(kind) && !kind.startsWith("tabular") && !kind.startsWith("image-") && !kind.startsWith("allocated-") && !kind.startsWith("gitlink-");
     if (checksDiscount) assert.ok(input.includes("return total >= 100;"), "review prompt omitted committed source for "+kind);
@@ -186,6 +191,9 @@ const server=createServer(async(req,res)=>{
       assert.ok(input.includes("@@ -3 +3 @@"), "local capture lost configured zero-context hunks");
       assert.ok(input.includes("selected-by-home-config"));
       assert.ok(!input.includes("excluded-by-home-config"));
+    }
+    if (kind === "configured-attributes-changed") {
+      writeFileSync(join(root, "filter-project", "review-rules", "attributes"), "*.js filter=fixture=delta\n");
     }
     if (kind === "filter-attributes-changed") {
       writeFileSync(join(root, "filter-project", ".git", "info", "attributes"), "*.js filter=fixture=delta\n");
@@ -596,8 +604,46 @@ with m['capture_storage'](Path.cwd()) if 'capture_storage' in m else nullcontext
     observedPasses = [];
     firstClaim = undefined;
     const previous = readFileSync(jsonPath);
-    run = await review(kind,bounded,false,local);
-    assert.deepEqual(observedPasses,["discount.js","other.js"],run.diagnostic);
+    const interleaved = kind === "multi-incomplete";
+    const customOrder = kind === "multi-success";
+    const stagedPair = customOrder || interleaved;
+    const expectedOrder = interleaved ? ["discount.js","other.js","discount.js"] :
+      customOrder ? ["other.js","discount.js"] : ["discount.js","other.js"];
+    if (stagedPair) {
+      // The two staged files precede the working transition with default or configured Git ordering.
+      runGit("add","--","other.js");
+      if (customOrder) {
+        mkdirSync(join(repo,".git","info"), {recursive:true});
+        writeFileSync(join(repo,".git","info","exclude"), "\n/review-order\n", {flag:"a"});
+        writeFileSync(join(repo,"review-order"), expectedOrder[0] + "\n");
+        runGit("config","diff.orderFile","./review-order");
+      }
+      const currentOracle = oracles[releases.indexOf("v0.12.0")];
+      if (currentOracle) {
+        const script = `import json,runpy,sys
+from pathlib import Path
+m=runpy.run_path(sys.argv[1])
+with m['capture_storage'](Path.cwd()):
+    b=m['local_bundle'](Path.cwd())
+    full=m['render_review_prompt']('candidate','local',None,m['mixed_bundle_chunk'](b),'',m['render_datasets']([]))
+    passes=m['build_mixed_change_passes']('candidate','local',None,b,'',[],m['utf8_size'](full)-1)
+    assert len(passes)>1
+    text=''.join(m['materialize'](p.chunk.content) for p in passes)
+    assert text==m['materialize'](b.text)
+    print(json.dumps([line.split(' b/')[-1] for line in text.splitlines() if line.startswith('diff --git ')]))`;
+        const paths = execFileSync(process.env.PYTHON || (win?"python":"python3"),
+          ["-I","-B","-c",script,realpathSync(currentOracle)], {cwd:repo,encoding:"utf8",
+            env:{...process.env,HOME:home,XDG_CONFIG_HOME:join(home,".config"),GIT_CONFIG_GLOBAL:join(home,".gitconfig")}});
+        assert.deepEqual(JSON.parse(paths), [...expectedOrder.slice(0,2),"discount.js"]);
+      }
+    }
+    run = await review(kind, interleaved ? [...bounded,"--max-review-passes","3"] : bounded, false,local);
+    assert.deepEqual(observedPasses,expectedOrder,run.diagnostic);
+    if (customOrder) {
+      runGit("config","--unset","diff.orderFile");
+      rmSync(join(repo,"review-order"));
+    }
+    if (stagedPair) runGit("reset","-q","HEAD","--","other.js");
     assert.ok(!existsSync(readFileSync(join(root,"runtime"),"utf8")), "review process left its private spool directory behind");
     if (kind === "multi-omit" || kind === "multi-exit") {
       assert.equal(run.code,1,run.diagnostic);
@@ -617,10 +663,10 @@ with m['capture_storage'](Path.cwd()) if 'capture_storage' in m else nullcontext
     assert.equal(run.status.status,kind === "multi-success" ? "findings" : "incomplete");
     assert.equal(aggregate.findings.length,1);
     assert.deepEqual(aggregate.findings[0].source_attribution,firstClaim.source_attribution);
-    assert.deepEqual(aggregate.pass_reports.map(p=>p.label),["chunk 1/2","chunk 2/2"]);
-    assert.equal(aggregate.pass_reports[0].report.provider_report.findings.length,1);
-    assert.deepEqual(aggregate.pass_reports[1].report.available_source_records,[]);
-    assert.equal(aggregate.usage.attempts,2);
+    assert.deepEqual(aggregate.pass_reports.map(p=>p.label), expectedOrder.map((_,i)=>`chunk ${i+1}/${expectedOrder.length}`));
+    assert.equal(aggregate.pass_reports[expectedOrder.indexOf("discount.js")].report.provider_report.findings.length,1);
+    assert.deepEqual(aggregate.pass_reports[expectedOrder.indexOf("other.js")].report.available_source_records,[]);
+    assert.equal(aggregate.usage.attempts,expectedOrder.length);
     for (const oracleArg of oracles) {
       // Run the released merge function outside the Python-free operator PATH.
       const oracleMerge = [

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Local and automatic reviews now accept `core.attributesFile` and `diff.orderFile` rules inside the checkout. Their private copies preserve Git’s attribute precedence and requested patch order across reviewer passes.
+
 * Local reviews honor Git hunk settings, driver binary classification and hunk-header patterns from repository configuration and its includes. External diff commands and text converters stay disabled.
 
 * Review checkouts containing tracked symlinks. Local, branch and commit reviews show a changed link’s target spelling. Git checkouts using `core.symlinks=false` keep the same index semantics.

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, realpathSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, realpathSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 export async function qualifyLocalFilters({
@@ -97,11 +97,43 @@ with m["capture_storage"](Path.cwd()):
   git("config", "--file", settings, "--unset", "diff.selected.binary");
   const defaultAttributes = join(homeGit, "attributes");
   writeFileSync(defaultAttributes, "*.js filter=fixture=delta\n", { flag: "wx" });
-  try { await check(false); } finally { unlinkSync(defaultAttributes); }
-  writeFileSync(join(repo, ".gitattributes"), "*.js filter=fixture=delta\n");
-  await check(false);
+  const rules = join(repo, "review-rules", "attributes");
   const info = join(repo, ".git", "info");
   mkdirSync(info, { recursive: true });
+  writeFileSync(join(info, "exclude"), "/review-rules/\n", { flag: "a" });
+  mkdirSync(join(repo, "review-rules"));
+  await check(false);
+  git("config", "--file", settings, "core.attributesFile", "./review-rules/attributes");
+  await check(true);
+  writeFileSync(rules, "*.js filter=fixture=delta\n");
+  await check(false);
+  const unreadable = process.platform !== "win32" && process.getuid() !== 0;
+  if (unreadable) {
+    chmodSync(rules, 0);
+    try { await check(true); } finally { chmodSync(rules, 0o600); }
+  }
+  writeFileSync(rules, "*.js !filter\n");
+  assert.equal(reference().selected, true);
+  calls = requests();
+  const changedRules = await review("configured-attributes-changed", [], false, ["--mode", "auto"], repo, overrides);
+  assert.equal(changedRules.status.reason, "source_changed", changedRules.diagnostic);
+  assert.equal(requests(), calls + 1);
+  assert.deepEqual(readFileSync(jsonPath), prior);
+  git("config", "--file", settings, "--unset", "core.attributesFile");
+  unlinkSync(defaultAttributes);
+  git("config", "--file", settings, "diff.orderFile", "review-rules/missing-order");
+  await check(false);
+  git("checkout", "--", "discount.js");
+  assert.deepEqual(reference().paths, ["selected.txt"]);
+  calls = requests();
+  const untracked = await review("filter-untracked-order", ["--dry-run"], false, ["--mode","local"], repo, overrides);
+  assert.equal(untracked.code, 0, untracked.diagnostic);
+  assert.equal(requests(), calls);
+  assert.deepEqual(readFileSync(jsonPath), prior);
+  git("config", "--file", settings, "--unset", "diff.orderFile");
+  writeFileSync(join(repo, "discount.js"), source.replace(">= 100", "> 100"));
+  writeFileSync(join(repo, ".gitattributes"), "*.js filter=fixture=delta\n");
+  await check(false);
   const attributes = join(info, "attributes");
   writeFileSync(attributes, "*.js !filter\n", { flag: "wx" });
   try {
@@ -158,6 +190,9 @@ with m["capture_storage"](Path.cwd()):
   console.log(
     JSON.stringify({
       local_filters: true,
+      explicit_repository_attributes: true,
+      unreadable_attributes_checked: unreadable,
+      missing_order_with_untracked_only: true,
       oracle: "v0.12.0",
       unused_driver: "findings",
       active_conversion: "refused",

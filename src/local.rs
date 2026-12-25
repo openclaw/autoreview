@@ -84,6 +84,66 @@ pub struct Record {
 }
 
 impl Record {
+    fn freeze(
+        repo: &Repository,
+        path: &str,
+        base: &str,
+        c: &Change,
+        patch: &str,
+        working: Version,
+        limit: usize,
+    ) -> io::Result<Self> {
+        // Re-adding text after a staged binary removal still establishes
+        // distinct index and working identities. The removed binary has
+        // no textual lines that a reviewer can cite or reproduce.
+        let before = if c.binary_deletion {
+            Version {
+                id: format!("git:{}:{}", c.before, c.old_mode),
+                body: None,
+            }
+        } else {
+            Version::blob(repo, &c.old_mode, &c.before, limit)?
+        };
+        let index = Version::blob(repo, &c.new_mode, &c.after, limit)?;
+        let index_removed = removed_lines(&c.patch, &before)?;
+        let working_removed = removed_lines(patch, &index)?;
+        let fields = [
+            path,
+            base,
+            &before.id,
+            &index.id,
+            &working.id,
+            &c.patch,
+            patch,
+        ];
+        // The released helper hashes Python's ensure_ascii JSON array,
+        // including comma-space delimiters and the complete Git patch units.
+        let mut hash = Sha256::new();
+        hash.update(b"[");
+        for (i, field) in fields.into_iter().enumerate() {
+            if i > 0 {
+                hash.update(b", ");
+            }
+            if base.starts_with("unborn:") && i == 1 {
+                // The released record hashes a missing base revision as
+                // JSON null; the separate worktree snapshot binds its ref.
+                hash.update(b"null");
+            } else {
+                hash.update(ascii_json(field));
+            }
+        }
+        hash.update(b"]");
+        let id = hex::encode(hash.finalize());
+        Ok(Self {
+            id,
+            base: before,
+            index,
+            working,
+            index_removed,
+            working_removed,
+        })
+    }
+
     pub fn source(&self, index: bool, removed: bool) -> &Version {
         match (index, removed) {
             (true, true) => &self.base,
@@ -129,6 +189,7 @@ fn removed_lines(patch: &str, source: &Version) -> io::Result<BTreeMap<u64, Stri
 }
 
 struct Change {
+    position: usize,
     binary_deletion: bool,
     old_mode: String,
     new_mode: String,
@@ -250,6 +311,7 @@ fn changes(raw: &[u8], omitted: &mut BTreeSet<String>) -> io::Result<BTreeMap<St
             sensitive,
             *kind,
             Change {
+                position: queue.len(),
                 binary_deletion: false,
                 old_mode: old.to_string(),
                 new_mode: new.to_string(),
@@ -357,6 +419,8 @@ fn project_diff_config(repo: &Repository, private_git: &Path) -> io::Result<()> 
             // Both the release and native Git invocation disable these commands.
             // Never copy their executable names into the private configuration.
             (None, "external") | (Some(_), "command" | "textconv") if value.is_some() => continue,
+            // Select and copy the effective order file once, after scalar projection.
+            (None, "orderfile") if value.is_some() => continue,
             (
                 None,
                 "renames"
@@ -641,11 +705,6 @@ fn local_git(
         1_000_000,
     )?;
     let keys = std::str::from_utf8(&keys).map_err(io::Error::other)?;
-    if keys.split('\0').any(|k| k == "core.attributesfile") {
-        return Err(io::Error::other(
-            "configured external attributes outside native local admission",
-        ));
-    }
     let (git, owned) = prepare_index(repo, base, true)?;
     if for_capture && keys.split('\0').any(|k| k.starts_with("diff.")) {
         project_diff_config(repo, git.path())?;
@@ -695,6 +754,49 @@ fn local_git(
     let private_info = git.path().join("info");
     fs::create_dir_all(&private_info)?;
     let mut metadata_budget = 16_000_000;
+    let ordered = for_capture && keys.split('\0').any(|k| k == "diff.orderfile");
+    for (key, filename, selected) in [
+        (
+            "core.attributesfile",
+            "configured-attributes",
+            keys.split('\0').any(|k| k == "core.attributesfile"),
+        ),
+        ("diff.orderfile", "configured-order", ordered),
+    ] {
+        if !selected {
+            continue;
+        }
+        let setting = repo.read(
+            &[
+                "config",
+                "--includes",
+                "--null",
+                "--type=path",
+                "--get",
+                key,
+            ],
+            32768,
+        )?;
+        let raw = setting
+            .strip_suffix(&[0])
+            .ok_or_else(|| io::Error::other("invalid configured Git rules path"))?;
+        let dest = private_info.join(filename);
+        let copied = crate::evidence::copy_git_rules(
+            repo,
+            std::str::from_utf8(raw).map_err(io::Error::other)?,
+            &mut fs::File::create_new(&dest)?,
+            &mut metadata_budget,
+        )?;
+        // An unreadable attributes file suppresses the user's default rules.
+        // Git opens the order file only for a nonempty tracked diff queue.
+        if !copied && key == "diff.orderfile" {
+            fs::remove_file(&dest)?;
+        }
+        let path = dest
+            .to_str()
+            .ok_or_else(|| io::Error::other("invalid private Git rules path"))?;
+        repo.read(&[&owned, "config", "--local", key, path], 1024)?;
+    }
     if sparse {
         // The sparse file is per worktree. Git must classify skipped paths
         // with the same rules that the private index's diff will use.
@@ -844,6 +946,55 @@ fn ascii_json(s: &str) -> String {
     out
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Layer {
+    Both,
+    Index,
+    Working,
+}
+
+fn render_order<'a>(
+    paths: &'a BTreeSet<String>,
+    staged: &'a BTreeMap<String, Change>,
+    unstaged: &'a BTreeMap<String, Change>,
+    untracked: &BTreeSet<&str>,
+) -> Vec<(&'a String, Layer)> {
+    // The release emits Git's staged queue, then its working queue, then
+    // untracked paths. Merge adjacent transitions only, preserving this order.
+    let mut ranked = Vec::new();
+    for (path, change) in staged {
+        ranked.push((0, change.position, path));
+    }
+    for (path, change) in unstaged {
+        if !untracked.contains(path.as_str()) {
+            ranked.push((1, change.position, path));
+        }
+    }
+    ranked.extend(
+        paths
+            .iter()
+            .filter(|path| untracked.contains(path.as_str()))
+            .map(|path| (2, 0, path)),
+    );
+    ranked.sort_unstable();
+    let mut units = Vec::with_capacity(ranked.len());
+    for (queue, _, path) in ranked {
+        if let Some((_, layer)) = units.last_mut().filter(|(prior, _)| *prior == path) {
+            *layer = Layer::Both;
+        } else {
+            units.push((
+                path,
+                if queue == 0 {
+                    Layer::Index
+                } else {
+                    Layer::Working
+                },
+            ));
+        }
+    }
+    units
+}
+
 pub fn capture(
     repo: &Repository,
     base: String,
@@ -949,7 +1100,7 @@ pub fn capture(
     let mut files = Vec::new();
     let mut mixed = BTreeMap::new();
     let mut single_line_paths = BTreeSet::new();
-    for path in &paths {
+    for (path, layer) in render_order(&paths, &staged, &unstaged, &untracked) {
         let mut span = crate::plan::FileSpan::new(path, evidence.len());
         let a = staged.get(path);
         let b = unstaged.get(path);
@@ -974,14 +1125,19 @@ pub fn capture(
         if !crate::path_policy::canonical(path) {
             return Err(io::Error::other("local path outside native admission"));
         }
-        let mut working = None;
-        if new || (a.is_some() && b.is_some()) || a.is_some_and(|c| c.new_mode == "000000") {
-            working = Some(Version::working(
+        let cached = mixed.get(path).map(|record: &Record| &record.working);
+        let fresh = if cached.is_none()
+            && (new || (a.is_some() && b.is_some()) || a.is_some_and(|c| c.new_mode == "000000"))
+        {
+            Some(Version::working(
                 repo,
                 path,
                 limit.saturating_sub(evidence.len()),
-            )?);
-        }
+            )?)
+        } else {
+            None
+        };
+        let working = cached.or(fresh.as_ref());
         if a.is_some_and(|c| c.new_mode == "000000")
             && working.as_ref().is_some_and(|v| v.body.is_some())
             && !new
@@ -990,7 +1146,7 @@ pub fn capture(
                 "staged deletion was re-added outside untracked membership",
             ));
         }
-        if let Some(c) = a {
+        if let Some(c) = a.filter(|_| layer != Layer::Working) {
             span.section(evidence.len(), "staged diff", true);
             evidence.append("\n# Staged Diff\n")?;
             c.deletion_identity(&mut evidence)?;
@@ -1021,7 +1177,7 @@ pub fn capture(
         } else {
             b.map(|c| c.patch.as_str())
         };
-        if let Some(patch) = working_patch {
+        if let Some(patch) = working_patch.filter(|_| layer != Layer::Index) {
             span.section(
                 evidence.len(),
                 if new {
@@ -1044,67 +1200,30 @@ pub fn capture(
             evidence.append(patch)?;
         }
         if let (Some(c), Some(patch)) = (a, working_patch) {
-            // Re-adding text after a staged binary removal still establishes
-            // distinct index and working identities. The removed binary has
-            // no textual lines that a reviewer can cite or reproduce.
-            let before = if c.binary_deletion {
-                Version {
-                    id: format!("git:{}:{}", c.before, c.old_mode),
-                    body: None,
+            let record = match mixed.entry(path.clone()) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    if b.is_some_and(|v| v.before != c.after || v.old_mode != c.new_mode) {
+                        return Err(io::Error::other("staged and unstaged queues disagree"));
+                    }
+                    entry.insert(Record::freeze(
+                        repo,
+                        path,
+                        &base,
+                        c,
+                        patch,
+                        fresh.ok_or_else(|| io::Error::other("missing mixed working snapshot"))?,
+                        limit.saturating_sub(evidence.len()),
+                    )?)
                 }
-            } else {
-                Version::blob(
-                    repo,
-                    &c.old_mode,
-                    &c.before,
-                    limit.saturating_sub(evidence.len()),
-                )?
             };
-            let index = Version::blob(
-                repo,
-                &c.new_mode,
-                &c.after,
-                limit.saturating_sub(evidence.len()),
-            )?;
-            let working = working.unwrap();
-            if b.is_some_and(|v| v.before != c.after || v.old_mode != c.new_mode) {
-                return Err(io::Error::other("staged and unstaged queues disagree"));
-            }
-            let index_removed = removed_lines(&c.patch, &before)?;
-            let working_removed = removed_lines(patch, &index)?;
-            let fields = [
-                path,
-                &base,
-                &before.id,
-                &index.id,
-                &working.id,
-                &c.patch,
-                patch,
-            ];
-            // The released helper hashes Python's ensure_ascii JSON array,
-            // including comma-space delimiters and the complete Git patch units.
-            let mut hash = Sha256::new();
-            hash.update(b"[");
-            for (i, field) in fields.into_iter().enumerate() {
-                if i > 0 {
-                    hash.update(b", ");
-                }
-                if unborn && i == 1 {
-                    // The released record hashes a missing base revision as
-                    // JSON null; the separate worktree snapshot binds its ref.
-                    hash.update(b"null");
-                } else {
-                    hash.update(ascii_json(field));
-                }
-            }
-            hash.update(b"]");
-            let id = hex::encode(hash.finalize());
             span.repeated_suffix = Some(evidence.len());
             evidence.append(&format!(
-                "\nMixed source {} record_id={id}\n",
-                ascii_json(path)
+                "\nMixed source {} record_id={}\n",
+                ascii_json(path),
+                record.id
             ))?;
-            for (label, v) in [("index", &index), ("working_tree", &working)] {
+            for (label, v) in [("index", &record.index), ("working_tree", &record.working)] {
                 evidence.append(&format!(
                     "{label} source_id={}\n{}\n",
                     v.id,
@@ -1113,21 +1232,10 @@ pub fn capture(
             }
             evidence.append(&format!(
                 "base source_id={}\nremoved base lines: {}\nremoved index lines: {}\n",
-                before.id,
-                serde_json::to_string(&index_removed)?,
-                serde_json::to_string(&working_removed)?
+                record.base.id,
+                serde_json::to_string(&record.index_removed)?,
+                serde_json::to_string(&record.working_removed)?
             ))?;
-            mixed.insert(
-                path.clone(),
-                Record {
-                    id,
-                    base: before,
-                    index,
-                    working,
-                    index_removed,
-                    working_removed,
-                },
-            );
         }
         if evidence.len() > limit {
             return Err(io::Error::other(
@@ -1173,6 +1281,54 @@ mod tests {
                 .status
                 .success()
         );
+    }
+
+    #[test]
+    fn private_attributes_bind_repository_rules_and_keep_git_precedence() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q", "--template="]);
+        git(root, &["config", "core.attributesFile", "./rules/attrs"]);
+        fs::create_dir(root.join("rules")).unwrap();
+        fs::write(root.join("rules/attrs"), "*.txt -diff\n").unwrap();
+        fs::write(root.join(".gitattributes"), "visible.txt diff\n").unwrap();
+        let repo = Repository::open(root).unwrap();
+        let head = repo.head_state().unwrap();
+        let (private, _) = local_git(&repo, &head, true).unwrap();
+        fs::write(root.join("rules/attrs"), "*.txt diff\n").unwrap();
+        let flag = format!("--git-dir={}", private.path().display());
+        assert_eq!(
+            repo.read(
+                &[
+                    &flag,
+                    "--work-tree=.",
+                    "check-attr",
+                    "diff",
+                    "--",
+                    "visible.txt",
+                    "other.txt"
+                ],
+                1024
+            )
+            .unwrap(),
+            b"visible.txt: diff: set\nother.txt: diff: unset\n"
+        );
+        let outside = tempfile::NamedTempFile::new().unwrap();
+        git(
+            root,
+            &[
+                "config",
+                "core.attributesFile",
+                outside.path().to_str().unwrap(),
+            ],
+        );
+        assert!(local_git(&repo, &head, true).is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("rules"), root.join("linked")).unwrap();
+            git(root, &["config", "core.attributesFile", "linked/attrs"]);
+            assert!(local_git(&repo, &head, true).is_err());
+        }
     }
 
     #[test]
@@ -1231,6 +1387,22 @@ mod tests {
         }
         let result = capture(&repo, head.clone(), false, 512000).unwrap();
         assert_eq!(result.paths.len(), 5);
+        assert_eq!(
+            result
+                .files
+                .iter()
+                .map(|file| file.path.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "mixed.js",
+                "readded.js",
+                "staged.js",
+                "mixed.js",
+                "unstaged.js",
+                "new.js",
+                "readded.js"
+            ]
+        );
         assert_eq!(result.mixed.len(), 2);
         let m = &result.mixed["mixed.js"];
         assert_eq!(m.index_removed.get(&1).unwrap(), "// base");
@@ -1245,6 +1417,25 @@ mod tests {
             result.paths
         );
         git(root, &["config", "diff.orderFile", "order"]);
-        assert!(capture(&repo, head, false, 512000).is_err());
+        assert!(capture(&repo, head.clone(), false, 512000).is_err());
+        fs::write(root.join("order"), "staged.js\nmixed.js\nreadded.js\n").unwrap();
+        let ordered = capture(&repo, head, false, 512000).unwrap();
+        assert_eq!(
+            ordered
+                .files
+                .iter()
+                .map(|file| file.path.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "staged.js",
+                "mixed.js",
+                "readded.js",
+                "mixed.js",
+                "unstaged.js",
+                "new.js",
+                "order",
+                "readded.js"
+            ]
+        );
     }
 }

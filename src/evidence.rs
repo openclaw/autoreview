@@ -180,20 +180,24 @@ pub struct Evidence {
     files: Vec<Input>,
 }
 
-fn relative(repo: &Repository, raw: &str, prompt: bool, committed: bool) -> io::Result<String> {
+fn relative(
+    repo: &Repository,
+    raw: &str,
+    allow_absolute: bool,
+    committed: bool,
+) -> io::Result<String> {
     let path = Path::new(raw);
     if path.components().any(|c| c == Component::ParentDir) {
         return Err(io::Error::other(
             "evidence must be inside the reviewed repository",
         ));
     }
-    let path = if prompt && path.is_absolute() {
+    let path = if allow_absolute && path.is_absolute() {
         let relative = path.strip_prefix(&repo.root);
         #[cfg(windows)]
         let relative =
             relative.or_else(|_| path.strip_prefix(crate::spool::windows_path(&repo.root)));
-        relative
-            .map_err(|_| io::Error::other("prompt file must be inside the reviewed repository"))?
+        relative.map_err(|_| io::Error::other("file must be inside the reviewed repository"))?
     } else {
         path
     };
@@ -222,6 +226,48 @@ fn relative(repo: &Repository, raw: &str, prompt: bool, committed: bool) -> io::
         ));
     }
     Ok(rel)
+}
+
+pub(crate) fn copy_git_rules(
+    repo: &Repository,
+    raw: &str,
+    output: &mut File,
+    remaining: &mut u64,
+) -> io::Result<bool> {
+    use io::Read;
+
+    if cfg!(unix) && raw == "/dev/null" {
+        return Ok(true);
+    }
+    if raw.is_empty() {
+        return Ok(false);
+    }
+    let path = relative(repo, raw, true, false)?;
+    let opened = match Opened::read(repo, &path) {
+        Ok(opened) => opened,
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            return Ok(false);
+        }
+        Err(err) => return Err(err),
+    };
+    if opened.stamp.len > *remaining {
+        return Err(io::Error::other(
+            "configured Git rules exceed the metadata limit",
+        ));
+    }
+    let bytes = io::copy(&mut (&opened.file).take(opened.stamp.len + 1), output)?;
+    if !opened.stable(repo, &path, bytes)? {
+        return Err(io::Error::other(
+            "configured Git rules changed during capture",
+        ));
+    }
+    *remaining -= bytes;
+    Ok(true)
 }
 
 impl Evidence {
