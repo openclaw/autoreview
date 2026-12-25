@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFile, execFileSync, spawnSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import {
@@ -9,7 +9,6 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
-  rmSync,
   writeFileSync,
 } from "node:fs";
 import { createServer } from "node:http";
@@ -18,6 +17,7 @@ import { delimiter, dirname, join, relative } from "node:path";
 import { promisify } from "node:util";
 import { zstdDecompressSync } from "node:zlib";
 import { verifyServerMxcRefusal } from "./release/manifest.mjs";
+import { finishFixture, removeFixture, selectedCodexSkill } from "./fixtures/qualification.mjs";
 
 const [candidatePath, codexPath, claudePath, gitPath, only] = process.argv.slice(2);
 assert.ok(
@@ -126,7 +126,7 @@ function codexReply(res, item) {
 }
 
 async function qualify(host) {
-  const root = mkdtempSync(join(realpathSync(tmpdir()), "autoreview-operator-"));
+  const root = realpathSync.native(mkdtempSync(join(realpathSync.native(tmpdir()), "autoreview-operator-")));
   let operatorError;
   const home = join(root, "home"),
     temp = join(root, "tmp"),
@@ -311,7 +311,9 @@ async function qualify(host) {
           return;
         }
         if (!executionRequested) {
-          const selectedText = content.find((t) => t.includes(body));
+          const selectedText = host === "codex"
+            ? selectedCodexSkill(content, body, join(install, "SKILL.md"))
+            : content.find((t) => t.includes(body));
           if (!selectedText && host === "claude" && !skillRequested) {
             assert.ok(
               request.tools.some((t) => t.name === "Skill"),
@@ -327,11 +329,13 @@ async function qualify(host) {
             return;
           }
           assert.ok(selectedText, host + " did not inject the complete installed skill body");
-          const normalizedInstall = install.replaceAll("\\", "/");
-          assert.ok(
-            selectedText.replaceAll("\\", "/").includes(normalizedInstall),
-            host + " did not bind the selected skill body to the exported installation",
-          );
+          if (host === "claude") {
+            const normalizedInstall = install.replaceAll("\\", "/");
+            assert.ok(
+              selectedText.replaceAll("\\", "/").includes(normalizedInstall),
+              host + " did not bind the selected skill body to the exported installation",
+            );
+          }
           selected = true;
           assert.ok(
             request.tools.some((t) => t.name === (host === "codex" ? "exec_command" : "Bash")),
@@ -540,24 +544,11 @@ async function qualify(host) {
     operatorError = error;
     throw error;
   } finally {
-    if (server) {
-      server.closeAllConnections();
-      await new Promise((done) => server.close(done));
-    }
-    try {
-      rmSync(root, { recursive: true, force: true });
-    } catch (cleanupError) {
-      // Keep the actor's result when a vendor writer outlives it. Report process
-      // names and fixture-relative entries without reading state or credentials.
-      const entries = existsSync(root) ? readdirSync(root, { recursive: true }).slice(0, 24) : [];
-      const writers = process.platform === "darwin" && entries.length
-        ? spawnSync("/usr/sbin/lsof", ["-Fpc", "+D", root], { encoding: "utf8", timeout: 3000 }).stdout
-        : "";
-      console.error(JSON.stringify({ host, cleanup: cleanupError.code, entries, writers: writers?.trim().slice(0, 300) }));
-      if (operatorError) throw new AggregateError([operatorError, cleanupError], host + " operator and cleanup failed");
-      throw cleanupError;
-    }
-    assert.ok(!existsSync(root), "fixture root retained");
+    await finishFixture(operatorError, [
+      () => server?.closeAllConnections(),
+      () => server?.listening ? new Promise((done, reject) => server.close((error) => error ? reject(error) : done())) : undefined,
+      () => removeFixture(root),
+    ]);
   }
 }
 for (const host of only && !expectServerRefusal ? [only] : ["codex", "claude"]) {

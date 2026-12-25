@@ -26,7 +26,9 @@ jobs:
           persist-credentials: false
       - name: Verify desktop release admission and retry contracts
         if: matrix.os == 'ubuntu-24.04'
-        run: node scripts/release/check-desktop.mjs
+        run: |
+          node --test scripts/fixtures/qualification.test.mjs
+          node scripts/release/check-desktop.mjs
       - name: Install stable Rust
         run: rustup update stable --no-self-update
       - name: Reuse Rust dependency builds within this runner

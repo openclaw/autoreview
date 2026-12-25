@@ -16,6 +16,7 @@ import { inspectOmission, qualifyOmittedText } from "./fixtures/omitted-text.mjs
 import { qualifyFileLogin, loginEndpoints } from "./fixtures/codex-file-login.mjs";
 import { qualifyCompressed } from "./fixtures/compressed-branch.mjs";
 import { referenceRelease } from "./reference-release.mjs";
+import { finishFixture, removeFixture } from "./fixtures/qualification.mjs";
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
@@ -60,12 +61,12 @@ const releases = oracles.map(referenceRelease);
 assert.ok(nativeArg && vendorArg && gitArg, "expected native, Codex and Git binary paths");
 const gitPath=process.platform==="win32" && !existsSync(gitArg) ? gitArg+".exe" : gitArg;
 const native = realpathSync(nativeArg), vendor = realpathSync(vendorArg), git = realpathSync(gitPath);
-const root = mkdtempSync(join(tmpdir(),"autoreview-native-"));
+const root = realpathSync.native(mkdtempSync(join(realpathSync.native(tmpdir()),"autoreview-native-")));
 const repo = join(root,"repo"), bin = join(root,"bin"), behavior = join(root,"behavior");
 const ready = join(root,"ready"), orphan = join(root,"orphan"), filename=join(repo,"discount.js");
 const jsonPath=join(root,"report.json"), statusPath=join(root,"status.json");
 const win=process.platform==="win32", suffix=win?".exe":"";
-let requests=0, delivered=0, fixtureError, active;
+let requests=0, delivered=0, fixtureError, active, primaryError;
 const finding={title:"Restore the inclusive threshold",body:"An order of exactly 100 qualifies.",priority:"P2",confidence:1,
   category:"regression",code_location:{file_path:"discount.js",line:3},source_attribution:null};
 const good={review_completion:"complete",findings:[],overall_correctness:"patch is correct",overall_explanation:"The selected threshold is inclusive.",overall_confidence:1};
@@ -335,7 +336,7 @@ try {
   };
   const stageArgs = (name) => {
     // The released sidecar deliberately refuses a world-writable ancestor.
-    stageRoot ??= mkdtempSync(join(realpathSync(homedir()), ".autoreview-stage-qualification-"));
+    stageRoot ??= realpathSync.native(mkdtempSync(join(realpathSync.native(homedir()), ".autoreview-stage-qualification-")));
     const dir=join(stageRoot,name);
     mkdirSync(dir,{mode:0o700});
     return ["--stream-engine-output","--engine-stage-dir",dir];
@@ -654,8 +655,21 @@ with m['capture_storage'](Path.cwd()) if 'capture_storage' in m else nullcontext
   console.log(JSON.stringify({large_commit_comparison:true,multi_pass_staged:true,final_pass_missing:true,foreign_record_rejected:true,branch_merge_base:true,mixed_index:true,mixed_rejection:true,local_timeout:true,local_mutation:true,oracle_releases:releases,os:process.platform,arch:process.arch,vendor:basename(vendor),requests,clean_ms:cleanMs,findings_ms:findingsMs,clean_cli_maxrss_bytes:cleanRss,findings_cli_maxrss_bytes:findingsRss,
     clean:true,findings:"discount.js:3",scope:"incomplete",mutation:true,timeout:true,interrupt:true,python_on_path:false}));
   }}
+}catch(error) {
+  primaryError=error;
+  throw error;
 }finally {
-  if(active && active.exitCode===null){active.kill("SIGINT");await once(active,"close").catch(()=>{});}
-  server.closeAllConnections();await new Promise(done=>server.close(done));rmSync(root,{recursive:true,force:true});
-  if(stageRoot) rmSync(stageRoot,{recursive:true,force:true});
+  await finishFixture(primaryError, [
+    async () => {
+      if(active && active.exitCode===null && active.signalCode===null) {
+        const closed=once(active,"close");
+        active.kill("SIGINT");
+        await closed;
+      }
+    },
+    () => server.closeAllConnections(),
+    () => server.listening ? new Promise((done,reject)=>server.close(error=>error?reject(error):done())) : undefined,
+    () => removeFixture(root),
+    () => stageRoot ? removeFixture(stageRoot) : undefined,
+  ]);
 }
