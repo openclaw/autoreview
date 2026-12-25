@@ -1,3 +1,4 @@
+import { withHostedKeychain } from "./fixtures/macos-keychain.mjs";
 import { qualifySparse } from "./fixtures/sparse-checkout.mjs";
 import { qualifySplitIndex } from "./fixtures/split-index.mjs";
 import { qualifyReplay, replayResponse } from "./fixtures/instruction-replay.mjs";
@@ -419,26 +420,28 @@ try {
     delete env.CODEX_API_KEY;
     const setup = { ...env, ...session, CODEX_HOME: external };
     writeFileSync(config, 'cli_auth_credentials_store="keyring"\n');
-    execFileSync(vendor, ["login", "--with-api-key"], {
-      cwd: home, env: setup, input: "fixture-os-keyring\n", timeout: 15000, stdio: ["pipe","pipe","pipe"],
-    });
-    try {
-      writeFileSync(filename,source.replace(">= 100","> 100")); runGit("commit","-qam","exercise saved keyring login");
-      for (const store of ["keyring","auto"]) {
-        writeFileSync(config, `cli_auth_credentials_store="${store}"\n`);
-        assert.ok(!existsSync(join(external, "auth.json")), "unexpected file credential");
-        const before = requests;
-        const result = await review("os-keyring-" + store + "-saved", ["--expect-findings"], false, undefined, repo, session);
-        assert.equal(result.code, 0, result.diagnostic);
-        assert.equal(result.status.status, "findings");
-        assert.equal(requests, before + 1);
-        assert.deepEqual(JSON.parse(readFileSync(jsonPath)).findings[0].code_location, { file_path: "discount.js", line: 3 });
+    await withHostedKeychain(home, setup, async () => {
+      execFileSync(vendor, ["login", "--with-api-key"], {
+        cwd: home, env: setup, input: "fixture-os-keyring\n", timeout: 15000, stdio: ["pipe","pipe","pipe"],
+      });
+      try {
+        writeFileSync(filename,source.replace(">= 100","> 100")); runGit("commit","-qam","exercise saved keyring login");
+        for (const store of ["keyring","auto"]) {
+          writeFileSync(config, `cli_auth_credentials_store="${store}"\n`);
+          assert.ok(!existsSync(join(external, "auth.json")), "unexpected file credential");
+          const before = requests;
+          const result = await review("os-keyring-" + store + "-saved", ["--expect-findings"], false, undefined, repo, session);
+          assert.equal(result.code, 0, result.diagnostic);
+          assert.equal(result.status.status, "findings");
+          assert.equal(requests, before + 1);
+          assert.deepEqual(JSON.parse(readFileSync(jsonPath)).findings[0].code_location, { file_path: "discount.js", line: 3 });
+        }
+      } finally {
+        writeFileSync(config, 'cli_auth_credentials_store="keyring"\n');
+        execFileSync(vendor, ["logout"], { cwd: home, env: setup, timeout: 15000, stdio: "pipe" });
       }
-    } finally {
-      writeFileSync(config, 'cli_auth_credentials_store="keyring"\n');
-      execFileSync(vendor, ["logout"], { cwd: home, env: setup, timeout: 15000, stdio: "pipe" });
-    }
-    console.log(JSON.stringify({ os_keyring: process.platform, stores: ["keyring","auto"], finding: "discount.js:3", logged_out: true }));
+      console.log(JSON.stringify({ os_keyring: process.platform, stores: ["keyring","auto"], finding: "discount.js:3", logged_out: true }));
+    });
   } else if (tabularOnly) { await checkTabular(); } else if (compressedOnly) { await checkCompressed(); } else if(loginOnly) { await checkLogin(); } else {
   const elapsed=performance.now();
   let run=await review("clean");assert.equal(run.code,0,run.diagnostic);assert.equal(run.status.status,"scoped-clean");
