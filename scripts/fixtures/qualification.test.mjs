@@ -12,7 +12,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { finishFixture, removeFixture, selectedCodexSkill } from "./qualification.mjs";
+import { finishFixture, operatorShellChunk, removeFixture, selectedCodexSkill } from "./qualification.mjs";
 
 const body = "Read the complete installed instructions.\nThen report the finding.";
 const block = (path, contents = body, name = "autoreview") =>
@@ -147,4 +147,38 @@ test("a cleanup failure prevents a positive receipt but still attempts the other
   );
   assert.equal(stageRemoved, true);
   assert.equal(published, false);
+});
+
+const shellResult = (call_id, header, body) => ({
+  type: "function_call_output", call_id, output: header + "\nOutput:\n" + body,
+});
+
+test("Codex shell output spans polls and an empty terminal chunk", () => {
+  const progress = { tail: "", found: false, chunks: 0 };
+  const history = [];
+  const read = (id, header, body) => {
+    history.push(shellResult(id, header, body));
+    return operatorShellChunk(history, id, progress);
+  };
+  const running = "Process running with session ID 37";
+  assert.deepEqual(read("review", running, "discou"), { session: 37, exit: null, bytes: 6 });
+  assert.deepEqual(read("poll1", running, "nt.js:3\n"), { session: 37, exit: null, bytes: 8 });
+  assert.deepEqual(read("poll2", "Process exited with code 0\nOriginal token count: 0", ""),
+    { session: null, exit: 0, bytes: 0 });
+  assert.equal(progress.found, true);
+  assert.equal(progress.chunks, 3);
+});
+
+test("Codex shell proof binds the exit and body to the issued call and ignores unrelated history", () => {
+  for (const code of [0, 7]) {
+    const progress = { tail: "", found: false, chunks: 0 };
+    const body = "Process running with session ID 40\ndiscount.js:3";
+    const result = shellResult("review", "Process exited with code " + code, body);
+    const other = shellResult("unrelated", "Process exited with code 1", "");
+    assert.deepEqual(operatorShellChunk([result, other], "review", progress),
+      { session: null, exit: code, bytes: Buffer.byteLength(body) });
+    assert.equal(progress.found, true);
+    assert.throws(() => operatorShellChunk([other], "review", progress), /expected one result/);
+    assert.throws(() => operatorShellChunk([result, result], "review", progress), /expected one result/);
+  }
 });

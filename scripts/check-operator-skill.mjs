@@ -17,7 +17,7 @@ import { delimiter, dirname, join, relative } from "node:path";
 import { promisify } from "node:util";
 import { zstdDecompressSync } from "node:zlib";
 import { verifyServerMxcRefusal } from "./release/manifest.mjs";
-import { finishFixture, removeFixture, selectedCodexSkill } from "./fixtures/qualification.mjs";
+import { finishFixture, operatorShellChunk, removeFixture, selectedCodexSkill } from "./fixtures/qualification.mjs";
 
 const [candidatePath, codexPath, claudePath, gitPath, only] = process.argv.slice(2);
 assert.ok(
@@ -128,6 +128,8 @@ function codexReply(res, item) {
 async function qualify(host) {
   const root = realpathSync.native(mkdtempSync(join(realpathSync.native(tmpdir()), "autoreview-operator-")));
   let operatorError;
+  const shellProgress = { tail: "", found: false, chunks: 0 };
+  let expectedCall = "call_review", shellSession = null;
   const home = join(root, "home"),
     temp = join(root, "tmp"),
     repo = join(root, "repo");
@@ -366,20 +368,17 @@ async function qualify(host) {
           return;
         }
         if (host === "codex") {
-          // exec_command may yield while the nested reviewer is still running.
-          const output = request.input
-            .filter((i) => i.type === "function_call_output")
-            .at(-1)?.output;
-          assert.ok(output, "missing Codex shell result");
-          const text = words(output).join("\n");
-          const session = text.match(/session ID (\d+)/i);
-          if (session) {
+          const state = operatorShellChunk(request.input, expectedCall, shellProgress);
+          if (state.session !== null) {
+            shellSession ??= state.session;
+            assert.equal(state.session, shellSession, "Codex changed the active shell session");
+            expectedCall = "poll_" + randomUUID();
             codexReply(res, {
               type: "function_call",
               name: "write_stdin",
-              call_id: "poll_" + randomUUID(),
+              call_id: expectedCall,
               arguments: JSON.stringify({
-                session_id: Number(session[1]),
+                session_id: shellSession,
                 chars: "",
                 yield_time_ms: 1000,
                 max_output_tokens: 2000,
@@ -387,7 +386,12 @@ async function qualify(host) {
             });
             return;
           }
-          assert.ok(text.includes("discount.js"), "Codex shell output: " + text.slice(-700));
+          const facts = JSON.stringify({
+            chunks: shellProgress.chunks, terminalBytes: state.bytes, reviews,
+            report: existsSync(json), status: existsSync(status),
+          });
+          assert.equal(state.exit, 0, "Codex shell exit: " + facts);
+          assert.ok(shellProgress.found, "Codex shell output omitted the finding: " + facts);
           seenToolOutput = true;
           codexReply(res, {
             type: "message",
