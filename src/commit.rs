@@ -990,14 +990,18 @@ impl Repository {
                     .iter()
                     .all(|m| matches!(**m, "000000" | "100644" | "100755" | "160000"));
             if !(regular && matches!(*kind, "A" | "D" | "M")
+                || symlink_diff(old, new, kind)
                 || link && matches!(*kind, "A" | "D" | "M" | "T"))
             {
                 return Err(io::Error::other(
                     "unsupported file mode or status in native commit review",
                 ));
             }
-            let archive_kind = branch.as_ref().and_then(|_| compressed::kind(path));
-            let table = branch.is_some() && tabular::path(path);
+            let archive_kind = branch
+                .as_ref()
+                .filter(|_| regular)
+                .and_then(|_| compressed::kind(path));
+            let table = regular && branch.is_some() && tabular::path(path);
             if *kind == "D"
                 && (*new != "000000"
                     || before.len() != after.len()
@@ -1144,7 +1148,7 @@ impl Repository {
             }
             let image = branch
                 .as_ref()
-                .filter(|scope| *kind != "D" || scope.review_deleted_images)
+                .filter(|scope| regular && (*kind != "D" || scope.review_deleted_images))
                 .and_then(|_| crate::images::Format::from_path(path));
             let sides = [(*old, *before), (*new, *after)];
             let mut binary = binary_paths.contains(path);
@@ -1294,6 +1298,16 @@ impl<R: Read> Read for CancelReader<'_, R> {
         self.inner.read(buf)
     }
 }
+// Git records a symlink's literal target in a blob. Its path suffix and
+// working-tree referent never select a binary decoder or an attachment.
+pub(crate) fn symlink_diff(old: &str, new: &str, kind: &str) -> bool {
+    [old, new].contains(&"120000")
+        && [old, new]
+            .iter()
+            .all(|mode| matches!(*mode, "000000" | "100644" | "100755" | "120000"))
+        && matches!(kind, "A" | "D" | "M" | "T")
+}
+
 pub(crate) fn oid_ok(s: &str) -> bool {
     matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }

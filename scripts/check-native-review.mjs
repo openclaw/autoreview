@@ -5,6 +5,7 @@ import { qualifyReplay, replayResponse } from "./fixtures/instruction-replay.mjs
 import { qualifyLocalFilters } from "./fixtures/local-filters.mjs";
 import { inspectGitlink, qualifyGitlinks } from "./fixtures/gitlink-review.mjs";
 import { inspectLocalBinary, qualifyLocalBinary } from "./fixtures/local-binary-deletion.mjs";
+import { stageFixtureSymlink } from "./fixtures/tracked-symlink.mjs";
 import { allocationProvider, qualifyAllocation } from "./fixtures/branch-allocation.mjs";
 import { inspectBranchImages, qualifyBranchImages } from "./fixtures/branch-images.mjs";
 import { inspectDeletedBinary, qualifyDeletedBinary } from "./fixtures/binary-deletion.mjs";
@@ -191,6 +192,9 @@ const server=createServer(async(req,res)=>{
       assert.ok(!input.includes("base branch only") && !input.includes("dirty working copy"),"branch prompt included changes outside its merge-base delta");
     }
     if (kind.startsWith("mixed") || (multi && !final)) {
+      if (kind === "mixed") {
+        assert.ok(!input.includes("policy-link") && !input.includes("unchanged-link-target"));
+      }
       assert.ok(!input.includes("ignore-membership-sentinel") && !input.includes("line-ending-membership-sentinel"),"local evidence included an excluded or line-ending-only file");
       const identity=input.match(/record_id=([a-f0-9]{64})/)?.[1];
       const target=kind==="mixed-wrong" ? "working_tree" : "index";
@@ -318,7 +322,7 @@ try {
   const checkAllocation = () => qualifyAllocation({root,runGit,review,requests:()=>requests,jsonPath,oracles,releases,setState:s=>{allocatedState=s;}});
   const checkImages = () => qualifyBranchImages({root,runGit,review,requests:()=>requests,jsonPath,oracles,releases});
   const checkDeletedBinary = () => qualifyDeletedBinary({root,home,runGit,review,oracles,releases,requests:()=>requests,bind:ids=>{deletedBinaryIdentities=ids;}});
-  const checkOmissions = () => qualifyOmittedText({root,home,runGit,review,oracles,releases,requests:()=>requests});
+  const checkOmissions = () => qualifyOmittedText({root,home,runGit,review,oracles,releases,requests:()=>requests,jsonPath});
   const checkCapture = async () => {
     await checkCompressed();
     await checkTabular();
@@ -535,6 +539,9 @@ try {
   run=await review("branch",["--expect-findings"],false,["--mode","branch","--base","upstream"]);
   assert.equal(run.code,0,run.diagnostic);assert.equal(run.status.status,"findings");
   runGit("reset","--hard",rootCommit);
+  stageFixtureSymlink(root, repo, runGit, "policy-link", "../unchanged-link-target");
+  runGit("commit", "-qm", "track policy link");
+  assert.equal(runGit("status", "--porcelain", "--", "policy-link").toString(), "");
   writeFileSync(filename,source.replace(">= 100","> 100"));runGit("add","discount.js");
   writeFileSync(filename,source);
   writeFileSync(join(repo,"excluded.js"),"// ignore-membership-sentinel\n");

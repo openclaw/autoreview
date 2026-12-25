@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Review checkouts containing tracked symlinks. Local, branch and commit reviews show a changed link’s target spelling. Git checkouts using `core.symlinks=false` keep the same index semantics.
+
 * Require positive Windows 11 x64 Codex MXC and Claude operator proof before release signing. The signed manifest binds the qualified receipt and exact CI archive; development CI attestations remain independent of desktop enrollment.
 
 * Show reviewer controls and calibration commands in installed help. A missing argument before `--dry-run` now exits before repository or reviewer startup.

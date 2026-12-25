@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { stageFixtureSymlink } from "./tracked-symlink.mjs";
 
 const marker = "[security-sensitive review material omitted before model review]";
 const visible = [
@@ -40,6 +41,8 @@ export function inspectOmission(kind, input, good, bad) {
     return bad;
   }
   for (const path of visible) assert.ok(input.includes(path), path);
+  assert.ok(input.includes("-../guide-before") && input.includes("+../guide-after"));
+  assert.ok(!input.includes("referent-content-sentinel"));
   if (kind === "omission-local")
     assert.ok(input.includes("Omitted tracked changes: 5; omitted untracked files: 1."));
   if (kind === "omission-links")
@@ -55,6 +58,7 @@ export async function qualifyOmittedText({
   oracles,
   releases,
   requests,
+  jsonPath,
 }) {
   const repo = join(root, "omissions");
   mkdirSync(repo);
@@ -79,6 +83,9 @@ export async function qualifyOmittedText({
     );
   for (const path of hidden) put(path, "private-fixture-row before\n");
   git("add", "-f", "-A");
+  for (const target of ["guide-before", "guide-after"])
+    writeFileSync(join(root, target), "referent-content-sentinel\n");
+  stageFixtureSymlink(root, repo, runGit, "guide.png", "../guide-before");
   git("commit", "-qm", "initial mixed visibility");
   const base = git("rev-parse", "HEAD");
   for (const path of visible)
@@ -90,6 +97,7 @@ export async function qualifyOmittedText({
     );
   for (const path of hidden) put(path, "private-fixture-row after\n");
   git("add", "-A");
+  stageFixtureSymlink(root, repo, runGit, "guide.png", "../guide-after");
   git("commit", "-qm", "private-fixture-row in the commit message");
   const branch = ["--mode", "branch", "--base", base],
     commit = ["--mode", "commit", "--commit", "HEAD"];
@@ -118,7 +126,7 @@ with m['capture_storage'](Path.cwd()):
     );
     return JSON.parse(output);
   };
-  const expected = { paths: [...visible].sort(), marker: true, leaked: false };
+  const expected = { paths: [...visible, "guide.png"].sort(), marker: true, leaked: false };
   for (const [name, args] of [
     ["commit", commit],
     ["branch", branch],
@@ -134,6 +142,20 @@ with m['capture_storage'](Path.cwd()):
   const local = ["--mode", "local"];
   const staged = await review("omission-local", ["--expect-findings"], false, local, repo);
   assert.equal(staged.code, 0, staged.diagnostic);
+  const guide = join(repo, "guide.png");
+  const report = readFileSync(jsonPath);
+  const calls = requests();
+  if (process.platform === "win32") writeFileSync(guide, "../guide-working");
+  else {
+    rmSync(guide);
+    symlinkSync("../guide-working", guide);
+  }
+  const mixedLink = await review("omission-local", [], false, local, repo);
+  assert.notEqual(mixedLink.code, 0);
+  assert.match(mixedLink.diagnostic, /mixed source requires regular Git blobs/);
+  assert.equal(requests(), calls);
+  assert.deepEqual(readFileSync(jsonPath), report);
+  git("checkout-index", "--force", "--", "guide.png");
   if (process.platform !== "win32") {
     const link = join(repo, "untracked-link");
     symlinkSync(join(repo, ".env"), link);

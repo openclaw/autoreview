@@ -233,6 +233,7 @@ fn changes(raw: &[u8], omitted: &mut BTreeSet<String>) -> io::Result<BTreeMap<St
                 .iter()
                 .all(|m| matches!(**m, "160000" | "100644" | "100755" | "000000"));
         let supported = regular && matches!(*kind, "A" | "M" | "D")
+            || crate::commit::symlink_diff(old, new, kind)
             || link && matches!(*kind, "A" | "M" | "D" | "T");
         let sensitive = crate::path_policy::sensitive(path, true, regular);
         if !crate::path_policy::canonical(path)
@@ -593,6 +594,7 @@ fn local_git(
         "core.eol",
         "core.ignorecase",
         "core.precomposeunicode",
+        "core.symlinks",
         "core.sparsecheckout",
         "core.sparsecheckoutcone",
         "index.sparse",
@@ -646,14 +648,15 @@ fn local_git(
         None
     };
     for entry in tracked.split(|&b| b == 0).filter(|entry| !entry.is_empty()) {
-        if [b"H 100644 ", b"H 100755 ", b"H 160000 "]
-            .iter()
-            .any(|prefix| entry.starts_with(*prefix))
+        let mut fields = entry.splitn(2, |&byte| byte == b'\t');
+        let metadata = fields.next().unwrap();
+        if metadata.ends_with(b" 0")
+            && [b"H 100644 ", b"H 100755 ", b"H 120000 ", b"H 160000 "]
+                .iter()
+                .any(|prefix| metadata.starts_with(*prefix))
         {
             continue;
         }
-        let mut fields = entry.splitn(2, |&byte| byte == b'\t');
-        let metadata = fields.next().unwrap();
         if let (Some(input), Some(path)) = (skipped.as_mut(), fields.next()) {
             if metadata.starts_with(b"S ") && metadata.ends_with(b" 0") {
                 input.write_all(path)?;
@@ -885,6 +888,13 @@ pub fn capture(
             return Err(io::Error::other(
                 "mixed gitlink transitions have no line-attributable source versions",
             ));
+        }
+        if let Some(staged) = a.filter(|_| new || b.is_some()) {
+            // Mixed findings cite regular base and index versions. A link
+            // blob is a target name, even on hosts that check it out as a file.
+            if [staged.old_mode.as_str(), staged.new_mode.as_str()].contains(&"120000") {
+                return Err(io::Error::other("mixed source requires regular Git blobs"));
+            }
         }
         if !crate::path_policy::canonical(path) {
             return Err(io::Error::other("local path outside native admission"));
