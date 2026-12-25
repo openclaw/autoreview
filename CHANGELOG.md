@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Schedule weekly Cargo, npm qualification harness, and GitHub Actions updates with seven-day cooldowns.
+
 * Invalid Claude fallback selections now stop before capture or status replacement. This includes a fallback configured in the environment for a different reviewer.
 
 * Benign calibration recognizes ordinary files in its temporary Windows checkout and rejects temporary directories inside the operator’s checkout.
