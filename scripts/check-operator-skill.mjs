@@ -161,9 +161,17 @@ async function qualify(host) {
     ANTHROPIC_API_KEY: "fixture",
     CODEX_API_KEY: "fixture",
   };
-  if (process.platform === "win32")
+  if (process.platform === "win32") {
     Object.assign(env, { SystemRoot: process.env.SystemRoot, ComSpec: process.env.ComSpec });
-  else env.SHELL = "/bin/sh";
+    if (host === "codex") {
+      // MXC reads both values from its own launcher before constructing the
+      // private child environment. The operator home and filesystem grants stay scoped.
+      for (const name of ["SystemDrive", "LOCALAPPDATA"]) {
+        assert.ok(process.env[name], "MXC needs the host's " + name);
+        env[name] = process.env[name];
+      }
+    }
+  } else env.SHELL = "/bin/sh";
   const exec = (bin, args, cwd = root) =>
     execFileSync(bin, args, { cwd, env, timeout: 30000, encoding: "utf8" });
   let selected = false,
