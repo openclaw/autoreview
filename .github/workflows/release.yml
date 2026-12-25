@@ -140,7 +140,7 @@ jobs:
             "$install_root/claude/claude.exe" "$git_bin" desktop-receipt/windows-desktop-qualification.json
           echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
       - id: receipt
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-desktop-qualification-${{ github.run_attempt }}
           path: desktop-receipt/windows-desktop-qualification.json
@@ -208,7 +208,7 @@ jobs:
       - name: Sign the verified release manifest
         run: cosign sign-blob --yes --bundle candidate/release-manifest.sigstore.json candidate/release-manifest.json
       - id: upload
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: signed-candidate-${{ github.run_attempt }}
           path: candidate/*
