@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-* Schedule weekly Cargo, npm qualification harness, and GitHub Actions updates with seven-day cooldowns.
+* Schedule weekly Cargo, npm, and GitHub Actions updates with seven-day cooldowns. The exact Codex and OpenClaw qualification pins move with their test fixtures.
 
 * Invalid Claude fallback selections now stop before capture or status replacement. This includes a fallback configured in the environment for a different reviewer.
 
