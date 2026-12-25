@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Local reviews honor Git hunk settings, driver binary classification and hunk-header patterns from repository configuration and its includes. External diff commands and text converters stay disabled.
+
 * Review checkouts containing tracked symlinks. Local, branch and commit reviews show a changed link’s target spelling. Git checkouts using `core.symlinks=false` keep the same index semantics.
 
 * Require positive Windows 11 x64 Codex MXC and Claude operator proof before release signing. The signed manifest binds the qualified receipt and exact CI archive; development CI attestations remain independent of desktop enrollment.

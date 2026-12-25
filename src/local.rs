@@ -323,6 +323,81 @@ fn path_from_git(repo: &Repository, name: &str) -> io::Result<PathBuf> {
     Ok(repo.root.join(path))
 }
 
+fn project_diff_config(repo: &Repository, private_git: &Path) -> io::Result<()> {
+    let items = repo.read(
+        &["config", "--includes", "--null", "--get-regexp", "^diff\\."],
+        1_000_000,
+    )?;
+    let items = std::str::from_utf8(&items).map_err(io::Error::other)?;
+    let mut config = BufWriter::new(
+        fs::OpenOptions::new()
+            .append(true)
+            .open(private_git.join("config"))?,
+    );
+    let quote = |s: &str| {
+        format!(
+            "\"{}\"",
+            s.replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\n', "\\n")
+                .replace('\t', "\\t")
+        )
+    };
+    for item in items.split_terminator('\0') {
+        let (key, value) = item
+            .split_once('\n')
+            .map_or((item, None), |(k, v)| (k, Some(v)));
+        let field = key
+            .strip_prefix("diff.")
+            .ok_or_else(|| io::Error::other("invalid diff key"))?;
+        let (driver, field) = field
+            .rsplit_once('.')
+            .map_or((None, field), |(d, f)| (Some(d), f));
+        match (driver, field) {
+            // Both the release and native Git invocation disable these commands.
+            // Never copy their executable names into the private configuration.
+            (None, "external") | (Some(_), "command" | "textconv") if value.is_some() => continue,
+            (
+                None,
+                "renames"
+                | "suppressblankempty"
+                | "suppress-blank-empty"
+                | "indentheuristic"
+                | "noprefix"
+                | "mnemonicprefix"
+                | "relative"
+                | "context"
+                | "interhunkcontext"
+                | "algorithm"
+                | "renamelimit"
+                | "submodule"
+                | "ignoresubmodules",
+            )
+            | (Some(_), "binary" | "cachetextconv" | "funcname" | "xfuncname") => {}
+            _ => {
+                return Err(io::Error::other(
+                    "configured Git diff setting outside native local admission",
+                ));
+            }
+        }
+        // Keep source order and bare booleans. Only literal data enters these
+        // sections. Git itself validates the values when reading the private diff.
+        if let Some(driver) = driver {
+            if driver.chars().any(char::is_control) {
+                return Err(io::Error::other("invalid Git diff driver name"));
+            }
+            writeln!(config, "[diff {}]", quote(driver))?;
+        } else {
+            writeln!(config, "[diff]")?;
+        }
+        match value {
+            Some(v) => writeln!(config, "\t{field} = {}", quote(v))?,
+            None => writeln!(config, "\t{field}")?,
+        }
+    }
+    config.flush()
+}
+
 fn project_filter_requirements(repo: &Repository, private_git: &str) -> io::Result<()> {
     let raw = repo.read(
         &[
@@ -566,15 +641,15 @@ fn local_git(
         1_000_000,
     )?;
     let keys = std::str::from_utf8(&keys).map_err(io::Error::other)?;
-    if keys
-        .split('\0')
-        .any(|k| (for_capture && k.starts_with("diff.")) || k == "core.attributesfile")
-    {
+    if keys.split('\0').any(|k| k == "core.attributesfile") {
         return Err(io::Error::other(
-            "configured Git diff or external attributes outside native local admission",
+            "configured external attributes outside native local admission",
         ));
     }
     let (git, owned) = prepare_index(repo, base, true)?;
+    if for_capture && keys.split('\0').any(|k| k.starts_with("diff.")) {
+        project_diff_config(repo, git.path())?;
+    }
     if keys.split('\0').any(|k| k.starts_with("filter.")) {
         project_filter_requirements(repo, &owned)?;
     }
@@ -1101,6 +1176,33 @@ mod tests {
     }
 
     #[test]
+    fn private_diff_settings_round_trip_through_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q", "--template="]);
+        let key = r#"diff.Guide."v2"\notes.xfuncname"#;
+        let values = ["!^old\n^[a-z]+", "  ^(guide|note)\t# \\"];
+        for value in values {
+            git(root, &["config", "--add", key, value]);
+        }
+        git(
+            root,
+            &["config", "diff.Guide.textconv", "unused-fixture-command"],
+        );
+        let repo = Repository::open(root).unwrap();
+        let (private, flag) = prepare_index(&repo, &repo.head_state().unwrap(), true).unwrap();
+        project_diff_config(&repo, private.path()).unwrap();
+        assert_eq!(
+            repo.read(&[&flag, "config", "--null", "--get-all", key], 2048)
+                .unwrap(),
+            repo.read(&["config", "--null", "--get-all", key], 2048)
+                .unwrap()
+        );
+        let config = fs::read_to_string(private.path().join("config")).unwrap();
+        assert!(!config.contains("unused-fixture-command"));
+    }
+
+    #[test]
     fn captures_staged_unstaged_untracked_and_empty_explicit_scope() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -1138,6 +1240,11 @@ mod tests {
         assert_eq!(readded.working.body.as_deref(), Some("// working β\n"));
 
         git(root, &["config", "diff.custom.textconv", "fixture"]);
+        assert_eq!(
+            capture(&repo, head.clone(), false, 512000).unwrap().paths,
+            result.paths
+        );
+        git(root, &["config", "diff.orderFile", "order"]);
         assert!(capture(&repo, head, false, 512000).is_err());
     }
 }

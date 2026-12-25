@@ -182,6 +182,7 @@ const server=createServer(async(req,res)=>{
       report = {...bad, findings:[{...finding,code_location:{file_path:"large.js",line:253}}]};
     }
     if (kind==="filter-unused") {
+      assert.ok(input.includes("@@ -3 +3 @@"), "local capture lost configured zero-context hunks");
       assert.ok(input.includes("selected-by-home-config"));
       assert.ok(!input.includes("excluded-by-home-config"));
     }

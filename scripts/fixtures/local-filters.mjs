@@ -29,7 +29,9 @@ m=runpy.run_path(sys.argv[1])
 with m["capture_storage"](Path.cwd()):
     try:
         bundle=m["build_bundle"](Path.cwd(),"local",None,"HEAD")
-        print(json.dumps({"selected": "return total > 100;" in m["materialize"](bundle.text), "paths": sorted(bundle.paths)}))
+        text=m["materialize"](bundle.text)
+        print(json.dumps({"selected": "return total > 100;" in text, "paths": sorted(bundle.paths),
+            "zero_context": "@@ -3 +3 @@" in text}))
     except SystemExit:
         print(json.dumps({"selected":False}))`;
   const reference = () =>
@@ -44,12 +46,16 @@ with m["capture_storage"](Path.cwd()):
     "export function discounted(total) {\n  // Include exactly 100.\n  return total >= 100;\n}\n";
   git("init", "--template=", "-b", "main");
   writeFileSync(join(repo, "discount.js"), source);
-  writeFileSync(join(repo, ".gitattributes"), "*.dat filter=fixture=delta\n");
+  writeFileSync(join(repo, ".gitattributes"), "*.dat filter=fixture=delta\n*.js diff=Selected\n");
   git("add", "--", "discount.js", ".gitattributes");
   git("commit", "-qm", "establish unfiltered text");
   writeFileSync(join(repo, "discount.js"), source.replace(">= 100", "> 100"));
   const driver = "filter.fixture=delta";
   git("config", "--file", settings, driver + ".clean", "autoreview-fixture-conversion-unavailable");
+  git("config", "--file", settings, "diff.context", "0");
+  git("config", "--file", settings, "diff.renames", "copies");
+  git("config", "--file", settings, "diff.Selected.command", "autoreview-fixture-diff-unavailable");
+  git("config", "--file", settings, "diff.Selected.textconv", "autoreview-fixture-textconv-unavailable");
   git("config", "--local", "include.path", "~/filter-settings");
   writeFileSync(join(repo, "excluded.js"), "excluded-by-home-config\n");
   writeFileSync(join(repo, "selected.txt"), "selected-by-home-config\n");
@@ -57,7 +63,7 @@ with m["capture_storage"](Path.cwd()):
   writeFileSync(callerIgnores, "selected.txt\n");
   git("config", "--file", overrides.GIT_CONFIG_GLOBAL, "core.excludesFile", callerIgnores.replaceAll("\\", "/"));
   writeFileSync(join(callerGit, "attributes"), "*.js filter=fixture=delta\n");
-  assert.deepEqual(reference(), { selected: true, paths: ["discount.js", "selected.txt"] });
+  assert.deepEqual(reference(), { selected: true, paths: ["discount.js", "selected.txt"], zero_context: true });
   let calls = requests();
   const live = await review(
     "filter-unused",
@@ -83,6 +89,12 @@ with m["capture_storage"](Path.cwd()):
     assert.equal(requests(), calls);
     assert.deepEqual(readFileSync(jsonPath), prior);
   };
+  git("config", "--file", settings, "diff.Selected.binary", "true");
+  await check(false);
+  git("config", "--file", settings, "--unset", "diff.Selected.binary");
+  git("config", "--file", settings, "diff.selected.binary", "true");
+  await check(true);
+  git("config", "--file", settings, "--unset", "diff.selected.binary");
   const defaultAttributes = join(homeGit, "attributes");
   writeFileSync(defaultAttributes, "*.js filter=fixture=delta\n", { flag: "wx" });
   try { await check(false); } finally { unlinkSync(defaultAttributes); }
