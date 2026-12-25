@@ -11,6 +11,8 @@ autoreview skill export --dir "$HOME/.agents/skills/autoreview-native"
 autoreview skill verify --dir "$HOME/.agents/skills/autoreview-native"
 ```
 
+On Windows, a standalone Codex profile can select the exported skill under its own `$env:CODEX_HOME\skills\autoreview`. Codex 0.179.0 also looks in the actual Windows user profile for `.agents\skills`. Changing `HOME` or `USERPROFILE` does not redirect that known folder. [Codex skill discovery](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/ext/skills/src/host_roots.rs#L150-L166)
+
 An export copies the executable, instructions, PowerShell entry point and build receipt together. Pass `--symlink` to register a directory link to a verified build under the sibling `.autoreview-versions` store. Keep that version while any selection points to it. Reinstalling Cargo or Brew leaves this skill bound to its original build. Verify using an independently selected binary from the same build. For an upgrade, export to a new versioned directory, verify it, then select it in the agent's skill configuration. Keep the prior directory selected until the new one verifies. Roll back by selecting the previous directory.
 
 For the OpenClaw plugin, install the guest build under the managed skill name `autoreview`. On a host with a different architecture, unpack the archive built for the guest and install its complete `skills/autoreview` directory in a protected skill root. The agent uses the Gateway-bound `autoreview` tool. The sandbox needs Git and the native executable for its own platform. [OpenClaw plugin setup](https://docs.openclaw.ai/tools/autoreview)

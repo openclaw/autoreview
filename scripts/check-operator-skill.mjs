@@ -14,7 +14,7 @@ import {
 } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { delimiter, dirname, join } from "node:path";
+import { delimiter, dirname, join, relative } from "node:path";
 import { promisify } from "node:util";
 import { zstdDecompressSync } from "node:zlib";
 
@@ -129,7 +129,10 @@ async function qualify(host) {
     temp = join(root, "tmp"),
     repo = join(root, "repo");
   const config = join(home, host === "codex" ? ".codex" : ".claude");
-  const install = join(home, host === "codex" ? ".agents" : ".claude", "skills", "autoreview");
+  // On Windows Codex gets the user skills root from the OS known folder.
+  // Its config-layer skills root keeps this isolated installation in CODEX_HOME.
+  const skillHome = host === "codex" && process.platform !== "win32" ? join(home, ".agents") : config;
+  const install = join(skillHome, "skills", "autoreview");
   const json = join(root, "report.json"),
     status = join(root, "status.json");
   const env = {
@@ -500,8 +503,7 @@ async function qualify(host) {
       host,
       version,
       ...(process.platform === "win32" && host === "codex" ? { windows_sandbox: "mxc" } : {}),
-      selected_directory:
-        host === "codex" ? ".agents/skills/autoreview" : ".claude/skills/autoreview",
+      selected_directory: relative(home, install).split("\\").join("/"),
       selected_body_sha256: digest(Buffer.from(body)),
       executed_sha256: nativeDigest,
       tool_result: true,
