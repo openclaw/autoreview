@@ -155,7 +155,10 @@ jobs:
         run: |
           install_root=$(mktemp -d)
           system_install=""
+          capture_pid=""
           cleanup() {
+            # An earlier foreground failure can still have a capture using the archive.
+            if [[ -n "$capture_pid" ]]; then wait "$capture_pid" || true; fi
             rm -r -- "$install_root"
             if [[ -n "$system_install" ]]; then sudo rm -r -- "$system_install"; fi
           }
@@ -180,13 +183,19 @@ jobs:
           source scripts/prepare-ci-codex.sh
           node scripts/check-engine.mjs "$helper" "$native" codex --bin "$codex_bin" --fixture-provider
           node scripts/qualify-packages.mjs "$native" target/distribution "$codex_bin" "$(command -v git)"
-          if [[ "$RUNNER_OS" == macOS ]]; then
-            bash scripts/check-brew.sh target/distribution "$codex_bin" "$(command -v git)"
-          fi
           archives=(target/distribution/autoreview-*.tar.gz)
           [[ ${#archives[@]} == 1 && -f "${archives[0]}" ]]
           mkdir "$install_root/autoreview"
           tar -xzf "${archives[0]}" -C "$install_root/autoreview"
+          review_args=("$install_root/autoreview/${native##*/}" "$codex_bin" "$(command -v git)" "$helper" target/qualification-current/skills/autoreview/scripts/autoreview)
+          if [[ "$RUNNER_OS" != Windows ]]; then
+            # Capture owns its fixture repos and provider. Start as soon as the qualified archive is available.
+            node scripts/check-native-review.mjs --capture-suite "${review_args[@]}" &
+            capture_pid=$!
+          fi
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            bash scripts/check-brew.sh target/distribution "$codex_bin" "$(command -v git)"
+          fi
           claude=target/qualification-installed/claude
           if [[ "$RUNNER_OS" == Windows ]]; then
             # Stage the qualified reviewer beside Codex, outside the actor's writable
@@ -229,14 +238,10 @@ jobs:
           node scripts/check-codex-provider.mjs "$install_root/autoreview/${native##*/}" "$codex_bin" "$(command -v git)"
           node scripts/check-codex-provider.mjs "$install_root/autoreview/${native##*/}" "$codex_bin" "$git_bin" --hostname-only
           node scripts/check-codex-provider.mjs "$install_root/autoreview/${native##*/}" "$codex_bin" "$git_bin" --auth-fallback
-          review_args=("$install_root/autoreview/${native##*/}" "$codex_bin" "$(command -v git)" "$helper" target/qualification-current/skills/autoreview/scripts/autoreview)
-          if [[ "$RUNNER_OS" == macOS || "$RUNNER_OS" == Linux ]]; then
-            # Each process owns its fixture repositories, output and loopback server.
-            # Run both suites on the same runner and keep the archive until both exit.
-            node scripts/check-native-review.mjs --capture-suite "${review_args[@]}" &
-            capture_pid=$!
+          if [[ -n "$capture_pid" ]]; then
             node scripts/check-native-review.mjs --core-suite "${review_args[@]}" || operator_exit=$?
             wait "$capture_pid" || operator_exit=$?
+            capture_pid=""
           else
             node scripts/check-native-review.mjs "${review_args[@]}"
           fi
