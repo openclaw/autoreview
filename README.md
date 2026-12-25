@@ -76,7 +76,9 @@ From the reviewed repository, run `autoreview replay cases.json`. Use full commi
 
 Each case runs both prompts through Codex on the same commit at P0–P3 with one pass per prompt. Both reviews use the configured model with fallback and web search disabled. After both complete, the command prints a JSON comparison containing the finding counts and matched and unmatched substrings. Scoring ignores case and keeps expected text out of the reviewer prompts. An incomplete review stops the run before it scores the pair.
 
-For an exported skill, use `scripts/test-review-harness --replay cases.json` on POSIX or `scripts/test-review-harness.ps1 -Replay cases.json` in PowerShell. Replace the v0.12.0 Python replay command with either launcher or the native command above. The released synthetic calibration fixtures remain in the v0.12.0 skill.
+For an exported skill, use `scripts/test-review-harness --replay cases.json` on POSIX or `scripts/test-review-harness.ps1 -Replay cases.json` in PowerShell. Replace the v0.12.0 Python replay command with either launcher or the native command above. The default three-defect calibration remains in the v0.12.0 skill.
+
+To check false positives against the released, safe `app.js` change, run `autoreview harness --fixture benign`. It runs Codex and Claude in order against a temporary repository. Select individual reviewers with repeatable `--engine` options. The exported launchers accept `--fixture benign` or PowerShell `-Fixture benign`. Each reviewer must complete cleanly. Auto Review removes the fixture when the run ends.
 
 ## Run Pi or Claude Code
 

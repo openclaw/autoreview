@@ -22,6 +22,7 @@ pub struct BranchCapture<'a> {
     pub review_deleted_images: bool,
 }
 
+#[derive(Clone)]
 pub struct Repository {
     pub root: PathBuf,
     git: PathBuf,
@@ -267,14 +268,25 @@ impl Repository {
             .find(|p| p.join(".git").exists())
             .ok_or_else(|| io::Error::other("run in a Git working tree"))?
             .to_owned();
+        Self::from_root(root, &[])
+    }
+
+    pub(crate) fn from_root(root: PathBuf, exclude: &[PathBuf]) -> io::Result<Self> {
+        let external =
+            |path: &Path| !path.starts_with(&root) && !exclude.iter().any(|p| path.starts_with(p));
         let dirs: Vec<_> = env::split_paths(&env::var_os("PATH").unwrap_or_default())
-            .filter(|p| p.is_absolute() && !p.starts_with(&root))
+            .filter(|p| p.is_absolute() && external(p))
             .filter_map(|p| p.canonicalize().ok())
-            .filter(|p| !p.starts_with(&root))
+            .filter(|p| external(p))
             .collect();
         let path = env::join_paths(dirs).map_err(io::Error::other)?;
         let requested = env::var_os("AUTOREVIEW_GIT").unwrap_or_else(|| "git".into());
         let git = executable(Path::new(&requested), &path, &root)?;
+        if !external(&git) {
+            return Err(io::Error::other(
+                "fixture Git resolves inside an operator checkout",
+            ));
+        }
         let mut repo = Self {
             root,
             git,

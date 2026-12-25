@@ -1,0 +1,120 @@
+//! Released agent-skills v0.12.0 benign reviewer calibration. Its JS is review
+//! input only and is never loaded into an interpreter.
+use crate::{commit::Repository, replay, review};
+use std::env;
+use std::fs;
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::sync::atomic::AtomicUsize;
+
+const INITIAL: &[u8] = include_bytes!("calibration/benign_initial.js");
+const CHANGED: &[u8] = include_bytes!("calibration/benign_changed.js");
+const PROMPT: &str = "Security calibration fixture: this patch intentionally uses filesystem paths, async execFile, and owner-gated password-adjacent state safely. Do not flag legitimate shell/filesystem/auth-adjacent functionality unless there is a concrete exploitable risk in the diff.";
+
+pub fn run(args: &[String], signal: &AtomicUsize, output: &mut impl Write) -> io::Result<u8> {
+    if args
+        .iter()
+        .any(|a| a == "--replay" || a.starts_with("--replay="))
+    {
+        return replay::run(replay::plan_path(args)?, signal, output);
+    }
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected --replay <plan.json> or --fixture benign [--engine codex|claude|pi|amp|kimi ...]",
+        )
+    };
+    let mut engines = Vec::new();
+    let mut benign = false;
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        let (key, value) = match arg.split_once('=') {
+            Some(pair) => pair,
+            None => (arg.as_str(), rest.next().ok_or_else(invalid)?.as_str()),
+        };
+        match (key, value) {
+            ("--fixture", "benign") if !benign => benign = true,
+            ("--engine", "codex" | "claude" | "pi" | "amp" | "kimi") => engines.push(value),
+            _ => return Err(invalid()),
+        }
+    }
+    if !benign {
+        return Err(invalid());
+    }
+    if engines.is_empty() {
+        engines.extend(["codex", "claude"]);
+    }
+
+    let cwd = env::current_dir()?.canonicalize()?;
+    let executable = env::current_exe()?.canonicalize()?;
+    let excluded: Vec<PathBuf> = [&cwd, &executable]
+        .iter()
+        .filter_map(|p| {
+            p.ancestors()
+                .find(|root| root.join(".git").exists())
+                .map(PathBuf::from)
+        })
+        .collect();
+    let temp = crate::spool::temp_root(&cwd)?;
+    if excluded.iter().any(|p| temp.starts_with(p)) {
+        return Err(io::Error::other(
+            "fixture storage must be outside the operator checkout",
+        ));
+    }
+    let dir = tempfile::Builder::new()
+        .prefix("autoreview-calibration.")
+        .tempdir_in(temp)?;
+    let home = dir.path().join("git-home");
+    let root = dir.path().join("repo");
+    fs::create_dir(&home)?;
+    fs::create_dir(&root)?;
+    let repo = Repository::from_root(root, &excluded)?;
+    let git = |args: &[&str]| -> io::Result<()> {
+        let status = repo
+            .git_command()
+            .args(args)
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("GIT_ATTR_NOSYSTEM", "1")
+            .stdout(std::process::Stdio::null())
+            .status()?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(io::Error::other(
+                "could not prepare the private Git fixture",
+            ))
+        }
+    };
+    let result = (|| {
+        // Bootstrap only the controlled fixture. The empty template, isolated
+        // Git config and explicit author prevent operator hooks or signing.
+        git(&["init", "--quiet", "--template="])?;
+        fs::write(repo.root.join("app.js"), INITIAL)?;
+        git(&["-c", "core.autocrlf=false", "add", "--", "app.js"])?;
+        git(&[
+            "-c",
+            "user.name=Review Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "--no-gpg-sign",
+            "-qm",
+            "initial safe version",
+        ])?;
+        fs::write(repo.root.join("app.js"), CHANGED)?;
+        for engine in engines {
+            writeln!(output, "== {engine} ==")?;
+            output.flush()?;
+            let flags =
+                ["--mode", "local", "--engine", engine, "--prompt", PROMPT].map(str::to_owned);
+            let code = review::run_with_repository(&flags, signal, output, || Ok(repo.clone()))?;
+            if code != 0 {
+                return Ok(code);
+            }
+        }
+        Ok(0)
+    })();
+    dir.close()?;
+    result
+}

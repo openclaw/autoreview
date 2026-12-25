@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { promisify } from "node:util";
 
@@ -59,5 +59,17 @@ export async function qualifyReplay({root, repo, native, env, shim, behavior, co
   writeFileSync(behavior,"replay-incomplete");
   await assert.rejects(invoke(), error => error.code === 2 && !comparison(error.stdout));
   assert.equal(observations.length,3);
-  console.log(JSON.stringify({instruction_replay:true,prompt_bytes:Buffer.byteLength(revised),requests:3}));
+  writeFileSync(behavior, "calibration-benign");
+  const empty = join(root,"calibration-caller"), temp = join(root,"calibration-state");
+  mkdirSync(empty); mkdirSync(temp);
+  const fixtureArgs = windows
+    ? ["-NoProfile","-File",launcher+".ps1","-Fixture","benign","-Engine","codex"]
+    : ["--engine","codex","--fixture=benign"];
+  const calibrated = await run(command, fixtureArgs, {cwd:empty,
+    env:{...env, CODEX_BIN:shim, AUTOREVIEW_CODEX_MODEL:"gpt-6.1-sol", AUTOREVIEW_ENGINE_TIMEOUT_SECONDS:"45",
+      TMPDIR:temp, TEMP:temp, TMP:temp}, timeout:90000});
+  assert.match(calibrated.stdout,/== codex ==/);
+  assert.deepEqual(readdirSync(empty), []);
+  assert.ok(!readdirSync(temp).some(name=>name.startsWith("autoreview-calibration.")));
+  console.log(JSON.stringify({instruction_replay:true,prompt_bytes:Buffer.byteLength(revised),replay_requests:3,benign_calibration:true}));
 }

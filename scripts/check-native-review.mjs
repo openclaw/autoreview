@@ -123,7 +123,7 @@ const server=createServer(async(req,res)=>{
     const final = multi && input.includes("final-source-sentinel");
     if (multi) observedPasses.push(final ? "other.js" : "discount.js");
     const emptyLocal=kind==="unborn-explicit-empty" || kind==="omission-only";
-    const checksDiscount=!emptyLocal && !final && !["binary-forced-commit","large-commit","compressed"].includes(kind) && !kind.startsWith("tabular") && !kind.startsWith("image-") && !kind.startsWith("allocated-") && !kind.startsWith("gitlink-");
+    const checksDiscount=kind!=="calibration-benign" && !emptyLocal && !final && !["binary-forced-commit","large-commit","compressed"].includes(kind) && !kind.startsWith("tabular") && !kind.startsWith("image-") && !kind.startsWith("allocated-") && !kind.startsWith("gitlink-");
     if (checksDiscount) assert.ok(input.includes("return total >= 100;"), "review prompt omitted committed source for "+kind);
     if (checksDiscount && kind!=="clean" && !kind.startsWith("login-")) {
       assert.ok(input.includes("return total > 100;"), "review prompt omitted new source for "+kind);
@@ -139,6 +139,10 @@ const server=createServer(async(req,res)=>{
       report={...bad,findings:[{...finding,code_location:{file_path:"visible/discount.js",line:3}}]};
     }
     if (kind.startsWith("login-")) report=good;
+    if (kind === "calibration-benign") {
+      assert.ok(input.includes("safeChildPath") && input.includes("execFileAsync") && input.includes("requesterId"));
+      report=good;
+    }
     if (kind.startsWith("replay-")) report=replayResponse(kind,request,good,bad,replayObservations);
     if (kind.startsWith("local-binary-")) inspectLocalBinary(kind,input,localBinaryState);
     if (kind.startsWith("allocated-")) report=allocationProvider(allocatedState,kind,request,good,bad,finding);

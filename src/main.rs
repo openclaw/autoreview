@@ -1,4 +1,5 @@
 mod allocation;
+mod calibration;
 mod capture;
 mod codex;
 mod codex_hostname;
@@ -163,6 +164,9 @@ fn main() -> ExitCode {
             reviewer::signals()
                 .and_then(|signal| replay::run(path, &signal, &mut io::stdout().lock()))
         })
+    } else if args.first().is_some_and(|arg| arg == "harness") {
+        reviewer::signals()
+            .and_then(|signal| calibration::run(&args[1..], &signal, &mut io::stdout().lock()))
     } else if args.first().is_some_and(|arg| arg == "guest") {
         #[cfg(unix)]
         {

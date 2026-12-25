@@ -3,4 +3,4 @@ case "$0" in
   */*) directory=${0%/*} ;;
   *) directory=. ;;
 esac
-exec "$directory/autoreview" replay "$@"
+exec "$directory/autoreview" harness "$@"

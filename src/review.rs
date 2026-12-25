@@ -551,9 +551,20 @@ impl<'a> Backend<'a> {
     }
 }
 pub fn run(args: &[String], signal: &AtomicUsize, output: &mut dyn io::Write) -> io::Result<u8> {
+    run_with_repository(args, signal, output, || {
+        Repository::open(&env::current_dir()?)
+    })
+}
+
+pub(crate) fn run_with_repository(
+    args: &[String],
+    signal: &AtomicUsize,
+    output: &mut dyn io::Write,
+    open: impl FnOnce() -> io::Result<Repository>,
+) -> io::Result<u8> {
     let mut opt = Options::parse(args)?;
     let engine = opt.settings.engine;
-    let repo = Repository::open(&env::current_dir()?)?;
+    let repo = open()?;
     if let Some(stage) = &opt.settings.stage_dir {
         crate::destination::check_stage(
             &repo,
