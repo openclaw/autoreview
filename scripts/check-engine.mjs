@@ -2,6 +2,7 @@ import { referenceRelease } from "./reference-release.mjs";
 // Qualify the tagged helper's decoder bridge and the native review command
 // independently against each installed reviewer and its loopback provider.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -43,8 +44,9 @@ const checkPiCredentials = engine === "pi" && fixture && values.stream;
 if (checkPiCredentials) report.findings[0].body += " Provider values [REDACTED] and [REDACTED].";
 let expectedReportText = JSON.stringify(report);
 let reportText = expectedReportText;
-let stagedSourceId, unredactedPiBody;
+let stagedSourceId, workingSourceId, unredactedPiBody;
 const changedLine = "return total > 100;";
+const workingLine = "return 100 <= total;";
 const root = mkdtempSync(join(tmpdir(), "autoreview-engine-"));
 const repo = join(root, "repo");
 const env = fixture ? Object.fromEntries(Object.entries(process.env).filter(([k]) =>
@@ -131,7 +133,9 @@ async function configureFixture() {
         // The tagged and native prompts use JSON and text forms of the same frozen record.
         const recordId = prompt.match(/record_id=([a-f0-9]{64})|"record_id":\s*"([a-f0-9]{64})"/);
         assert.ok(recordId && prompt.includes(stagedSourceId), "provider lost the staged source identity");
-        assert.ok(prompt.includes(changedLine) && prompt.includes("return total >= 100;"));
+        assert.ok(prompt.includes(workingSourceId), "provider lost the working source identity");
+        assert.ok(prompt.includes(changedLine) && prompt.includes(workingLine),
+          "provider must receive both the staged defect and the working-only fix");
         assert.ok(!JSON.stringify(body).includes("personal-review-guide-sentinel"));
         const attribution = {target:"index", record_id:recordId[1] ?? recordId[2], source_id:stagedSourceId,
           side:"present", column:3, excerpt:changedLine};
@@ -406,13 +410,16 @@ try {
   writeFileSync(filename,source);
   git("add","--","discount.js"); git("commit","-qm","inclusive discount threshold");
   writeFileSync(filename,source.replace("return total >= 100;",changedLine));
+  const workingSource = source.replace("return total >= 100;",workingLine);
   let frozenIndex;
   if (stagedFixture) {
     git("add","--","discount.js");
     const [mode,oid] = git("ls-files","--stage","--","discount.js").toString().split(" ");
     stagedSourceId = `git:${oid}:${mode}`;
+    workingSourceId = `sha256:${createHash("sha256").update(workingSource).digest("hex")}:${mode}`;
     frozenIndex = readFileSync(join(repo,".git","index"));
-    writeFileSync(filename,source);
+    // Keep the working fix distinct from the base line already present in the staged diff.
+    writeFileSync(filename,workingSource);
     writeFileSync(join(root,"AGENTS.md"),"personal-review-guide-sentinel\n");
   } else git("commit","-qam","change discount calculation");
   const extra = fixture ? await configureFixture() : values.model ? ["--model",values.model] : [];
@@ -536,7 +543,7 @@ try {
       if (stagedFixture) {
         assert.equal(actual.findings[0].source_attribution.source_id,stagedSourceId);
         assert.equal(actual.findings[0].source_attribution.target,"index");
-        assert.equal(readFileSync(filename,"utf8"),source);
+        assert.equal(readFileSync(filename,"utf8"),workingSource);
         assert.deepEqual(readFileSync(join(repo,".git","index")),frozenIndex);
       }
       if (explicitTrust && engine === "pi") {
