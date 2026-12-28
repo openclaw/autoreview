@@ -1,38 +1,55 @@
-name: Windows local capture proof
+name: Installed Windows gitlink proof
 on: workflow_dispatch
 permissions:
   contents: read
-
 jobs:
-  windows:
-    name: Windows local capture (${{ matrix.os }})
+  gitlink:
+    name: Archive gitlink (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 35
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         os: [windows-2022, windows-11-arm]
     env:
-      AUTOREVIEW_BUILD_REVISION: a49dac6405d447025b2b1f2137da059a89089160
+      AUTOREVIEW_BUILD_REVISION: b8a39c0b8c2fcb9bddb9d2fd23e20d92c01601e8
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: a49dac6405d447025b2b1f2137da059a89089160
+          ref: b8a39c0b8c2fcb9bddb9d2fd23e20d92c01601e8
           persist-credentials: false
-      - name: Check candidate and share Cargo intermediates
+      - name: Build only the selected native executable
         shell: bash
         run: |
           test "$(git rev-parse HEAD)" = "$AUTOREVIEW_BUILD_REVISION"
           git --version
-          node -e "require('node:fs').appendFileSync(process.env.GITHUB_ENV, 'CARGO_BUILD_BUILD_DIR=' + require('node:path').join(process.env.RUNNER_TEMP, 'autoreview-cargo-intermediates') + require('node:os').EOL)"
-      - name: Test mixed-budget admission and submodule selection
-        run: 'cargo +stable test --locked --bin autoreview local::tests::'
-      - name: Build candidate and package its locked source
-        id: build
+          cargo +stable build --locked --release --bin autoreview
+      - name: Assemble and install the Windows release archive
+        shell: pwsh
         run: |
-          cargo +stable build --locked --release
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo +stable package --locked --no-verify
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $out = Join-Path $env:RUNNER_TEMP 'gitlink-windows-archive'
+          $dist = Join-Path $out 'dist'
+          $install = Join-Path $out 'installed'
+          New-Item -ItemType Directory -Path $dist,$install -Force | Out-Null
+          Copy-Item LICENSE,README.md,SPEC.md,target/release/autoreview.exe -Destination $dist
+          $native = Join-Path $dist 'autoreview.exe'
+          $skillDir = Join-Path $dist 'skills/autoreview'
+          & $native skill export --dir $skillDir
+          $info = (& $native --build-info | ConvertFrom-Json)
+          if ($info.source_revision -ne $env:AUTOREVIEW_BUILD_REVISION) { throw 'source revision mismatch' }
+          $archive = Join-Path $out 'autoreview-windows.tar.gz'
+          $tar = Join-Path $env:SystemRoot 'System32/tar.exe'
+          & $tar -czf $archive -C $dist autoreview.exe LICENSE README.md SPEC.md skills
+          & $tar -xzf $archive -C $install
+          $installed = Join-Path $install 'autoreview.exe'
+          $digest = (Get-FileHash -Algorithm SHA256 $installed).Hash.ToLowerInvariant()
+          if ($digest -ne $info.executable_sha256) { throw 'installed executable mismatch' }
+          $receipt = (& $installed skill verify --dir (Join-Path $install 'skills/autoreview') | ConvertFrom-Json)
+          if ($receipt.build.executable_sha256 -ne $digest) { throw 'installed skill mismatch' }
+          @{ source_revision=$info.source_revision; target=$info.target; archive_sha256=(Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant(); executable_sha256=$digest } | ConvertTo-Json -Compress
+          "INSTALLED_AUTOREVIEW=$installed" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - name: Check out the v0.12.0 release oracle
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -41,38 +58,16 @@ jobs:
           path: target/qualification-current
           sparse-checkout: skills/autoreview/scripts
           persist-credentials: false
-      - name: Exercise installed Pi and Claude Code on staged evidence
-        if: "!cancelled() && steps.build.outcome == 'success'"
+      - name: Install only the locked Codex platform package
         shell: bash
         run: |
-          helper=target/qualification-current/skills/autoreview/scripts/autoreview
-          node scripts/check-engine-package.mjs pi "$helper" target/release/autoreview.exe
-          mkdir -p target/qualification-installed
-          node scripts/check-engine-package.mjs claude "$helper" target/release/autoreview.exe target/qualification-installed/claude.exe
-      - name: Select the package runtime
-        if: "!cancelled() && steps.build.outcome == 'success'"
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: 26.15.1
-          cache: npm
-          cache-dependency-path: scripts/qualification-packages/package-lock.json
-      - name: Install the locked Codex executable
-        id: vendor
-        if: "!cancelled() && steps.build.outcome == 'success'"
+          slot=$(node -p 'require("./scripts/qualification-packages/package-lock.json").packages["node_modules/@openai/codex-win32-"+process.arch].version')
+          mkdir -p target/gitlink-vendor
+          (cd target/gitlink-vendor && npm init --yes >/dev/null && npm install --ignore-scripts --no-audit --no-fund --save-exact "@openai/codex@$slot")
+          node -e 'const assert=require("node:assert/strict");const orig=require("./scripts/qualification-packages/package-lock.json").packages["node_modules/@openai/codex-win32-"+process.arch];const actual=require("./target/gitlink-vendor/package-lock.json").packages["node_modules/@openai/codex"];for(const key of ["version","resolved","integrity"])assert.equal(actual[key],orig[key]);console.log(JSON.stringify({codex:actual.version,integrity:actual.integrity}));'
+      - name: Compare archive-installed native and tagged Git decisions
         shell: bash
         run: |
-          install_root=$(mktemp -d)
-          cp scripts/qualification-packages/package{,-lock}.json "$install_root/"
-          (cd "$install_root" && npm ci --no-audit --no-fund --ignore-scripts)
-          bins=("$install_root"/node_modules/@openai/codex-*/vendor/*/bin/codex.exe)
-          [[ ${#bins[@]} == 1 && -x "${bins[0]}" ]]
-          echo "CODEX_EXECUTABLE=$(cygpath -aw "${bins[0]}")" >> "$GITHUB_ENV"
-      - name: Interrupt paused real staged and working Git
-        if: "!cancelled() && steps.vendor.outcome == 'success'"
-        shell: bash
-        run: |
-          node scripts/check-native-review.mjs --local-interrupt-smoke target/release/autoreview.exe "$CODEX_EXECUTABLE" "$(command -v git)" target/qualification-current/skills/autoreview/scripts/autoreview
-      - name: Verify installed native archive, npm and locked Cargo entry points
-        if: "!cancelled() && steps.vendor.outcome == 'success'"
-        shell: bash
-        run: node scripts/qualify-packages.mjs target/release/autoreview.exe target/distribution "$CODEX_EXECUTABLE" "$(command -v git)"
+          vendor=(target/gitlink-vendor/node_modules/@openai/codex/vendor/*/bin/codex.exe)
+          [[ ${#vendor[@]} == 1 && -x "${vendor[0]}" ]]
+          node scripts/check-native-review.mjs --gitlink-smoke "$INSTALLED_AUTOREVIEW" "${vendor[0]}" "$(command -v git)" target/qualification-current/skills/autoreview/scripts/autoreview
