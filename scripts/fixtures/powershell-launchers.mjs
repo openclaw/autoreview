@@ -6,7 +6,8 @@ import { promisify } from "node:util";
 
 const execute = promisify(execFile);
 const run = (command, args, options, input) => {
-  const result = execute(command, args, options);
+  // The CI launcher is noninteractive, so hide the subprocess console.
+  const result = execute(command, args, { ...options, windowsHide: true });
   result.child.stdin?.end(input);
   return result;
 };
