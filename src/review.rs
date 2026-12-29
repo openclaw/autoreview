@@ -6,6 +6,7 @@ use crate::{
     reviewer, verdict,
 };
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
@@ -531,10 +532,14 @@ impl Status<'_> {
         exit: u8,
         failure: Option<&reviewer::Failure>,
         usage: Option<&Value>,
+        incomplete_reasons: Option<&BTreeSet<verdict::IncompleteReason>>,
     ) -> io::Result<()> {
         let mut envelope = json!({"schema_version":1,"engine":self.engine.name(),"status":label,"exit_code":exit,
         "report_produced":failure.is_none(),"reason":failure.map(|f|f.reason),"reviewer_exit_code":failure.and_then(|f|f.code),
         "timed_out":failure.is_some_and(|f|f.timed_out)});
+        if let Some(reasons) = incomplete_reasons.filter(|reasons| !reasons.is_empty()) {
+            envelope["incomplete_reasons"] = json!(reasons);
+        }
         if let Some(f) = failure.filter(|f| f.signal > 0) {
             envelope["signal_number"] = json!(f.signal);
         }
@@ -565,7 +570,7 @@ impl Status<'_> {
         };
         let reason = f.reason;
         let code = f.code;
-        self.write(label, exit, Some(&f), usage)?;
+        self.write(label, exit, Some(&f), usage, None)?;
         eprintln!("autoreview {label}: {reason} (reviewer exit {code:?})");
         Ok(exit)
     }
@@ -1244,12 +1249,19 @@ pub(crate) fn run_with_repository(
             }
         }
     }
-    let complete: Vec<_> = reports.iter().map(|r| r.1).collect();
+    let complete: Vec<_> = reports
+        .iter()
+        .map(verdict::ClassifiedPass::is_complete)
+        .collect();
     let labels = match &plan {
         ReviewPlan::Assigned(a) => Some((0..a.len()).map(|i| a.name(i)).collect::<Vec<_>>()),
         ReviewPlan::Automatic(_) => None,
     };
-    let (mut report, exit) = verdict::finish(
+    let verdict::Verdict {
+        mut report,
+        exit,
+        incomplete_reasons,
+    } = verdict::finish(
         reports,
         labels.as_deref(),
         opt.expect,
@@ -1289,6 +1301,7 @@ pub(crate) fn run_with_repository(
         exit,
         None,
         Some(&usage),
+        (cli_receipt && opt.handoff.is_none()).then_some(&incomplete_reasons),
     )?;
     if let (Some(path), Some(repository), Some(version)) = (
         &status.outputs.preflight,

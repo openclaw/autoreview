@@ -302,6 +302,152 @@ fn native_commit_refuses_unsupported_input_before_launch() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn incomplete_cli_status_distinguishes_coverage_and_validation() {
+    use serde_json::{Value, json};
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempdir().unwrap();
+    let repo = fixture(b"changed line\n", "sha1");
+    let engine = root.path().join("reviewer");
+    let status = root.path().join("status.json");
+    let report = root.path().join("report.json");
+    let clean = json!({"findings":[],"overall_correctness":"patch is correct",
+        "overall_explanation":"synthetic provider text","overall_confidence":1,"review_completion":"complete"});
+    let mut incomplete = clean.clone();
+    incomplete["review_completion"] = json!("incomplete");
+    let mut rejected = clean.clone();
+    rejected["findings"] = json!([{"title":"synthetic finding","body":"synthetic finding text",
+        "priority":"P0","confidence":1,"category":"bug","code_location":{"file_path":"outside.txt","line":1},
+        "source_attribution":null}]);
+    let mut invalid = rejected.clone();
+    invalid["findings"][0]["code_location"]["line"] = json!(0);
+    let mut combined = rejected.clone();
+    combined["review_completion"] = json!("incomplete");
+    let run = |provider: &Value, mode: &str, required: bool| {
+        fs::write(&engine, format!(
+            "#!/bin/sh\ncase \"$1\" in\n--version) echo 0.79.0;;\n--help) echo '--print --no-approve --no-session --no-context-files --no-extensions --no-skills --no-prompt-templates --no-themes --no-tools --thinking';;\n*) printf '%s\\n' '{provider}';;\nesac\n",
+        )).unwrap();
+        fs::set_permissions(&engine, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_autoreview"));
+        command
+            .env_clear()
+            .env("HOME", root.path())
+            .env("TMPDIR", root.path())
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .current_dir(repo.path())
+            .args(["--mode", mode, "--engine", "pi", "--pi-bin"])
+            .arg(&engine)
+            .arg("--json-output")
+            .arg(&report)
+            .arg("--status-output")
+            .arg(&status);
+        if required {
+            command.args(["--require-finding", "synthetic missing requirement"]);
+        }
+        let out = command.output().unwrap();
+        let bytes = fs::read(&status)
+            .unwrap_or_else(|err| panic!("{err}: {}", String::from_utf8_lossy(&out.stderr)));
+        (
+            out.status.code().unwrap(),
+            serde_json::from_slice::<Value>(&bytes).unwrap(),
+        )
+    };
+    for (provider, required, code, label, reasons) in [
+        (&clean, false, 0, "scoped-clean", &[][..]),
+        (
+            &incomplete,
+            false,
+            2,
+            "incomplete",
+            &["provider_incomplete"][..],
+        ),
+        (
+            &rejected,
+            false,
+            2,
+            "incomplete",
+            &["scope_rejected_findings"][..],
+        ),
+        (
+            &clean,
+            true,
+            2,
+            "incomplete",
+            &["missing_required_findings"][..],
+        ),
+        (
+            &combined,
+            true,
+            2,
+            "incomplete",
+            &[
+                "provider_incomplete",
+                "scope_rejected_findings",
+                "missing_required_findings",
+            ][..],
+        ),
+    ] {
+        let (actual_code, mut sidecar) = run(provider, "commit", required);
+        assert_eq!(actual_code, code);
+        let fields = sidecar.as_object_mut().unwrap();
+        assert_eq!(
+            fields.remove("incomplete_reasons"),
+            (!reasons.is_empty()).then(|| json!(reasons))
+        );
+        assert!(fields.remove("build").is_some());
+        assert!(fields.remove("reviewed_scope").is_some());
+        assert_eq!(
+            sidecar,
+            json!({"schema_version":1,"status":label,"exit_code":code,"engine":"pi",
+            "report_produced":true,"reason":null,"reviewer_exit_code":null,"timed_out":false})
+        );
+        let published: Value = serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
+        assert_eq!(published["review_status"], label);
+        assert!(published.get("incomplete_reasons").is_none());
+        assert!(
+            published["provider_report"]
+                .get("review_completion")
+                .is_none()
+        );
+        assert_eq!(
+            published["provider_report"]["findings"],
+            provider["findings"]
+        );
+    }
+    let prior = fs::read(&report).unwrap();
+    let (code, failure) = run(&invalid, "commit", false);
+    assert_eq!(code, 1);
+    assert_eq!(failure["status"], "reviewer_unavailable");
+    assert_eq!(failure["reason"], "invalid_report");
+    assert_eq!(failure["report_produced"], false);
+    assert!(failure.get("incomplete_reasons").is_none());
+    assert_eq!(fs::read(&report).unwrap(), prior);
+
+    let mixed_path = "nested/report [draft].txt";
+    let tracked = repo.path().join(mixed_path);
+    fs::write(&tracked, b"staged change\n").unwrap();
+    git(repo.path(), &["add", "--", mixed_path]);
+    fs::write(&tracked, b"unstaged change\n").unwrap();
+    rejected["findings"][0]["code_location"]["file_path"] = json!(mixed_path);
+    let (code, sidecar) = run(&rejected, "local", false);
+    assert_eq!(code, 2);
+    assert_eq!(
+        sidecar["incomplete_reasons"],
+        json!(["attribution_rejected_findings"])
+    );
+    let published: Value = serde_json::from_slice(&fs::read(&report).unwrap()).unwrap();
+    assert_eq!(published["findings"], json!([]));
+    assert_eq!(
+        published["attribution_rejected_findings"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
 #[test]
 fn native_commit_refuses_output_aliases_before_clearing_status() {
     let directory = tempdir().unwrap();

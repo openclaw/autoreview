@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* Incomplete direct reviews list whether the provider left an assessment unfinished, findings failed scope or attribution validation, or required findings were missing. These diagnostic codes appear in the CLI status file.
+
 * CLI status files record the captured review scope and, when readable, the executable's build and digest. Existing guest terminal envelopes keep their fields and size limit.
 
 * The npm launcher identifies unsupported operating systems and architectures, missing platform packages and version mismatches. On Linux it reports the minimum glibc version when the binary package is missing.
