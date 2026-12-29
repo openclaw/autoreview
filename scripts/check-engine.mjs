@@ -498,13 +498,13 @@ try {
       }
       const win = process.platform === "win32", gitName = win ? "git.exe" : "git";
       const execPath = execFileSync("git",["--exec-path"],{encoding:"utf8"}).trim();
-      const git = [execPath,...(process.env.PATH || "").split(delimiter)].map(dir => join(dir,gitName)).find(existsSync);
-      assert.ok(git, "Git is required for native review qualification");
-      let path = dirname(git);
+      const gitBinary = [execPath,...(process.env.PATH || "").split(delimiter)].map(dir => join(dir,gitName)).find(existsSync);
+      assert.ok(gitBinary, "Git is required for native review qualification");
+      let path = dirname(gitBinary);
       if (!win) {
         path = join(root,"native-bin");
         mkdirSync(path);
-        symlinkSync(realpathSync(git),join(path,"git"));
+        symlinkSync(realpathSync(gitBinary),join(path,"git"));
         if (engine === "openclaw") symlinkSync(realpathSync(process.execPath),join(path,"node"));
       }
       for (const name of ["python","python3","python.exe","python3.exe"]) {
