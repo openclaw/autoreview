@@ -128,7 +128,8 @@ export async function qualifyPowerShellLaunchers(root, skill, command, env) {
           }
         }
         if (name === "autoreview") {
-          const payload = "synthetic stdin Straße\nsecond line\n";
+          // pwsh -File reads its outer stdin in the host's input code page.
+          const payload = "synthetic stdin with spaces\nsecond line\n";
           const transferred = await run(
             command,
             ["-NoProfile", "-NonInteractive", "-File", script, "native-child.cjs", "read-stdin"],
@@ -140,6 +141,32 @@ export async function qualifyPowerShellLaunchers(root, skill, command, env) {
             payload,
           );
           assert.equal(JSON.parse(transferred.stdout).stdin.replaceAll("\r\n", "\n"), payload);
+
+          // Pass Unicode as PowerShell strings and make the native pipe UTF-8.
+          const lines = ["synthetic stdin Straße", "second line"];
+          const piped = await run(
+            command,
+            [
+              "-NoProfile",
+              "-NonInteractive",
+              "-Command",
+              "$OutputEncoding = [Text.UTF8Encoding]::new($false); " +
+                "[Console]::OutputEncoding = $OutputEncoding; " +
+                "(ConvertFrom-Json -InputObject $env:AUTOREVIEW_TEST_LINES) | " +
+                "& $env:AUTOREVIEW_TEST_SCRIPT native-child.cjs read-stdin; exit $LASTEXITCODE",
+            ],
+            {
+              cwd: directory,
+              env: {
+                ...childEnv,
+                AUTOREVIEW_TEST_EXIT: "0",
+                AUTOREVIEW_TEST_LINES: JSON.stringify(lines),
+                AUTOREVIEW_TEST_SCRIPT: script,
+              },
+              timeout: 20000,
+            },
+          );
+          assert.equal(JSON.parse(piped.stdout).stdin.replaceAll("\r\n", "\n"), lines.join("\n") + "\n");
         }
         for (const code of [2, 7]) {
           const marker = join(directory, `child-started-${row}-${code}`);
