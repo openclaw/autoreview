@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
@@ -97,6 +98,8 @@ async function qualify(native, vendor, oracle) {
     const git=(...args)=>execFileSync(join(bin,"git"),["-c","user.name=Fixture","-c","user.email=fixture@example.invalid","-c","commit.gpgSign=false",...args],{cwd:repo,env});
     git("init","-q"); writeFileSync(join(repo,"discount.js"),"function discount(total) { return total > 100; }\n");
     git("add",".");git("commit","-qm","seeded threshold change");
+    const head = git("rev-parse", "HEAD").toString().trim();
+    const nativeDigest = createHash("sha256").update(readFileSync(native)).digest("hex");
     if (vendor) {
       const args=["--mode","commit","--engine","amp","--amp-bin",vendor,"--dry-run"];
       const selected=spawnSync(native,args,{cwd:repo,env,encoding:"utf8",timeout:20000});
@@ -119,7 +122,16 @@ async function qualify(native, vendor, oracle) {
       const result=spawnSync(native,args,{cwd:repo,env,encoding:"utf8",timeout:20000});
       assert.equal(result.status,1,result.stderr);
       assert.equal(readFileSync(receipt,"utf8"),stages,result.stderr);
-      const state=existsSync(status) ? JSON.parse(readFileSync(status)) : null;
+      let state = null;
+      if (existsSync(status)) {
+        const { build, reviewed_scope: scope, ...incumbentStatus } = JSON.parse(readFileSync(status));
+        assert.equal(build.executable_sha256, nativeDigest);
+        assert.equal(scope.mode, "commit");
+        assert.equal(scope.head, head);
+        assert.equal(scope.base, null);
+        assert.match(scope.source_evidence_sha256, /^[a-f0-9]{64}$/);
+        state = incumbentStatus;
+      }
       if(scenario==="success") {
         assert.equal(state.status,"findings"); assert.equal(JSON.parse(readFileSync(json)).findings[0].code_location.line,1);
       } else {
