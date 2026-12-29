@@ -211,6 +211,7 @@ jobs:
           system_install=""
           capture_pid=""
           core_pid=""
+          auth_pid=""
           rust_pid=""
           guest_pid=""
           timed() {
@@ -237,10 +238,17 @@ jobs:
               echo "posix_guest_exit=$status" >> "$GITHUB_OUTPUT"
             fi
           }
+          join_auth() {
+            if [[ -n "$auth_pid" ]]; then
+              wait "$auth_pid" || auth_exit=$?
+              auth_pid=""
+            fi
+          }
           cleanup() {
             join_rust_tests
             join_guest
-            # Both suites use the extracted archive until their children have exited.
+            join_auth
+            # These suites use the extracted archive until their children exit.
             if [[ -n "$core_pid" ]]; then wait "$core_pid" || true; fi
             if [[ -n "$capture_pid" ]]; then wait "$capture_pid" || true; fi
             if [[ -n "$install_root" ]]; then rm -r -- "$install_root"; fi
@@ -360,14 +368,25 @@ jobs:
           named_exit=0 hostname_exit=0 auth_exit=0
           timed named node scripts/check-codex-provider.mjs "$install_root/autoreview/${native##*/}" "$codex_bin" "$(command -v git)" || named_exit=$?
           timed hostname node scripts/check-codex-provider.mjs "$install_root/autoreview/${native##*/}" "$codex_bin" "$git_bin" --hostname-only || hostname_exit=$?
+          run_auth() {
+            timed auth-fallback node scripts/check-codex-provider.mjs "$install_root/autoreview/${native##*/}" "$codex_bin" "$git_bin" --auth-fallback
+          }
           if [[ "$RUNNER_OS" == macOS ]]; then
-            # Start core after the host keychain fixture exits. Core and auth-fallback
-            # use private profiles, so the provider check can reuse capture's slot.
+            # Keep the host keychain fixture serialized before private-profile checks.
             run_core &
             core_pid=$!
+            if [[ "$RUNNER_ARCH" == X64 ]]; then
+              # The isolated fallback otherwise starts after Intel's long capture.
+              run_auth &
+              auth_pid=$!
+            fi
             join_capture
           fi
-          timed auth-fallback node scripts/check-codex-provider.mjs "$install_root/autoreview/${native##*/}" "$codex_bin" "$git_bin" --auth-fallback || auth_exit=$?
+          if [[ -n "$auth_pid" ]]; then
+            join_auth
+          else
+            run_auth || auth_exit=$?
+          fi
           if [[ -n "$core_pid" ]]; then
             join_core
           else
