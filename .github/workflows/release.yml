@@ -68,6 +68,46 @@ jobs:
             echo "attempt=$attempt"
             echo "tag_object=$(jq -r .object.sha <<<"$ref")"
           } >> "$GITHUB_OUTPUT"
+      - name: Verify protected release environments
+        if: inputs.publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.source.outputs.version }}
+        run: |
+          set -euo pipefail
+          release_environments=(github-release crates-io npm)
+          if [[ "$VERSION" != *-* ]]; then release_environments+=(npm-stable); fi
+          read_protection() {
+            gh api "$1" || {
+              echo "::error::Cannot read release environment metadata at $1. Confirm the environment and its protection are configured." >&2
+              return 1
+            }
+          }
+
+          for environment in "${release_environments[@]}"; do
+            endpoint="repos/$GITHUB_REPOSITORY/environments/$environment"
+            metadata=$(read_protection "$endpoint")
+            jq -e --arg name "$environment" '.name == $name' <<<"$metadata" >/dev/null
+            if jq -e 'any(.protection_rules[]?; .type == "required_reviewers" and
+              any(.reviewers[]?; (.reviewer.id | numbers) > 0))' <<<"$metadata" >/dev/null; then
+              continue
+            fi
+            # Require actual selected patterns. GitHub matches the running ref.
+            if jq -e '.deployment_branch_policy.custom_branch_policies == true' <<<"$metadata" >/dev/null; then
+              policies=$(read_protection "$endpoint/deployment-branch-policies")
+              if jq -e 'any(.branch_policies[]?; (.name | strings | length) > 0)' <<<"$policies" >/dev/null; then
+                continue
+              fi
+            fi
+            apps=$(read_protection "$endpoint/deployment_protection_rules")
+            if jq -e 'any(.custom_deployment_protection_rules[]?; .enabled == true and
+              (.app.id | numbers) > 0)' <<<"$apps" >/dev/null; then
+              continue
+            fi
+            echo "::error::Release environment $environment needs a selected branch or tag pattern, required reviewers, or an enabled GitHub App protection rule."
+            exit 1
+          done
 
   windows-desktop:
     needs: source
