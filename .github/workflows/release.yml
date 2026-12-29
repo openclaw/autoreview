@@ -85,36 +85,7 @@ jobs:
           set -euo pipefail
           release_environments=(github-release crates-io npm)
           if [[ "$VERSION" != *-* ]]; then release_environments+=(npm-stable); fi
-          read_protection() {
-            gh api "$1" || {
-              echo "::error::Cannot read release environment metadata at $1. Confirm the environment and its protection are configured." >&2
-              return 1
-            }
-          }
-
-          for environment in "${release_environments[@]}"; do
-            endpoint="repos/$GITHUB_REPOSITORY/environments/$environment"
-            metadata=$(read_protection "$endpoint")
-            jq -e --arg name "$environment" '.name == $name' <<<"$metadata" >/dev/null
-            if jq -e 'any(.protection_rules[]?; .type == "required_reviewers" and
-              any(.reviewers[]?; (.reviewer.id | numbers) > 0))' <<<"$metadata" >/dev/null; then
-              continue
-            fi
-            # Require actual selected patterns. GitHub matches the running ref.
-            if jq -e '.deployment_branch_policy.custom_branch_policies == true' <<<"$metadata" >/dev/null; then
-              policies=$(read_protection "$endpoint/deployment-branch-policies")
-              if jq -e 'any(.branch_policies[]?; (.name | strings | length) > 0)' <<<"$policies" >/dev/null; then
-                continue
-              fi
-            fi
-            apps=$(read_protection "$endpoint/deployment_protection_rules")
-            if jq -e 'any(.custom_deployment_protection_rules[]?; .enabled == true and
-              (.app.id | numbers) > 0)' <<<"$apps" >/dev/null; then
-              continue
-            fi
-            echo "::error::Release environment $environment needs a selected branch or tag pattern, required reviewers, or an enabled GitHub App protection rule."
-            exit 1
-          done
+          bash scripts/release/check-publish-environments.sh "${release_environments[@]}"
 
   windows-desktop:
     needs: source
@@ -255,6 +226,7 @@ jobs:
     environment: github-release
     runs-on: ubuntu-24.04
     permissions:
+      actions: read
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -280,6 +252,7 @@ jobs:
     environment: crates-io
     runs-on: ubuntu-24.04
     permissions:
+      actions: read
       contents: read
       id-token: write
     steps:
@@ -291,6 +264,11 @@ jobs:
           artifact-ids: ${{ needs.sign.outputs.artifact_id }}
           merge-multiple: true
           path: candidate
+      - name: Verify current crates.io protection before obtaining a publishing token
+        if: ${{ !inputs.cargo_bootstrap }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/release/check-publish-environments.sh crates-io
       - name: Obtain trusted Cargo publishing token
         if: ${{ !inputs.cargo_bootstrap }}
         id: auth
@@ -321,6 +299,7 @@ jobs:
     environment: npm
     runs-on: ubuntu-24.04
     permissions:
+      actions: read
       contents: read
       id-token: write
     steps:
@@ -462,9 +441,13 @@ jobs:
     environment: npm-stable
     runs-on: ubuntu-24.04
     permissions:
+      actions: read
       contents: read
       id-token: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: 26.15.1
@@ -483,7 +466,7 @@ jobs:
           cd "$npm_config_root"
           export NPM_CONFIG_USERCONFIG="$npm_config_root/user.npmrc"
           export NPM_CONFIG_GLOBALCONFIG="$npm_config_root/global.npmrc"
-          npm view @openclaw/autoreview dist-tags --json > tags.json
-          node -e 'const tags=require("./tags.json"),v=process.argv[1],a=require("node:assert/strict");a.equal(tags.candidate,v);if(tags.latest){a.match(tags.latest,/^[0-9]+\.[0-9]+\.[0-9]+$/);const now=tags.latest.split(".").map(BigInt),next=v.split(".").map(BigInt),i=now.findIndex((n,i)=>n!==next[i]);a.ok(i<0||next[i]>now[i],"newer stable wrapper already selected");}' "$VERSION"
+          node "$GITHUB_WORKSPACE/scripts/release/check-npm-stable.mjs" before "$VERSION"
+          bash "$GITHUB_WORKSPACE/scripts/release/check-publish-environments.sh" npm-stable
           npm dist-tag add "@openclaw/autoreview@$VERSION" latest
-          test "$(npm view @openclaw/autoreview@latest version)" = "$VERSION"
+          node "$GITHUB_WORKSPACE/scripts/release/check-npm-stable.mjs" after "$VERSION"

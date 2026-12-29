@@ -57,7 +57,7 @@ jobs:
         if: matrix.os == 'ubuntu-24.04'
         run: |
           node --test scripts/fixtures/qualification.test.mjs scripts/fixtures/macos-keychain.test.mjs
-          node --test scripts/release/check-hosted-receipts.test.mjs
+          node --test scripts/release/check-hosted-receipts.test.mjs scripts/release/check-publication.test.mjs
           node scripts/release/check-desktop.mjs
           node scripts/release/check-cargo-install.mjs
       - name: Install stable Rust

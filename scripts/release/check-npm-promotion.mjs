@@ -60,11 +60,17 @@ if (pathToFileURL(process.argv[1]).href === self) {
     assert.match(result.stderr, expected);
     assert.doesNotMatch(result.stdout, /"stageId"/);
   }
+  const interrupted = run("protection-lost");
+  assert.equal(interrupted.status, 1, interrupted.stderr);
+  assert.match(interrupted.stderr, /bash did not complete/);
+  const stagedBeforeRefusal = interrupted.stdout.split("\n").filter((line) => line.startsWith("{")).map(JSON.parse);
+  assert.deepEqual(stagedBeforeRefusal.map((stage) => stage.name), platforms.slice(0, 1));
+
   const trusted = run("trusted", "npm");
   assert.equal(trusted.status, 0, trusted.stderr);
   assert.deepEqual(trusted.stdout.trim().split("\n").map((line) => line.split("@").at(-1)),
     [...packages.keys()].map(() => version));
-  console.log("npm bootstrap approved-state, stage ordering, OIDC route, and refusal controls passed");
+  console.log("npm bootstrap approved-state, stage ordering, per-write protection, OIDC route, and refusal controls passed");
 } else {
   // Exercise the real promotion command and signed-manifest verifier with no registry writes.
   const control = process.env.AUTOREVIEW_NPM_PROMOTION_CONTROL;
@@ -89,8 +95,24 @@ if (pathToFileURL(process.argv[1]).href === self) {
     assert.equal(suffix, undefined);
     return Response.json({ "dist-tags": { candidate: control === "stale-candidate" ? "0.0.0-old" : version } });
   };
-  childProcess.spawnSync = (command, args) => {
+  let protectionChecked = false;
+  let checks = 0;
+  childProcess.spawnSync = (command, args, options) => {
+    if (command === "bash") {
+      assert.equal(basename(args[0]), "check-publish-environments.sh");
+      assert.deepEqual(args.slice(1), ["npm"]);
+      assert.deepEqual(options.env, {
+        PATH: process.env.PATH, GITHUB_REPOSITORY: "openclaw/autoreview", GH_TOKEN: "synthetic-github",
+      });
+      assert.equal(protectionChecked, false, "each write needs its own protection check");
+      checks++;
+      if (control === "protection-lost" && checks === 2) return { status: 1 };
+      protectionChecked = true;
+      return { status: 0 };
+    }
     assert.equal(command, "npm");
+    assert.equal(protectionChecked, true, "npm was reached before checking current protection");
+    protectionChecked = false;
     const i = args.indexOf("publish");
     const record = [...packages].find(([, entry]) => join(dir, entry.filename) === args[i + 1]);
     assert.ok(record, "npm did not receive the original signed tarball");
@@ -105,7 +127,7 @@ if (pathToFileURL(process.argv[1]).href === self) {
       approved.add(name);
       return { status: 0 };
     }
-    assert.ok(["platforms", "partial", "wrapper", "duplicate", "unkeyed-stage", "wrong-stage-version"].includes(control),
+    assert.ok(["platforms", "partial", "wrapper", "duplicate", "unkeyed-stage", "wrong-stage-version", "protection-lost"].includes(control),
       "unexpected npm write");
     assert.equal(i, 1);
     assert.equal(args[0], "stage");

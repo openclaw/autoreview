@@ -4,6 +4,7 @@ import {spawnSync} from "node:child_process";
 import {createReadStream,readFileSync,statSync} from "node:fs";
 import {join} from "node:path";
 import {Readable} from "node:stream";
+import {fileURLToPath} from "node:url";
 import {setTimeout as delay} from "node:timers/promises";
 import {verify} from "./manifest.mjs";
 
@@ -12,9 +13,16 @@ const m=verify(dir,revision,version);
 assert.match(m.git_tag_object,/^[a-f0-9]{40}$/);
 const base="https://api.github.com/repos/"+m.repository;
 const fileHash=file=>createHash("sha256").update(readFileSync(file)).digest("hex");
-function exec(cmd,args) {
-  const run=spawnSync(cmd,args,{stdio:"inherit"});
+function exec(cmd,args,options={}) {
+  const run=spawnSync(cmd,args,{stdio:"inherit",...options});
   if(run.error || run.status!==0) throw Error(cmd+" did not complete");
+}
+function requirePublishEnvironment(environment) {
+  // A retry can reuse the upstream preflight. Check current protection before the write.
+  const checker=fileURLToPath(new URL("./check-publish-environments.sh",import.meta.url));
+  exec("bash",[checker,environment],{env:{
+    PATH:process.env.PATH,GITHUB_REPOSITORY:m.repository,GH_TOKEN:process.env.GITHUB_TOKEN,
+  }});
 }
 async function request(url,options={},allowMissing=false) {
   const response=await fetch(url,options);
@@ -37,9 +45,12 @@ async function currentTag() {
 async function gitRelease() {
   await currentTag();
   let release=await github("/releases/tags/"+m.tag,{},true);
-  if(!release) release=await github("/releases",{method:"POST",headers:{"Content-Type":"application/json"},
-    body:JSON.stringify({tag_name:m.tag,name:"Auto Review "+version,draft:true,prerelease:version.includes("-"),
-      body:"Signed native Auto Review release. Verify the release manifest before installation."})});
+  if(!release) {
+    requirePublishEnvironment("github-release");
+    release=await github("/releases",{method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({tag_name:m.tag,name:"Auto Review "+version,draft:true,prerelease:version.includes("-"),
+        body:"Signed native Auto Review release. Verify the release manifest before installation."})});
+  }
   let state=await release.json();
   const assets=await (await github("/releases/"+state.id+"/assets?per_page=100")).json();
   const existing=new Map(assets.map(a=>[a.name,a]));
@@ -69,13 +80,17 @@ async function gitRelease() {
     }
     assert.equal(state.draft,true,"refusing to add files to a published release");
     const url=new URL(state.upload_url.split("{")[0]);url.searchParams.set("name",name);
+    requirePublishEnvironment("github-release");
     const added=await (await request(url,{method:"POST",headers:{...ghHeaders,"Content-Type":"application/octet-stream",
       "Content-Length":String(statSync(file).size)},body:createReadStream(file),duplex:"half"})).json();
     assert.equal(added.digest,"sha256:"+digest);
   }
   await currentTag();
-  if(state.draft) state=await (await github("/releases/"+state.id,{method:"PATCH",headers:{"Content-Type":"application/json"},
-    body:JSON.stringify({draft:false,make_latest:version.includes("-")?"false":"legacy"})})).json();
+  if(state.draft) {
+    requirePublishEnvironment("github-release");
+    state=await (await github("/releases/"+state.id,{method:"PATCH",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({draft:false,make_latest:version.includes("-")?"false":"legacy"})})).json();
+  }
   assert.equal(state.draft,false);
   for(const name of files) {
     const response=await request("https://github.com/"+m.repository+"/releases/download/"+m.tag+"/"+name);
@@ -131,12 +146,14 @@ else if(channel==="cargo") {
   await publishOne("openclaw-autoreview",m.crate,()=>{
     exec("cargo",["package","--locked"]);
     assert.equal(fileHash(join("target/package",m.crate.filename)),m.crate.sha256,"Cargo rebuilt different package bytes");
+    requirePublishEnvironment("crates-io");
     exec("cargo",["publish","--locked"]);
   },true);
 } else if(channel==="npm" || channel==="npm-stage") {
   async function promoteNpm(name,record) {
     await currentTag();
     return publishOne(name,record,()=>{
+      requirePublishEnvironment("npm");
       if(channel==="npm-stage") return stageNpm(name,record);
       exec("npm",["publish",join(dir,record.filename),"--access","public","--tag","candidate",
         "--provenance","--registry=https://registry.npmjs.org/"]);
