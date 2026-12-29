@@ -871,8 +871,12 @@ try {
   assert.deepEqual(readFileSync(jsonPath),prior);
   for (const kind of ["auth-terminal","auth-repeated"]) {
     run=await review(kind,["--engine-timeout-seconds","20"]);
-    assert.equal(run.code,1,run.diagnostic);
-    assert.equal(run.status.reason,"engine_failed");
+    const cleanup = /(?:^|\n)reviewer process cleanup: [^\r\n]+ \(os error ([1-9][0-9]{0,9})\)(?=\r?\n|$)/
+      .exec(run.diagnostic);
+    const errno = Number(cleanup?.[1]);
+    const context = errno <= 0x7fffffff ? kind + " (cleanup errno " + errno + ")" : kind;
+    assert.equal(run.code,1,context);
+    assert.equal(run.status.reason,"engine_failed",context);
     assert.equal(run.status.reviewer_exit_code,1);
     assert.equal(run.status.timed_out,false);
     assert.equal(run.status.usage.attempts,1);

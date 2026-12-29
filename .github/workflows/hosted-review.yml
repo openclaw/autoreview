@@ -73,6 +73,8 @@ jobs:
           candidate/"$exe" --build-info | jq -e --arg rev "$revision" --slurpfile q qualified/qualification.json '
             .source_revision==$rev and .target==$q[0].target and .executable_sha256==$q[0].executable.sha256'
           echo "NATIVE=candidate/$exe" >> "$GITHUB_ENV"
+          archive_sha256=$(node -e 'console.log(require("node:crypto").hash("sha256",require("node:fs").readFileSync(process.argv[1])))' "${archive[0]}")
+          echo "AUTOREVIEW_HOSTED_ARCHIVE_SHA256=$archive_sha256" >> "$GITHUB_ENV"
       - name: Install the selected pinned reviewers
         id: install
         run: |
@@ -126,6 +128,6 @@ jobs:
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: hosted-${{ inputs.runner }}-${{ inputs.engine }}
+          name: hosted-${{ inputs.runner }}-${{ inputs.engine }}-${{ github.run_attempt }}
           path: receipts/*.json
           if-no-files-found: error

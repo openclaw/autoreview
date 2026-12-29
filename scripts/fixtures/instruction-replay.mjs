@@ -7,8 +7,8 @@ import { promisify } from "node:util";
 import { qualifyPowerShellLaunchers } from "./powershell-launchers.mjs";
 
 const execute = promisify(execFile);
-const run = (...args) => {
-  const result = execute(...args);
+const run = (command, args, options) => {
+  const result = execute(command, args, { ...options, windowsHide: true });
   // These invocations supply no input; the noninteractive child must see EOF.
   result.child.stdin?.end();
   return result;

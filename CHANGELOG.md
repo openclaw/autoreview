@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* On macOS, reviews can finish cleanup when an owned reviewer process group contains multiple exited members that have not yet been reaped. AutoReview still reports a cleanup failure if it cannot verify the group has exited.
+
 * The first npm release stages the six native packages for maintainer approval before staging the wrapper. Later releases use npm trusted publishing.
 
 * Incomplete direct reviews list whether the provider left an assessment unfinished, findings failed scope or attribution validation, or required findings were missing. These diagnostic codes appear in the CLI status file.
