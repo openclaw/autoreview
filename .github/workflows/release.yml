@@ -14,6 +14,10 @@ on:
         description: Use the release environment initial-publish token for a new crate
         type: boolean
         default: false
+      npm_bootstrap:
+        description: Stage new npm packages for maintainer approval using the stage-only token
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -320,15 +324,28 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: 26.15.1
-          registry-url: https://registry.npmjs.org
           package-manager-cache: false
-      - name: Publish the six native packages then the npm wrapper
+      - name: Release the six native npm packages before the wrapper
+        shell: bash
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          NODE_AUTH_TOKEN: ${{ secrets.INITIAL_NPM_TOKEN }}
+          NPM_MODE: ${{ inputs.npm_bootstrap && 'npm-stage' || 'npm' }}
+          NODE_AUTH_TOKEN: ${{ inputs.npm_bootstrap && secrets.INITIAL_NPM_STAGE_TOKEN || '' }}
+          NPM_CONFIG_REGISTRY: https://registry.npmjs.org/
           REVISION: ${{ needs.sign.outputs.revision }}
           VERSION: ${{ needs.sign.outputs.version }}
-        run: node scripts/release/promote.mjs npm candidate "$REVISION" "$VERSION"
+        run: |
+          set -euo pipefail
+          npm_config_root=$(mktemp -d "$RUNNER_TEMP/npm-publish.XXXXXX")
+          trap 'rm -r -- "$npm_config_root"' EXIT
+          export NPM_CONFIG_USERCONFIG="$npm_config_root/user.npmrc"
+          export NPM_CONFIG_GLOBALCONFIG="$npm_config_root/global.npmrc"
+          if [[ "$NPM_MODE" == npm-stage && -n "$NODE_AUTH_TOKEN" ]]; then
+            printf '%s\n' "//registry.npmjs.org/:_authToken=\${NODE_AUTH_TOKEN}" > "$NPM_CONFIG_USERCONFIG"
+          else
+            unset NODE_AUTH_TOKEN
+          fi
+          node scripts/release/promote.mjs "$NPM_MODE" candidate "$REVISION" "$VERSION"
       - name: Install the published wrapper and run offline
         env:
           VERSION: ${{ needs.sign.outputs.version }}

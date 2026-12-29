@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   assemble,
   bindTag,
@@ -323,6 +324,11 @@ try {
     readFileSync(join(output, "windows-desktop-qualification.json")),
   );
   assert.equal(publicReceipt.release, undefined);
+  execFileSync(
+    process.execPath,
+    [fileURLToPath(new URL("./check-npm-promotion.mjs", import.meta.url)), output, revision, version],
+    { stdio: "inherit" },
+  );
   write(join(second, "ci-manifest.json"), Buffer.concat([original, Buffer.from("\n")]));
   assert.throws(() => verify(second, revision, version));
   write(join(output, "windows-desktop-qualification.json"), "altered receipt");
