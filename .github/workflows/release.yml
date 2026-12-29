@@ -10,6 +10,9 @@ on:
         description: Promote the qualified tag to public GitHub, Cargo and npm candidate channels
         type: boolean
         default: false
+      hosted_runs:
+        description: Comma-separated hosted qualification run IDs for this candidate (publish only)
+        type: string
       cargo_bootstrap:
         description: Use the release environment initial-publish token for a new crate
         type: boolean
@@ -220,6 +223,7 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+      actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -256,6 +260,13 @@ jobs:
           cp "$manifest" altered-manifest.json
           echo altered >> altered-manifest.json
           if cosign verify-blob --bundle "$bundle" --certificate-oidc-issuer "$issuer" --certificate-identity "$identity" altered-manifest.json; then exit 1; fi
+      - name: Require hosted reviewer receipts for the signed release packages
+        if: inputs.publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HOSTED_RUNS: ${{ inputs.hosted_runs }}
+        run: bash scripts/release/verify-hosted-qualification.sh candidate/release-manifest.json
 
   github-release:
     needs: [sign, verify]

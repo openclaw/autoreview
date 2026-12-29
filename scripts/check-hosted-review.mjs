@@ -5,8 +5,10 @@ import {release, tmpdir} from "node:os";
 import {join} from "node:path";
 
 const [nativeArg, engine, reviewerArg, model] = process.argv.slice(2);
+const archiveSha256 = process.env.AUTOREVIEW_HOSTED_ARCHIVE_SHA256;
 assert.ok(nativeArg && ["codex","claude","pi","openclaw","amp"].includes(engine) && reviewerArg && model,
   "expected native binary, engine, installed reviewer binary and hosted model");
+if (archiveSha256 !== undefined) assert.match(archiveSha256, /^[a-f0-9]{64}$/);
 if (["amp","openclaw"].includes(engine)) assert.notEqual(process.platform,"win32","this direct engine needs a POSIX host");
 const binary = realpathSync(nativeArg), cli = realpathSync(reviewerArg);
 const root = mkdtempSync(join(tmpdir(),"autoreview-hosted-"));
@@ -72,5 +74,6 @@ try {
   const build = JSON.parse(execFileSync(binary, ["--build-info"], {env:baseEnv,encoding:"utf8",stdio:["ignore","pipe","pipe"]}));
   console.log(JSON.stringify({engine,model,platform:process.platform,arch:process.arch,os_release:release(),
     target:build.target,source_revision:build.source_revision,executable_sha256:build.executable_sha256,version:execFileSync(cli,["--version"],{env:baseEnv,encoding:"utf8",stdio:["ignore","pipe","pipe"]}).trim(),
+    ...(archiveSha256 === undefined ? {} : {archive_sha256:archiveSha256}),
     status:terminal.status,location:"discount.js:3",elapsed_ms:Math.round(performance.now()-start)}));
 } finally {rmSync(root,{force:true,recursive:true});}
