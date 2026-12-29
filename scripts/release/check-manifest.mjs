@@ -53,6 +53,17 @@ try {
     writeFileSync(manifest,JSON.stringify(altered));
     assert.throws(()=>verify(wrong,revision,version));
   }
+  const brew=join(wrong,m.homebrew.filename);
+  const originalBrew=readFileSync(brew);
+  const changedBrew=Buffer.concat([originalBrew,Buffer.from("\n# Synthetic formula drift.\n")]);
+  rmSync(brew);
+  writeFileSync(brew,changedBrew);
+  const altered=structuredClone(m);
+  altered.homebrew.sha256=createHash("sha256").update(changedBrew).digest("hex");
+  writeFileSync(manifest,JSON.stringify(altered));
+  assert.throws(()=>verify(wrong,revision,version),/Homebrew formula does not match the verified release archives/);
+  assert.deepEqual(readFileSync(join(source,m.homebrew.filename)),originalBrew);
+  writeFileSync(brew,originalBrew);
   writeFileSync(manifest,JSON.stringify(m));
   const target=join(wrong,m.targets[0].archive.filename);
   rmSync(target);
