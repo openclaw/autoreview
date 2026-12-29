@@ -1,0 +1,143 @@
+name: Release Windows desktop qualification
+on:
+  workflow_call:
+    inputs:
+      revision:
+        required: true
+        type: string
+      version:
+        required: true
+        type: string
+      artifact_id:
+        required: true
+        type: string
+      attempt:
+        required: true
+        type: string
+      tag_object:
+        required: true
+        type: string
+      qualification_run:
+        required: true
+        type: string
+    outputs:
+      artifact_id:
+        value: ${{ jobs.desktop.outputs.artifact_id }}
+      attempt:
+        value: ${{ jobs.desktop.outputs.attempt }}
+
+jobs:
+  desktop:
+    if: >-
+      github.repository_id == '1501856930' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.ref_type == 'tag' &&
+      github.ref == format('refs/tags/v{0}', inputs.version) &&
+      github.workflow_ref == format('openclaw/autoreview/.github/workflows/release.yml@{0}', github.ref) &&
+      github.workflow_sha == inputs.revision &&
+      github.sha == inputs.revision
+    # Only an administrator-enrolled native Windows 11 x64 client may admit a release.
+    runs-on:
+      group: autoreview-release-desktop
+      labels: autoreview-windows-11-x64
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+      attestations: read
+    outputs:
+      artifact_id: ${{ steps.receipt.outputs.artifact-id }}
+      attempt: ${{ steps.proof.outputs.attempt }}
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 26.15.1
+          package-manager-cache: false
+      - name: Bind the caller and reusable workflow to the release revision
+        shell: bash
+        env:
+          CALLER_REF: ${{ github.workflow_ref }}
+          CALLER_REVISION: ${{ github.workflow_sha }}
+          JOB_CONTEXT: ${{ toJSON(job) }}
+          RUN_REF: ${{ github.ref }}
+          RUN_REVISION: ${{ github.sha }}
+          REVISION: ${{ inputs.revision }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          node --input-type=module - <<'NODE'
+          const { CALLER_REF, CALLER_REVISION, JOB_CONTEXT, RUN_REF, RUN_REVISION, REVISION, VERSION } = process.env;
+          const ref = `refs/tags/v${VERSION}`;
+          // GitHub expression string comparisons ignore case. Bind exact values before accessing artifacts.
+          let jobRevision;
+          try {
+            jobRevision = JSON.parse(JOB_CONTEXT)?.workflow_sha;
+          } catch {
+            // Report the same bounded binding error for unavailable or malformed metadata.
+          }
+          if (!REVISION || RUN_REF !== ref || CALLER_REF !== `openclaw/autoreview/.github/workflows/release.yml@${ref}` ||
+              CALLER_REVISION !== REVISION || RUN_REVISION !== REVISION || jobRevision !== REVISION) {
+            console.error("Release desktop caller and job must match the exact release tag and revision.");
+            process.exitCode = 1;
+          }
+          NODE
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ inputs.artifact_id }}
+          merge-multiple: true
+          path: candidate
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.qualification_run }}
+      - name: Verify the CI provenance and every archive byte before execution
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVISION: ${{ inputs.revision }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          for file in release-manifest.json "autoreview-$VERSION-win32-x64.tar.gz"; do
+            gh attestation verify "candidate/$file" --bundle candidate/ci-provenance.jsonl \
+              --predicate-type https://slsa.dev/provenance/v1 --repo "$GITHUB_REPOSITORY" \
+              --source-ref refs/heads/main --source-digest "$REVISION" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/ci.yml" --deny-self-hosted-runners
+          done
+      - name: Exercise strict isolated operators on the attested Windows archive
+        id: proof
+        shell: bash
+        env:
+          REVISION: ${{ inputs.revision }}
+          VERSION: ${{ inputs.version }}
+          TAG_OBJECT: ${{ inputs.tag_object }}
+          RUN_ID: ${{ inputs.qualification_run }}
+          ATTEMPT: ${{ inputs.attempt }}
+        run: |
+          set -euo pipefail
+          install_root=$(mktemp -d)
+          cleanup() {
+            status=$?
+            if ! rm -r -- "$install_root"; then status=1; fi
+            exit "$status"
+          }
+          trap cleanup EXIT
+          cp scripts/qualification-packages/package{,-lock}.json "$install_root/"
+          (cd "$install_root" && npm ci --no-audit --no-fund --ignore-scripts)
+          node scripts/check-engine-package.mjs --install-only claude "$install_root/claude"
+          codex_bins=("$install_root"/node_modules/@openai/codex-*/vendor/*/bin/codex.exe)
+          [[ ${#codex_bins[@]} == 1 && -f "${codex_bins[0]}" ]]
+          git_bin=$(command -v git)
+          if [[ "$git_bin" != *.exe ]]; then git_bin+=.exe; fi
+          mkdir desktop-receipt
+          node scripts/release/desktop-operator.mjs candidate "${codex_bins[0]}" \
+            "$install_root/claude/claude.exe" "$git_bin" desktop-receipt/windows-desktop-qualification.json
+          echo "attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - id: receipt
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-desktop-qualification-${{ github.run_attempt }}
+          path: desktop-receipt/windows-desktop-qualification.json
+          if-no-files-found: error
+          retention-days: 14
