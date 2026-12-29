@@ -1147,22 +1147,100 @@ fn exited_without_reaping(id: u32) -> io::Result<bool> {
 }
 
 #[cfg(target_os = "macos")]
-fn only_exited_leader(id: u32) -> bool {
-    // Darwin returns EPERM for killpg on a group containing only a zombie.
-    // Verify both the unreaped exit and group membership before accepting it.
-    if !exited_without_reaping(id).unwrap_or(false) {
-        return false;
-    }
-    let mut members = [0_i32; 2];
+fn darwin_group_members(group: i32, members: &mut [i32; 16]) -> Option<&[i32]> {
+    // XNU can cap the result at its sampled process count plus 20. A smaller
+    // buffer rules out hidden truncation when the returned count is below capacity.
     // SAFETY: libproc writes at most the supplied size into this live array.
     let count = unsafe {
         libc::proc_listpgrppids(
-            id as i32,
+            group,
             members.as_mut_ptr().cast(),
-            std::mem::size_of_val(&members) as i32,
+            std::mem::size_of_val(members) as i32,
         )
     };
-    count == 1 && members[0] == id as i32
+    let count = usize::try_from(count).ok()?;
+    (count > 0 && count < members.len()).then(|| &members[..count])
+}
+
+#[cfg(target_os = "macos")]
+fn darwin_zombie_in_group(pid: i32, group: i32) -> bool {
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+    // SAFETY: The buffer has the selected flavor's layout. A nonzero flag includes zombies.
+    if unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            1,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    } != size
+    {
+        return false;
+    }
+    // SAFETY: A full-size result initializes the entire record.
+    let info = unsafe { info.assume_init() };
+    info.pbi_pid == pid as u32 && info.pbi_pgid == group as u32 && info.pbi_status == libc::SZOMB
+}
+
+#[cfg(target_os = "macos")]
+fn darwin_pid_exited_before(pid: i32, cutoff: u64) -> bool {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage_info_v0>::uninit();
+    // SAFETY: The buffer has the selected flavor's layout and is initialized on success.
+    if unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V0, usage.as_mut_ptr().cast()) } != 0 {
+        return false;
+    }
+    // SAFETY: libproc returned success for the full version-zero record.
+    let usage = unsafe { usage.assume_init() };
+    let exit = usage.ri_proc_exit_abstime;
+    usage.ri_proc_start_abstime > 0 && usage.ri_proc_start_abstime <= exit && exit < cutoff
+}
+
+#[cfg(target_os = "macos")]
+fn darwin_exit_clock() -> u64 {
+    // Match the kernel's exit clock without adding another FFI dependency.
+    #[allow(deprecated)]
+    // SAFETY: mach_absolute_time has no arguments or memory requirements.
+    unsafe {
+        libc::mach_absolute_time()
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn darwin_group_exited(id: u32) -> bool {
+    // Darwin may return EPERM for killpg on an exited group. Keep the leader
+    // unreaped so the group ID cannot be recycled during the proof.
+    if !exited_without_reaping(id).unwrap_or(false) {
+        return false;
+    }
+    let cutoff = darwin_exit_clock();
+    let group = id as i32;
+    let mut members = [0; 16];
+    let Some(members) = darwin_group_members(group, &mut members) else {
+        return false;
+    };
+    if members == [group] {
+        return true;
+    }
+    if !members.contains(&group)
+        || !members
+            .iter()
+            .all(|&pid| pid == group || (pid > 0 && darwin_zombie_in_group(pid, group)))
+    {
+        return false;
+    }
+
+    // Confirm membership after checking zombie states so a member that forked
+    // before its state read cannot hide a live child. The earlier cutoff rules
+    // out PID reuse between the state reads and the final census.
+    let mut final_members = [0; 16];
+    darwin_group_members(group, &mut final_members).is_some_and(|final_members| {
+        final_members.contains(&group)
+            && final_members.iter().all(|&pid| {
+                pid == group || (members.contains(&pid) && darwin_pid_exited_before(pid, cutoff))
+            })
+    })
 }
 
 pub(crate) fn owned_command(cmd: Command) -> StdCommandWrap {
@@ -1188,8 +1266,8 @@ pub(crate) fn stop_owned_group(child: &mut dyn StdChildWrapper) -> io::Result<()
     if let Err(err) = cleanup {
         let gone = err.raw_os_error() == Some(3);
         #[cfg(target_os = "macos")]
-        let gone = gone
-            || (err.kind() == io::ErrorKind::PermissionDenied && only_exited_leader(child.id()));
+        let gone =
+            gone || (err.raw_os_error() == Some(libc::EPERM) && darwin_group_exited(child.id()));
         if !gone {
             let _ = child.inner_mut().kill();
             let _ = child.inner_mut().wait();
@@ -1197,6 +1275,63 @@ pub(crate) fn stop_owned_group(child: &mut dyn StdChildWrapper) -> io::Result<()
         }
     }
     Ok(())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod darwin_group_tests {
+    use super::*;
+    use std::os::unix::process::CommandExt;
+
+    fn wait_until_exited(id: u32) -> io::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !exited_without_reaping(id)? {
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "owned child did not exit",
+                ));
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn darwin_cleanup_accepts_two_unreaped_exits_but_refuses_a_live_member() -> io::Result<()> {
+        let read_stdin = || {
+            let mut command = Command::new("/bin/sh");
+            command
+                .args(["-c", "read -r line; exit 0"])
+                .stdin(Stdio::piped());
+            command
+        };
+        let mut leader = owned_command(read_stdin()).spawn()?;
+        let id = leader.id();
+        let member = read_stdin().process_group(id as i32).spawn();
+        drop(leader.inner_mut().stdin.take());
+        let observed = member.and_then(|mut member| {
+            let result = (|| {
+                wait_until_exited(id)?;
+                let rejected_live = !darwin_group_exited(id);
+                let live_cutoff = darwin_exit_clock();
+                drop(member.stdin.take());
+                wait_until_exited(member.id())?;
+                let rejected_late = !darwin_pid_exited_before(member.id() as i32, live_cutoff);
+                let accepted_exited = darwin_group_exited(id);
+                stop_owned_group(&mut *leader)?;
+                Ok::<_, io::Error>((rejected_live, rejected_late, accepted_exited))
+            })();
+            let member_status = member.wait();
+            Ok((result?, member_status?))
+        });
+        let leader_status = leader.inner_mut().wait()?;
+        let ((rejected_live, rejected_late, accepted_exited), member_status) = observed?;
+        assert!(rejected_live);
+        assert!(rejected_late);
+        assert!(accepted_exited);
+        assert!(leader_status.success() && member_status.success());
+        Ok(())
+    }
 }
 
 pub fn discovered_base(
