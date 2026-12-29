@@ -108,7 +108,14 @@ fn run(path: &Path, flags: &[String], signal: &AtomicUsize) -> io::Result<u8> {
             op.path.join(name).to_string_lossy().into_owned(),
         ]);
     }
-    let code = review::run(&args, signal, &mut io::stderr().lock()).unwrap_or_else(|e| {
+    let code = review::run_with_repository(
+        &args,
+        signal,
+        &mut io::stderr().lock(),
+        review::Delivery::FileGuest,
+        || Repository::open(&std::env::current_dir()?),
+    )
+    .unwrap_or_else(|e| {
         eprintln!("autoreview: {e}");
         if e.kind() == io::ErrorKind::InvalidInput {
             2

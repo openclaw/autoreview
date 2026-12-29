@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-* Review status records the Auto Review build, executable digest and captured review scope, including the exact commit range for committed reviews.
+* CLI status files record the captured review scope and, when readable, the executable's build and digest. Existing guest terminal envelopes keep their fields and size limit.
 
 * The npm launcher identifies unsupported operating systems and architectures, missing platform packages and version mismatches. On Linux it reports the minimum glibc version when the binary package is missing.
 

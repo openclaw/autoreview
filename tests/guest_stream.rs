@@ -200,36 +200,12 @@ fn reviews_an_explicit_non_main_branch_base() {
     assert!(prompt.contains("Branch: detached HEAD\n"));
     assert!(prompt.contains("Unsupported/unfinished: incomplete"));
     assert!(prompt.contains("+export const changed = true;"));
-    let incomplete = CLEAN.replace("\"complete\"", "\"incomplete\"");
-    guest.send(&response(&pass, "selected", &incomplete));
-    let terminal = guest.finish(2);
+    guest.send(&response(&pass, "selected", CLEAN));
+    let terminal = guest.finish(0);
     let status = &terminal["status"];
-    assert_eq!(status["status"], "incomplete");
     assert_eq!(status["report_produced"], true);
-    let build = command(BIN, root.path())
-        .arg("--build-info")
-        .output()
-        .unwrap();
-    assert!(build.status.success());
-    assert_eq!(
-        status["build"],
-        serde_json::from_slice::<Value>(&build.stdout).unwrap()
-    );
-
-    let scope = &status["reviewed_scope"];
-    assert_eq!(scope["mode"], "branch");
-    for (field, revision) in [("head", "HEAD"), ("base", "maintenance-base")] {
-        let oid = command("git", root.path())
-            .args(["rev-parse", revision])
-            .output()
-            .unwrap();
-        assert!(oid.status.success());
-        assert_eq!(
-            scope[field],
-            std::str::from_utf8(&oid.stdout).unwrap().trim()
-        );
-    }
-    assert_eq!(scope["source_evidence_sha256"].as_str().unwrap().len(), 64);
+    assert!(status.get("build").is_none());
+    assert!(status.get("reviewed_scope").is_none());
 }
 
 #[test]
@@ -259,18 +235,7 @@ fn local_patch_honors_repository_path_quoting() {
                 .any(|line| line == header)
         );
         guest.send(&response(&pass, "selected", CLEAN));
-        let terminal = guest.finish(0);
-        let status = &terminal["status"];
-        assert_eq!(status["report_produced"], true);
-        assert_eq!(status["reviewed_scope"]["mode"], "local");
-        assert_eq!(status["reviewed_scope"]["head"], Value::Null);
-        assert_eq!(
-            status["reviewed_scope"]["source_evidence_sha256"]
-                .as_str()
-                .unwrap()
-                .len(),
-            64
-        );
+        assert_eq!(guest.finish(0)["status"]["report_produced"], true);
     }
 }
 

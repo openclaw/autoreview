@@ -176,7 +176,7 @@ pub fn run(flags: &[String]) -> io::Result<u8> {
             flags,
             &signal,
             &mut io::sink(),
-            Some((&mut terminal, &output)),
+            review::Delivery::StreamGuest(&mut terminal, &output),
             || Repository::open_stream_guest(&std::env::current_dir()?),
         )
     })();

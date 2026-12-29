@@ -4,7 +4,7 @@ import { referenceRelease } from "./reference-release.mjs";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -48,6 +48,7 @@ const cases = [
 ];
 
 async function review(base, scenario, producer, submitter, label) {
+  const nativeProducer = producer[0] !== python;
   const parent = mkdtempSync(join(root, label + "-"));
   const handoff = join(parent, "exchange");
   const reportPath = join(parent, "report.json");
@@ -58,7 +59,7 @@ async function review(base, scenario, producer, submitter, label) {
   const child = spawn(producer[0], [...producer.slice(1), ...scope,...preflight,
     "--engine", "openclaw", "--model", "fixture/reviewer", "--native-handoff", handoff,
     "--output", join(parent,"review.txt"), "--json-output", reportPath, "--status-output", statusPath, ...(scenario.options ?? [])],
-    { cwd: repo, env:producer[0]===binary ? {...env,PATH:join(root,"native-bin")} : env, stdio: ["ignore", "pipe", "pipe"], timeout: 30000 });
+    { cwd: repo, env:nativeProducer ? {...env,PATH:join(root,"native-bin")} : env, stdio: ["ignore", "pipe", "pipe"], timeout: 30000 });
   let diagnostic = "";
   for (const stream of [child.stdout, child.stderr]) {
     stream.on("data", (chunk) => { diagnostic = (diagnostic + chunk).slice(-4000); });
@@ -112,14 +113,16 @@ async function review(base, scenario, producer, submitter, label) {
     assert.equal(status.exit_code, code);
     assert.equal(status.report_produced, existsSync(reportPath));
     assert.equal(status.report_produced, scenario.status !== "reviewer_unavailable");
-    if (producer[0] === binary) {
+    if (nativeProducer) {
       const {build, reviewed_scope: scope} = status;
-      assert.equal(build.executable_sha256, nativeDigest);
+      if (scenario.executeOnly) assert.ok(!Object.hasOwn(status, "build"));
+      else assert.equal(build.executable_sha256, nativeDigest);
       assert.equal(scope.mode, scenario.localHead ? "local" : "branch");
       assert.equal(scope.base, scenario.localHead ?? base);
       assert.equal(scope.head, scenario.localHead ? null :
         execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, env, encoding: "utf8" }).trim());
       assert.match(scope.source_evidence_sha256, /^[a-f0-9]{64}$/);
+      if (scenario.evidenceDigest) assert.equal(scope.source_evidence_sha256, scenario.evidenceDigest);
     }
     const report = existsSync(reportPath) ? JSON.parse(readFileSync(reportPath)) : null;
     const artifacts=report ? ["report.json","review.txt","status.json"] : ["status.json"];
@@ -188,6 +191,30 @@ try {
   git("commit", "-qam", "change threshold");
   if (referenceRelease(helper) === "v0.12.0") await qualifyAllocation(base,git);
   if (!allocationOnly) {
+  const cleanPatch = execFileSync("git", [
+    "-c", "diff.suppressBlankEmpty=false", "diff-tree", "--no-ext-diff",
+    "--no-textconv", "--no-renames", "--no-color", "--no-abbrev", "--submodule=short",
+    "--ignore-submodules=none", "--root", "--no-commit-id", "-r",
+    "--patch", "--text", "--unified=3", "--diff-algorithm=myers",
+    "--end-of-options", base, "HEAD", "--", "shipping.js",
+  ], { cwd: repo, env });
+  const evidenceDigest = digest(cleanPatch);
+  if (process.platform === "linux" && process.getuid() !== 0) {
+    const executeOnly = join(root, "autoreview-execute-only");
+    copyFileSync(binary, executeOnly);
+    chmodSync(executeOnly, 0o100);
+    assert.throws(() => readFileSync(executeOnly), {code: "EACCES"});
+    const scenario = { ...cases[0], name: "execute-only", executeOnly: true, evidenceDigest };
+    await review(base, scenario, [executeOnly], [binary], "native-execute-only");
+    const advisory = join(root, "unreadable-build-advisory");
+    const exportResult = spawnSync(executeOnly, [
+      "--mode", "branch", "--base", base, "--engine", "openclaw", "--preflight-repo", "example/repo",
+      "--preflight-output", advisory, "--native-handoff", join(root, "unreadable-build-exchange"),
+    ], { cwd: repo, env: { ...env, PATH: join(root, "native-bin") }, encoding: "utf8", timeout: 10000 });
+    assert.equal(exportResult.status, 1);
+    assert.match(exportResult.stderr, /permission denied/i);
+    assert.ok(!existsSync(advisory));
+  }
   for(const scenario of [
     {name:"preflight",preflight:true,code:0,status:"scoped-clean",report:clean},
     {name:"preflight-incomplete",preflight:true,code:2,status:"incomplete",report:clean,options:["--require-finding","threshold"]},
@@ -228,6 +255,7 @@ try {
   assert.equal(local.status.status,"scoped-clean");
   git("restore","--source","HEAD","--staged","--worktree","shipping.js");
   for (const scenario of cases) {
+    if (scenario.name === "complete") scenario.evidenceDigest = evidenceDigest;
     const legacy = await review(base, scenario, oracle, oracle, "legacy");
     const native = await review(base, scenario, oracle, [binary], "native-submit");
     assert.deepEqual(native,legacy,scenario.name);

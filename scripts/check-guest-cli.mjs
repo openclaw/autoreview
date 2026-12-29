@@ -89,6 +89,7 @@ try {
     });
     assert.equal(outcome.status.status,"scoped-clean");
     assert.deepEqual(outcome.status.effective_models,["fixture/selected"]);
+    assert.ok(!Object.hasOwn(outcome.status, "build") && !Object.hasOwn(outcome.status, "reviewed_scope"));
   }
   git("config","--unset","diff.algorithm");
   const mutated = await exercise("context-mutation", ["--mode","commit","--source-context","context.md"], async (pass,reply) => {

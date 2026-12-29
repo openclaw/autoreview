@@ -689,22 +689,33 @@ impl<'a> Backend<'a> {
     }
 }
 pub fn run(args: &[String], signal: &AtomicUsize, output: &mut dyn io::Write) -> io::Result<u8> {
-    run_with_repository(args, signal, output, None, || {
+    run_with_repository(args, signal, output, Delivery::Cli, || {
         Repository::open(&env::current_dir()?)
     })
+}
+
+pub(crate) enum Delivery<'a> {
+    Cli,
+    #[cfg(unix)]
+    FileGuest,
+    StreamGuest(
+        &'a mut crate::guest_stream::Terminal,
+        &'a crate::guest_stream::Output,
+    ),
 }
 
 pub(crate) fn run_with_repository(
     args: &[String],
     signal: &AtomicUsize,
     output: &mut dyn io::Write,
-    guest: Option<(
-        &mut crate::guest_stream::Terminal,
-        &crate::guest_stream::Output,
-    )>,
+    delivery: Delivery<'_>,
     open: impl FnOnce() -> io::Result<Repository>,
 ) -> io::Result<u8> {
-    let (terminal, stream_output) = guest.unzip();
+    let cli_receipt = matches!(delivery, Delivery::Cli);
+    let (terminal, stream_output) = match delivery {
+        Delivery::StreamGuest(terminal, output) => (Some(terminal), Some(output)),
+        _ => (None, None),
+    };
     let stream_guest = stream_output.is_some();
     let Some(mut opt) = Options::parse(args, output, stream_guest)? else {
         return Ok(0);
@@ -782,10 +793,10 @@ pub(crate) fn run_with_repository(
     if !opt.dry {
         status.outputs.clear_status()?;
     }
-    if opt.preflight.is_some()
-        || (!opt.dry && (status.outputs.status.is_some() || status.terminal.is_some()))
-    {
-        status.executable_sha256 = Some(crate::skill::executable_digest()?);
+    let record_scope = cli_receipt && !opt.dry && status.outputs.status.is_some();
+    if record_scope && opt.preflight.is_none() {
+        // An execute-only binary can still complete an ordinary review.
+        status.executable_sha256 = crate::skill::executable_digest().ok();
     }
     let initial = match repo.snapshot(signal, matches!(opt.mode.as_str(), "local" | "auto")) {
         Err(_) if !opt.dry && reviewer::interrupted(signal).is_err() => {
@@ -872,7 +883,7 @@ pub(crate) fn run_with_repository(
         return status.failed(failure, None);
     }
     let candidate = captured?;
-    if status.executable_sha256.is_some() {
+    if record_scope {
         let (base, head) = if opt.mode == "local" {
             // An unborn base carries a private symbolic ref, not an object ID.
             (
@@ -902,10 +913,10 @@ pub(crate) fn run_with_repository(
                 "preflight export requires a nonempty frozen 40-hex branch range",
             ));
         }
-        status
-            .executable_sha256
-            .as_deref()
-            .map(crate::preflight::version)
+        let digest = crate::skill::executable_digest()?;
+        let version = crate::preflight::version(&digest);
+        status.executable_sha256 = Some(digest);
+        Some(version)
     } else {
         None
     };
