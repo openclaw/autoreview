@@ -14,6 +14,7 @@ const allocationOnly = process.argv[4] === "--allocation-smoke";
 const python = process.env.PYTHON || "python3";
 const oracle = [python, "-I", "-B", helper];
 const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
+const nativeDigest = digest(readFileSync(binary));
 console.log("Guest exchange comparison with", referenceRelease(helper));
 const root = mkdtempSync(join(tmpdir(), "autoreview-handoff-"));
 const repo = join(root, "repo");
@@ -111,6 +112,15 @@ async function review(base, scenario, producer, submitter, label) {
     assert.equal(status.exit_code, code);
     assert.equal(status.report_produced, existsSync(reportPath));
     assert.equal(status.report_produced, scenario.status !== "reviewer_unavailable");
+    if (producer[0] === binary) {
+      const {build, reviewed_scope: scope} = status;
+      assert.equal(build.executable_sha256, nativeDigest);
+      assert.equal(scope.mode, scenario.localHead ? "local" : "branch");
+      assert.equal(scope.base, scenario.localHead ?? base);
+      assert.equal(scope.head, scenario.localHead ? null :
+        execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, env, encoding: "utf8" }).trim());
+      assert.match(scope.source_evidence_sha256, /^[a-f0-9]{64}$/);
+    }
     const report = existsSync(reportPath) ? JSON.parse(readFileSync(reportPath)) : null;
     const artifacts=report ? ["report.json","review.txt","status.json"] : ["status.json"];
     let advisoryText=null;
@@ -224,7 +234,8 @@ try {
     const guest=await review(base,scenario,[binary],oracle,"native-prepare");
     const both=await review(base,scenario,[binary],[binary],"native-both");
     assert.deepEqual(both,guest,scenario.name);
-    assert.deepEqual(guest.status,legacy.status,scenario.name);
+    const {build, reviewed_scope, ...incumbentStatus} = guest.status;
+    assert.deepEqual(incumbentStatus,legacy.status,scenario.name);
     assert.deepEqual(guest.report,legacy.report,scenario.name);
     assert.equal(guest.human,legacy.human,scenario.name);
     console.log(`${scenario.name}: ${native.prompts.length} passes, status ${native.status.status}, exit ${native.code}`);

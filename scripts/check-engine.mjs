@@ -483,6 +483,19 @@ try {
     if (fixture) assert.ok(delivered && requests > 0, "provider never received the committed change");
     if (largeInstruction) assert.equal(requests,1,"released helper must complete the large review in one pass");
     if (fixture && ["claude","pi","openclaw"].includes(engine)) {
+      const mode = stagedFixture ? "local" : "commit";
+      const base = git("rev-parse", stagedFixture ? "HEAD" : "HEAD^").toString().trim();
+      const head = stagedFixture ? null : git("rev-parse", "HEAD").toString().trim();
+      const nativeDigest = createHash("sha256").update(readFileSync(native)).digest("hex");
+      function checkNativeStatus() {
+        const { build, reviewed_scope: scope, ...incumbentStatus } = JSON.parse(readFileSync(statusPath));
+        assert.equal(build.executable_sha256, nativeDigest);
+        assert.equal(scope.mode, mode);
+        assert.equal(scope.base, base);
+        assert.equal(scope.head, head);
+        assert.match(scope.source_evidence_sha256, /^[a-f0-9]{64}$/);
+        assert.deepEqual(incumbentStatus, status);
+      }
       const win = process.platform === "win32", gitName = win ? "git.exe" : "git";
       const execPath = execFileSync("git",["--exec-path"],{encoding:"utf8"}).trim();
       const git = [execPath,...(process.env.PATH || "").split(delimiter)].map(dir => join(dir,gitName)).find(existsSync);
@@ -539,7 +552,7 @@ try {
       if (largeInstruction) assert.equal(requests-start,1,"native helper must complete the large review in one pass");
       assert.deepEqual(readFileSync(humanPath),human,"operator report bytes must match the tagged helper");
       assert.deepEqual(JSON.parse(readFileSync(reportPath)),actual);
-      assert.deepEqual(JSON.parse(readFileSync(statusPath)),status);
+      checkNativeStatus();
       if (stagedFixture) {
         assert.equal(actual.findings[0].source_attribution.source_id,stagedSourceId);
         assert.equal(actual.findings[0].source_attribution.target,"index");
@@ -571,7 +584,7 @@ try {
         assert.equal(recovery,0);
         assert.ok(requests > previousRequests, "restored external CA did not deliver another review");
         assert.deepEqual(readFileSync(reportPath),previousReport);
-        assert.deepEqual(JSON.parse(readFileSync(statusPath)),status);
+        checkNativeStatus();
       }
       console.log(JSON.stringify({engine,native_owner:true,provider:"loopback",python_on_path:false,
         streamed:!!values.stream,staged_source:stagedFixture,authenticated_proxy:viaProxy,external_ca:explicitTrust,

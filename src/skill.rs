@@ -34,6 +34,10 @@ pub fn build_info(digest: &str) -> Value {
         "target":env!("AUTOREVIEW_TARGET"),"executable_sha256":digest,
         "os":env::consts::OS,"arch":env::consts::ARCH})
 }
+pub(crate) fn executable_digest() -> io::Result<String> {
+    digest(&env::current_exe()?)
+}
+
 fn digest(path: &Path) -> io::Result<String> {
     capture::hash_stream(File::open(path)?, |_| {}).map(|(_, sha)| sha)
 }
@@ -50,7 +54,7 @@ fn manifest(executable: &str) -> Value {
 // Verify with an independently selected executable, including Cargo builds
 // whose bytes may differ from the release archives at the same source commit.
 pub fn verify(dir: &Path) -> io::Result<Value> {
-    let info = manifest(&digest(&env::current_exe()?)?);
+    let info = manifest(&executable_digest()?);
     let stored: Value = serde_json::from_reader(File::open(dir.join("skill.json"))?)?;
     if stored != info {
         return Err(io::Error::other(

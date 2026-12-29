@@ -38,7 +38,6 @@ mod wire;
 mod worktree;
 
 use std::env;
-use std::fs::File;
 use std::io;
 use std::io::Read;
 use std::process::ExitCode;
@@ -122,7 +121,7 @@ fn option_token(value: &str) -> bool {
 
 fn source_version() -> io::Result<String> {
     // Homebrew and operator automation fingerprint the executing helper.
-    let (_, digest) = capture::hash_stream(File::open(env::current_exe()?)?, |_| {})?;
+    let digest = skill::executable_digest()?;
     Ok(format!("autoreview source-sha256:{digest}"))
 }
 
@@ -197,7 +196,7 @@ fn run(args: &[String]) -> io::Result<()> {
         }
         [flag, ..] if flag == "--version" => println!("{}", source_version()?),
         [flag] if flag == "--build-info" => {
-            let (_, digest) = capture::hash_stream(File::open(env::current_exe()?)?, |_| {})?;
+            let digest = skill::executable_digest()?;
             println!("{}", skill::build_info(&digest));
         }
         [cmd, action, flag, dir, rest @ ..] if cmd == "skill" && flag == "--dir" => {

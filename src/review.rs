@@ -521,6 +521,8 @@ struct Status<'a> {
     engine: reviewer::Engine,
     effective_models: Vec<String>,
     terminal: Option<&'a mut crate::guest_stream::Terminal>,
+    executable_sha256: Option<String>,
+    reviewed_scope: Option<Value>,
 }
 impl Status<'_> {
     fn write(
@@ -541,6 +543,12 @@ impl Status<'_> {
         }
         if !self.effective_models.is_empty() {
             envelope["effective_models"] = json!(self.effective_models);
+        }
+        if let Some(digest) = &self.executable_sha256 {
+            envelope["build"] = crate::skill::build_info(digest);
+        }
+        if let Some(scope) = &self.reviewed_scope {
+            envelope["reviewed_scope"] = scope.clone();
         }
         if let Some(terminal) = &mut self.terminal {
             terminal.status = Some(envelope);
@@ -768,9 +776,16 @@ pub(crate) fn run_with_repository(
         engine,
         effective_models: Vec::new(),
         terminal,
+        executable_sha256: None,
+        reviewed_scope: None,
     };
     if !opt.dry {
         status.outputs.clear_status()?;
+    }
+    if opt.preflight.is_some()
+        || (!opt.dry && (status.outputs.status.is_some() || status.terminal.is_some()))
+    {
+        status.executable_sha256 = Some(crate::skill::executable_digest()?);
     }
     let initial = match repo.snapshot(signal, matches!(opt.mode.as_str(), "local" | "auto")) {
         Err(_) if !opt.dry && reviewer::interrupted(signal).is_err() => {
@@ -857,6 +872,23 @@ pub(crate) fn run_with_repository(
         return status.failed(failure, None);
     }
     let candidate = captured?;
+    if status.executable_sha256.is_some() {
+        let (base, head) = if opt.mode == "local" {
+            // An unborn base carries a private symbolic ref, not an object ID.
+            (
+                Some(candidate.commit.as_str()).filter(|oid| crate::commit::oid_ok(oid)),
+                None,
+            )
+        } else {
+            (candidate.parent.as_deref(), Some(candidate.commit.as_str()))
+        };
+        status.reviewed_scope = Some(json!({
+            "mode": opt.mode,
+            "base": base,
+            "head": head,
+            "source_evidence_sha256": hex::encode(candidate.evidence.digest()),
+        }));
+    }
     if !candidate.images.is_empty() && engine != reviewer::Engine::Codex {
         return Err(io::Error::other("image review requires the Codex engine"));
     }
@@ -870,7 +902,10 @@ pub(crate) fn run_with_repository(
                 "preflight export requires a nonempty frozen 40-hex branch range",
             ));
         }
-        Some(crate::preflight::version()?)
+        status
+            .executable_sha256
+            .as_deref()
+            .map(crate::preflight::version)
     } else {
         None
     };

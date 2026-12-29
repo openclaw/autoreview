@@ -2,7 +2,7 @@
 // prose and findings stay in the authoritative human and structured reports.
 use serde::Serialize;
 use serde_json::Value;
-use std::{env, fs::File, io};
+use std::io;
 
 pub fn valid_repo(repo: &str) -> bool {
     let valid = |s: &str| {
@@ -16,9 +16,8 @@ pub fn valid_repo(repo: &str) -> bool {
             .is_some_and(|(owner, name)| valid(owner) && valid(name))
 }
 
-pub fn version() -> io::Result<String> {
-    let (_, hash) = crate::capture::hash_stream(File::open(env::current_exe()?)?, |_| {})?;
-    Ok(format!("source-{}", &hash[..12]))
+pub fn version(digest: &str) -> String {
+    format!("source-{}", &digest[..12])
 }
 
 #[derive(Serialize)]
