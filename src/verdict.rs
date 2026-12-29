@@ -99,6 +99,26 @@ pub struct SourceScope<'a> {
     pub signal: &'a AtomicUsize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IncompleteReason {
+    ProviderIncomplete,
+    ScopeRejectedFindings,
+    AttributionRejectedFindings,
+    MissingRequiredFindings,
+}
+
+pub struct ClassifiedPass {
+    report: Value,
+    incomplete_reasons: Vec<IncompleteReason>,
+}
+
+impl ClassifiedPass {
+    pub fn is_complete(&self) -> bool {
+        self.incomplete_reasons.is_empty()
+    }
+}
+
 pub fn classify(
     payload: &[u8],
     repo: &Path,
@@ -106,7 +126,7 @@ pub fn classify(
     scope: SourceScope<'_>,
     threshold: &str,
     single_line_paths: &BTreeSet<String>,
-) -> io::Result<(Value, bool)> {
+) -> io::Result<ClassifiedPass> {
     let SourceScope {
         mixed,
         records,
@@ -205,9 +225,15 @@ pub fn classify(
             kept.push(value);
         }
     }
-    let incomplete = provider.review_completion == "incomplete"
-        || !rejected.is_empty()
-        || !attribution_rejected.is_empty();
+    let incomplete_reasons = [
+        (provider.review_completion == "incomplete")
+            .then_some(IncompleteReason::ProviderIncomplete),
+        (!rejected.is_empty()).then_some(IncompleteReason::ScopeRejectedFindings),
+        (!attribution_rejected.is_empty()).then_some(IncompleteReason::AttributionRejectedFindings),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     report["findings"] = json!(kept);
     if !rejected.is_empty() {
         report["scope_rejected_findings"] = json!(rejected);
@@ -221,7 +247,10 @@ pub fn classify(
     if !mixed.is_empty() {
         report["available_source_records"] = json!(records);
     }
-    Ok((report, !incomplete))
+    Ok(ClassifiedPass {
+        report,
+        incomplete_reasons,
+    })
 }
 
 fn bounded(value: String, max: usize) -> String {
@@ -234,12 +263,12 @@ fn bounded(value: String, max: usize) -> String {
     out
 }
 
-fn missing_required(passes: &[(Value, bool)], required: &[String]) -> Vec<String> {
+fn missing_required(passes: &[ClassifiedPass], required: &[String]) -> Vec<String> {
     let mut missing: Vec<_> = required.iter().map(|s| (s, s.to_lowercase())).collect();
     let mut window = String::new();
     for finding in passes
         .iter()
-        .flat_map(|(p, _)| p["findings"].as_array().unwrap())
+        .flat_map(|pass| pass.report["findings"].as_array().unwrap())
     {
         let Some(max) = missing.iter().map(|(_, s)| s.len()).max() else {
             break;
@@ -258,18 +287,31 @@ fn missing_required(passes: &[(Value, bool)], required: &[String]) -> Vec<String
     missing.into_iter().map(|(s, _)| s.clone()).collect()
 }
 
+pub struct Verdict {
+    pub report: Value,
+    pub exit: u8,
+    pub incomplete_reasons: BTreeSet<IncompleteReason>,
+}
+
 pub fn finish(
-    mut passes: Vec<(Value, bool)>,
+    mut passes: Vec<ClassifiedPass>,
     labels: Option<&[&str]>,
     expect: bool,
     required: &[String],
     usage: &Value,
-) -> (Value, u8) {
+) -> Verdict {
     let total = passes.len();
     let missing = missing_required(&passes, required);
-    let incomplete = !missing.is_empty() || passes.iter().any(|p| !p.1);
-    let mut report = if total == 1 && passes[0].0.get("available_source_records").is_none() {
-        passes.pop().unwrap().0
+    let mut incomplete_reasons: BTreeSet<_> = passes
+        .iter()
+        .flat_map(|pass| pass.incomplete_reasons.iter().copied())
+        .collect();
+    if !missing.is_empty() {
+        incomplete_reasons.insert(IncompleteReason::MissingRequiredFindings);
+    }
+    let incomplete = !incomplete_reasons.is_empty();
+    let mut report = if total == 1 && passes[0].report.get("available_source_records").is_none() {
+        passes.pop().unwrap().report
     } else {
         let mut merged = Vec::<Value>::new();
         let mut ordinary = BTreeSet::new();
@@ -278,7 +320,7 @@ pub fn finish(
         let mut summary = vec![];
         let mut incorrect = false;
         let mut confidence = 1.0_f64;
-        for (i, (report, _)) in passes.into_iter().enumerate() {
+        for (i, ClassifiedPass { report, .. }) in passes.into_iter().enumerate() {
             let label = labels.map_or_else(
                 || format!("chunk {}/{}", i + 1, total),
                 |names| names[i].to_owned(),
@@ -393,7 +435,11 @@ pub fn finish(
     } else {
         u8::from(findings || incorrect)
     };
-    (report, exit)
+    Verdict {
+        report,
+        exit,
+        incomplete_reasons,
+    }
 }
 
 #[cfg(test)]
@@ -403,22 +449,21 @@ mod tests {
     fn duplicate_ordinary_observations_keep_first_finding_and_each_provider_conclusion() {
         let finding = json!({"code_location":{"file_path":"a.js","line":3},
             "category":"regression","title":"Threshold Changed", "body":"First observation","source_attribution":null});
-        let pass = |f: Value, confidence| {
-            json!({"findings":[f.clone()],"provider_report":{"findings":[f]},
-            "overall_explanation":"Provider conclusion", "overall_confidence":confidence,"overall_correctness":"patch is correct"})
+        let pass = |f: Value, confidence| ClassifiedPass {
+            report: json!({"findings":[f.clone()],"provider_report":{"findings":[f]},
+                "overall_explanation":"Provider conclusion", "overall_confidence":confidence,"overall_correctness":"patch is correct"}),
+            incomplete_reasons: vec![],
         };
         let first = pass(finding.clone(), 0.9);
         let mut duplicate = finding;
         duplicate["title"] = json!(" threshold  CHANGED ");
         duplicate["body"] = json!("Second observation");
         let second = pass(duplicate, 0.6);
-        let (result, exit) = finish(
-            vec![(first, true), (second, true)],
-            None,
-            true,
-            &[],
-            &Value::Null,
-        );
+        let Verdict {
+            report: result,
+            exit,
+            ..
+        } = finish(vec![first, second], None, true, &[], &Value::Null);
         assert_eq!(exit, 0);
         assert_eq!(result["findings"].as_array().unwrap().len(), 1);
         assert_eq!(
@@ -455,18 +500,18 @@ mod tests {
             )
             .map(|pass| finish(vec![pass], None, expect, &[], &Value::Null))
         };
-        let (report, exit) = check(&input, "P0", false).unwrap();
+        let Verdict { report, exit, .. } = check(&input, "P0", false).unwrap();
         assert_eq!(report["review_status"], "filtered");
         assert_eq!(exit, 1);
         assert_eq!(report["provider_report"]["findings"], input["findings"]);
-        let (report, exit) = check(&input, "P3", true).unwrap();
+        let Verdict { report, exit, .. } = check(&input, "P3", true).unwrap();
         assert_eq!(report["review_status"], "findings");
         assert_eq!(exit, 0);
         let mut invalid = input.clone();
         invalid["findings"][0]["code_location"]["line"] = json!(0);
         assert!(check(&invalid, "P0", false).is_err());
         invalid["findings"][0]["code_location"] = json!({"file_path":"outside.js","line":1});
-        let (report, exit) = check(&invalid, "P0", true).unwrap();
+        let Verdict { report, exit, .. } = check(&invalid, "P0", true).unwrap();
         assert_eq!(report["review_status"], "incomplete");
         assert_eq!(exit, 2);
         assert_eq!(

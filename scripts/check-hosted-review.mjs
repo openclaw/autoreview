@@ -62,8 +62,13 @@ try {
   if (run.status !== 0) {
     const cleanupFailed = engine === "openclaw" && run.stderr.toString().split(/\r?\n/)
       .includes("OpenClaw could not finish cleanup after the review");
+    const incompleteReasons = terminal.status === "incomplete" && Array.isArray(terminal.incomplete_reasons)
+      ? ["provider_incomplete", "scope_rejected_findings", "attribution_rejected_findings", "missing_required_findings"]
+        .filter(reason => terminal.incomplete_reasons.includes(reason))
+      : [];
     throw Error(`hosted ${engine}: exit ${run.status}, status ${terminal.status}, reason ${terminal.reason}` +
       `, reviewer exit ${terminal.reviewer_exit_code}, timed out ${terminal.timed_out}` +
+      (incompleteReasons.length ? `, incomplete reasons ${incompleteReasons.join(", ")}` : "") +
       (cleanupFailed ? ", OpenClaw cleanup failed" : ""));
   }
   assert.equal(terminal.status,"findings"); assert.equal(terminal.report_produced,true);

@@ -209,6 +209,27 @@ fn reviews_an_explicit_non_main_branch_base() {
 }
 
 #[test]
+fn incomplete_stream_terminal_retains_legacy_status_and_report() {
+    let root = fixture();
+    let mut guest = Guest::start(root.path(), &["--mode", "commit"]);
+    let pass = guest.pass(1);
+    guest.send(&response(
+        &pass,
+        "selected",
+        &CLEAN.replace("\"complete\"", "\"incomplete\""),
+    ));
+    let terminal = guest.finish(2);
+    assert_eq!(
+        terminal["status"],
+        serde_json::json!({"schema_version":1,"status":"incomplete","exit_code":2,"engine":"openclaw",
+            "report_produced":true,"reason":null,"reviewer_exit_code":null,"timed_out":false,
+            "effective_models":["fixture/selected"]})
+    );
+    assert_eq!(terminal["report"]["review_status"], "incomplete");
+    assert!(terminal["report"].get("incomplete_reasons").is_none());
+}
+
+#[test]
 fn local_patch_honors_repository_path_quoting() {
     let root = fixture();
     let file = root.path().join("repo/☃.js");
