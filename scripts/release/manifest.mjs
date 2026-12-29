@@ -201,7 +201,7 @@ export function verify(dir,revision,version) {
   assert.equal(m.targets.length,targets.length);
   validateDescriptor(dir,m.crate,"openclaw-autoreview-"+version+".crate");
   validateDescriptor(dir,m.npm_wrapper,"openclaw-autoreview-"+version+".tgz");
-  validateDescriptor(dir,m.homebrew,"autoreview.rb");
+  const brew=validateDescriptor(dir,m.homebrew,"autoreview.rb");
   for(const [i,[,platform,target,floor,abi]] of targets.entries()) {
     const r=m.targets[i];
     assert.deepEqual([r.platform,r.target,r.qualified_os,r.abi],[platform,target,floor,abi]);
@@ -226,6 +226,9 @@ export function verify(dir,revision,version) {
   assert.equal(byteSha(member(crate,prefix+"Cargo.lock")),m.lock_sha256);
   assert.equal(byteSha(member(crate,prefix+"skills/autoreview/SKILL.md")),m.targets[0].skill["SKILL.md"]);
   for(const r of m.targets) checkArchive(dir,r,version,revision);
+  const canonicalBrew=formula(version,Object.fromEntries(m.targets.map(r=>[r.platform,r.archive])));
+  assert.ok(readFileSync(brew).equals(Buffer.from(canonicalBrew)),
+    "Homebrew formula does not match the verified release archives");
   const allowed=new Set(["release-manifest.json",m.crate.filename,m.npm_wrapper.filename,m.homebrew.filename,
     ...m.targets.flatMap(r=>[r.archive.filename,r.npm_platform.filename,r.executable.filename])]);
   for(const metadata of ["ci-provenance.jsonl","ci-manifest.json","release-manifest.sigstore.json",...(m.git_tag_object?["windows-desktop-qualification.json"]:[])]) {
