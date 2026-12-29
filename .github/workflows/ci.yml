@@ -290,7 +290,7 @@ jobs:
             guest_pid=$!
           fi
           timed packages node scripts/qualify-packages.mjs "$native" target/distribution "$codex_bin" "$(command -v git)"
-          join_guest
+          if [[ "$RUNNER_OS" != macOS || "$RUNNER_ARCH" != X64 ]]; then join_guest; fi
           echo "archives_ready=true" >> "$GITHUB_OUTPUT"
           archives=(target/distribution/autoreview-*.tar.gz)
           [[ ${#archives[@]} == 1 && -f "${archives[0]}" ]]
@@ -315,6 +315,8 @@ jobs:
             capture_pid=""
           }
           start_capture
+          # The Intel guests read the built binary while capture uses the extracted copy.
+          join_guest
           brew_exit=0
           if [[ "$RUNNER_OS" != Windows ]]; then
             timed homebrew bash scripts/check-brew.sh target/distribution "$codex_bin" "$(command -v git)" || brew_exit=$?
@@ -365,6 +367,11 @@ jobs:
           else
             timed keyring node scripts/check-native-review.mjs --stock-keyring-smoke "${keyring_args[@]}" || operator_exit=$?
           fi
+          if [[ "$RUNNER_OS" == macOS && "$RUNNER_ARCH" == X64 ]]; then
+            # The provider probes and core use separate profiles and loopback servers.
+            run_core &
+            core_pid=$!
+          fi
           named_exit=0 hostname_exit=0 auth_exit=0
           timed named node scripts/check-codex-provider.mjs "$install_root/autoreview/${native##*/}" "$codex_bin" "$(command -v git)" || named_exit=$?
           timed hostname node scripts/check-codex-provider.mjs "$install_root/autoreview/${native##*/}" "$codex_bin" "$git_bin" --hostname-only || hostname_exit=$?
@@ -372,9 +379,10 @@ jobs:
             timed auth-fallback node scripts/check-codex-provider.mjs "$install_root/autoreview/${native##*/}" "$codex_bin" "$git_bin" --auth-fallback
           }
           if [[ "$RUNNER_OS" == macOS ]]; then
-            # Keep the host keychain fixture serialized before private-profile checks.
-            run_core &
-            core_pid=$!
+            if [[ -z "$core_pid" ]]; then
+              run_core &
+              core_pid=$!
+            fi
             # The isolated fallback can finish alongside capture and core.
             run_auth &
             auth_pid=$!
